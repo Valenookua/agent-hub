@@ -1,0 +1,139 @@
+# agent-hub
+
+One source of rules, roles, skills and logs for coding agents: Claude Code, Codex, OpenCode, Antigravity CLI —
+plus a local job server that lets them delegate work to each other.
+
+Two folders:
+
+- **this repository** — code, roles, skills, routing. Edit only here.
+- **`~/agent-hub`** (or `$AGENT_HUB`) — the machine's runtime home, not in git: server state, agent logs, registered projects, private settings (`local.json`) and the `config/` built from this repository, which the harnesses read.
+
+## Layout
+
+```
+config/                     ← you edit, agents only read (the built copy in ~/agent-hub/config)
+  AGENTS.md                 global guide: harnesses, roles, how to write and read logs, conventions
+  routing.json              harness/model priority per role and slot (the server's source of truth)
+  models.md                 explanations, rules, a table generated from routing.json
+  limits.json               parallel jobs per harness, applied without a restart
+  roles/<role>.md           project-owner, orchestrator, analyst, explorer, architect, researcher, implementer, reviewer, tracker
+  skills/<name>.md          flat skills: project-owner, spec, explore, design, research, implement, review, feature-dev, tracker
+bin/
+  agent                     entry point of the delegation server (login service); code in lib/agenthub/
+  ui.html                   the web panel page
+  install.sh                builds ~/agent-hub/config and links AGENTS.md and skills into the harnesses
+  selftest                  server tests: bin/selftest (free), bin/selftest --live (real harnesses)
+lib/agenthub/               server code, modules in dependency order (each imports only the ones above it):
+  config.py                 paths, constants, environment, local.json
+  util.py                   time, files, git, text
+  projects.py               projects, work repositories, Claude rules, git identity and signing
+  quota.py                  subscription quota: 5-hour and 7-day windows of claude-code, codex, agy (agent quota)
+  pipeline.py               pipelines from blocks (spec, explore, design, research, implement, review, fix, verify) and presets
+  routing.py                routing.json: candidates, harnesses that are down, failure classification
+  jobs.py                   job files, summaries, per-turn data, log lines when a job ends
+  prompts.py                role prompts
+  harness.py                harness command lines, work directories, collecting results
+  usage.py                  resources: tokens and cost per run, totals per task (agent usage)
+  stats.py                  role statistics: findings that held up, success rate, rework (agent stats)
+  live.py                   readable live output (agent tail, the Live tab)
+  web.py                    web panel (read-only, localhost)
+  server.py                 server: start, finish, fallback, recovery, scheduler, main loop
+  cli.py                    commands and argparse
+tests/                      offline tests with fake harnesses, CLI contract, live memory test
+local.example.json          template for ~/agent-hub/local.json
+
+~/agent-hub/                ← runtime home, not in git
+  config/                   built by install.sh: .md rendered with local values, .json symlinked to the repository
+    projects/<name>.json    registered projects and their settings (only here)
+  local.json                private: work GitHub organisations and folders, the OpenCode provider
+  bin -> <repo>/bin         so ~/agent-hub/bin/agent keeps working
+  state/                    ← written by the server
+    jobs/<project>/<id>/    job queue
+    worktrees/<project>/    agent branches
+    run/                    service pid and log
+  logs/<project>/           ← journals, the agents' shared memory
+    project.md              goals, architecture, priorities (kept by the project-owner)
+    tasks/                  project-owner briefs and orchestrator reports
+    global_log.md           date — what was done — by whom
+    global_decisions.md     accepted and rejected decisions and why
+    specs/                  copies of approved specs (another copy in the project's .agents/specs/)
+    YYYY-MM-DD/<role>-<harness>-<model>.md   an agent's daily journal
+  .backup/                  what install.sh replaced or removed
+```
+
+## Where things are linked
+
+| What | Where |
+|---|---|
+| `~/agent-hub/config/AGENTS.md` (built) | `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, `~/.gemini/AGENTS.md`, `CLAUDE.md` of each Claude Code profile (`~/.cloak/profiles/<profile>/` or `~/.claude/`) |
+| `~/agent-hub/config/skills/<name>.md` (built) | `<name>/SKILL.md` in `~/.agents/skills`, `~/.gemini/skills` and the Claude Code profile's `skills/` |
+
+Roles are not linked anywhere: agents read them directly from `~/agent-hub/config/roles/`, as `AGENTS.md` says.
+
+Harnesses read a skill only as a folder with a `SKILL.md`, so the script creates a folder per skill and links the flat file into it.
+
+In `~/.agents/skills`, read by Codex and OpenCode, `SKILL.md` is a **hard** link: Codex ignores a symlinked file. install.sh rewrites built files in place, which keeps hard links, but editors that save by replacing the file (TextEdit and others) break them and Codex keeps the old version. So **after editing a skill, run `bin/install.sh`**: it finds and repairs broken links.
+
+Work-only skills (`tracker`) are not installed for Claude Code: `CLAUDE_EXCLUDED_SKILLS` in `bin/install.sh`.
+
+## Private settings: `~/agent-hub/local.json`
+
+```json
+{
+  "work": {"github_orgs": ["example-corp"], "paths": ["~/work-projects"]},
+  "opencode": {"default_provider": "github-copilot", "label": "GitHub Copilot", "metered": true}
+}
+```
+
+- `work` — repositories that count as work: a remote in one of these GitHub organisations, or a path under one of these folders. Every harness may work there except `claude-code`.
+- `opencode` — OpenCode can use any provider. `default_provider` is prefixed to bare model ids from `routing.json` (`gemini-4-neon` → `github-copilot/gemini-4-neon`); ids with a `/` are used as they are. `metered: true` means billed per token: routing prefers subscription harnesses, and usage reports show the cost as billed.
+
+The guide and skills for agents contain placeholders (`{{WORK_REPOS}}`, `{{OPENCODE}}`, `{{REPO}}`); install.sh fills them from `local.json` and the repository path, so private names never get into git.
+
+## Git: identity and signing
+
+- Each project has its own address and name for agent commits (`--git-email`, `--git-name`); the server passes them through `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, so whichever global git profile is active does not matter. Without `git_email`, implementers are held.
+- `--signing block|agent|later`. `later`: agents commit unsigned (through `GIT_CONFIG_COUNT`, no config is changed); before pushing the user runs `agent resign <project> --branch <b>`, a rebase that signs. It refuses if the commits are already on a remote, the branch is in use by a job, or there are uncommitted changes.
+- Codex: the server adds both `.git` and `.git/worktrees/<name>` to `--add-dir` (otherwise Codex cannot create `index.lock` in a worktree).
+- `--local-services on`: the user runs the project's services (databases, caches) in Docker on localhost; codex jobs get loopback network access in their sandbox, and every agent is told to use them and never to run docker.
+
+## Setup
+
+```bash
+cp local.example.json ~/agent-hub/local.json   # once: your work organisations and folders, OpenCode provider
+bin/install.sh --dry-run   # show what would change
+bin/install.sh             # apply; running it again changes nothing
+agent server install       # the login service (launchd), runs bin/agent from this repository
+```
+
+New skill: add `config/skills/<name>.md` with `name` and `description` frontmatter, run `bin/install.sh`.
+
+`AGENTS.md` goes into the context of every request of every agent, so keep it short.
+
+## Watching the agents
+
+- `agent ui` — web panel at http://127.0.0.1:8765/ (read-only, local only): the job tree per project with status, model, duration and cost; per job the result, turns, prompt and a live activity log. Port: `AGENT_UI_PORT`, `0` turns it off.
+  Hierarchy: project → task (brief from `logs/<project>/tasks/`, a click shows the file) → orchestrator → steps by role. Several attempts of one role (other harnesses, retries) fold into one row like `implementer ×4` with a chip per attempt. A job continued with `agent reply` appears once per turn, where that turn ran. Jobs without a brief go to "Other jobs".
+  Task view: pipeline progress, flow graph, findings, resources; needs-attention panel, search and filters, browser notifications, role statistics, quota bar. Markdown in results, turns and prompts ("raw text" shows the plain text). The page is `bin/ui.html`, read on every request: panel edits need no restart.
+- The **Live** tab — the harness's live stream (SSE): commands, their output, model messages, edits, errors; "follow" keeps the scroll at the bottom.
+- `agent tail <id>` — the same in the terminal, in colour (`--new` only new lines, `--no-color`); exits when the job ends.
+- `agent wait <id>` for an orchestrator shows its `progress.md` and child jobs.
+- `agent quota [--probe]`, `agent usage <orchestrator-id | task file>`, `agent stats [--project <p>] [--days N]`.
+- Logs: every job writes a `Summary:` line (the first line of its result); the server adds status, duration, cost and the failure reason (`PROBLEM:`).
+
+## Restarts and recovery
+
+- `agent server reload` — new code without stopping jobs: the server exits, launchd starts a new one, which adopts the running harness processes. The easiest way to update.
+- `agent server restart --drain` (or `stop --drain`) — starts nothing new, waits for running jobs to finish, then restarts.
+- A plain `stop` or logging out: running jobs become `interrupted`; after the start they continue in the same agent session.
+- Server crash: harness processes keep running; the new server adopts them (by PID and start time) or collects their result if they have finished.
+- Rebooting the Mac: like a stop. Jobs without a saved session (agy before the end of a turn) run again once, with a note to check partial changes. At most 2 recoveries per job.
+
+## Tests
+
+```bash
+bin/selftest          # offline (fake harnesses) + CLI contract: free, about 2 minutes
+bin/selftest --live   # + live test: each harness on its cheapest model, a memory task through agent reply
+```
+
+**After updating any harness**, run `bin/selftest`. The contract tests check that each CLI still has every flag `bin/agent` relies on and that the models named in `models.md` are still offered.
