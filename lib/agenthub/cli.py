@@ -1,0 +1,615 @@
+"""agent: a small job server that lets agents in different harnesses delegate to each other.
+
+Layout under ~/agent-hub:
+  config/projects/<name>.json      registered projects and their settings (agents never write here)
+  state/jobs/<project>/<id>/       job.json, prompt.md, status, result.md, stdout.log, run.log, cost,
+                                   history/ (earlier turns)
+  state/worktrees/<project>/<branch>/  one git worktree per branch the server was asked to use
+  state/run/                       server pid and log
+  logs/<project>/                  human-readable logs (the server appends job lines there)
+
+Commands:
+  agent project add <repo> [--name N] [--parallel N] [--timeout MIN] [--orchestrators N]
+  agent project list | pause <name> | resume <name> | remove <name>
+  agent server install | uninstall | start | stop | status | run
+  agent status                     server, projects, queues, running jobs
+  agent delegate <role> ...        queue a job, print its id
+  agent wait <id>... [--timeout S] block until the jobs finish, print their results
+  agent reply <id> "message"       continue a finished/blocked job in the same agent session (keeps its context)
+  agent jobs [--project P]         list jobs
+  agent cancel <id>                cancel a queued or running job
+Only the Python standard library is used.
+"""
+import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
+from pathlib import Path
+from .config import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
+from .projects import *  # noqa: F401,F403
+from .routing import *  # noqa: F401,F403
+from .jobs import *  # noqa: F401,F403
+from .prompts import *  # noqa: F401,F403
+from .harness import *  # noqa: F401,F403
+from .usage import *  # noqa: F401,F403
+from .stats import *  # noqa: F401,F403
+from .live import *  # noqa: F401,F403
+from .web import *  # noqa: F401,F403
+from .server import *  # noqa: F401,F403
+
+
+def cmd_project(a):
+    if a.action == "add":
+        repo = git_root(a.target or ".")
+        if not repo:
+            sys.exit("not a git repository")
+        name = slug(a.name or repo.name)
+        old = load_project(name)
+        if old:
+            if Path(old["repo"]).resolve() == repo.resolve():
+                print(f"already registered {name} → {repo}")
+                return
+            sys.exit(f"project name {name} is taken by {old['repo']}; pass --name")
+        cfg = {"name": name, "repo": str(repo), "work": is_work_repo(repo), **PROJECT_DEFAULTS}
+        for k in ("parallel", "orchestrators"):
+            if getattr(a, k) is not None:
+                cfg[k] = getattr(a, k)
+        if a.timeout is not None:
+            cfg["timeout_min"] = a.timeout
+        if a.orchestrator_timeout is not None:
+            cfg["orchestrator_timeout_min"] = a.orchestrator_timeout
+        if a.git_email:
+            cfg["git_email"] = a.git_email
+        cfg["git_name"] = a.git_name or git(repo, "config", "user.name").stdout.strip() or None
+        save_project(cfg)
+        print(f"registered {name} → {repo}" + ("  (work repo: no claude-code)" if cfg["work"] else ""))
+        if not a.git_email:
+            cur = git(repo, "config", "user.email").stdout.strip() or "(none)"
+            print(f"no --git-email: implementers will be held until it is set. Current identity here: {cur}. "
+                  f"Set it with `agent project set {name} --git-email <address> [--git-name <name>]`")
+    elif a.action == "list":
+        for c in all_projects():
+            flag = (" (paused)" if c["paused"] else "") + (" (work)" if c.get("work") else "") + \
+                   f"  git={c.get('git_email') or 'NOT SET'} signing={signing_mode(c)}"
+            print(f"{c['name']}{flag}  {c['repo']}  parallel={c['parallel']} orchestrators={c['orchestrators']} "
+                  f"timeout={c['timeout_min']}m orchestrator-timeout={c.get('orchestrator_timeout_min') or 3 * c['timeout_min']}m "
+                  f"design-approval={c.get('design_approval') or 'auto'} local-services={'on' if c.get('local_services') else 'off'}")
+    else:
+        cfg = load_project(a.target or "")
+        if not cfg:
+            sys.exit(f"no such project: {a.target}")
+        if a.action == "set":
+            for k, v in (("parallel", a.parallel), ("orchestrators", a.orchestrators), ("timeout_min", a.timeout),
+                         ("orchestrator_timeout_min", a.orchestrator_timeout), ("design_approval", a.design_approval),
+                         ("git_email", a.git_email), ("git_name", a.git_name)):
+                if v is not None:
+                    cfg[k] = v
+            if a.local_services:
+                cfg["local_services"] = a.local_services == "on"
+            if a.allow_signing:
+                cfg["signing"] = "agent" if a.allow_signing == "yes" else "block"
+            if a.signing:
+                cfg["signing"] = a.signing
+            cfg.pop("allow_signing", None)
+            save_project(cfg)
+            print(json.dumps(cfg, indent=2))
+            return
+        if a.action == "remove":
+            (PROJECTS / f"{cfg['name']}.json").unlink()
+            print(f"removed {cfg['name']} (jobs, logs and worktrees are kept)")
+        else:
+            cfg["paused"] = a.action == "pause"
+            save_project(cfg)
+            print(f"{cfg['name']} {'paused' if cfg['paused'] else 'resumed'}")
+
+
+def cmd_delegate(a):
+    if a.role not in ROLES:
+        sys.exit(f"unknown role {a.role}; one of {', '.join(ROLES)}")
+    cfg = project_for_path(a.repo)
+    if not cfg:
+        sys.exit(f"{Path(a.repo).resolve()} is not a registered project; the project-owner runs `agent project add`")
+    if bool(a.harness) != bool(a.model):
+        sys.exit("give both --harness and --model, or neither (then config/routing.json decides)")
+    slot = a.slot or "main"
+    if not a.harness:
+        if slot not in slots_of(a.role):
+            sys.exit(f"no slot {slot} for {a.role} in routing.json; slots: {', '.join(slots_of(a.role)) or 'none'}")
+        if not candidates(a.role, slot, cfg["name"]):
+            sys.exit(f"routing.json has no candidates for {a.role}.{slot}")
+    elif a.slot:
+        sys.exit("--slot is for routed jobs; drop it, or drop --harness/--model")
+    if (a.track or a.pipeline or a.design_approval) and a.role != "orchestrator":
+        sys.exit("--pipeline, --track and --design-approval are for orchestrator jobs")
+    pipeline = preset = None
+    if a.track and a.pipeline:
+        sys.exit("give --pipeline or --track (a preset name), not both")
+    if a.track or a.pipeline:
+        try:
+            pipeline, preset = parse_pipeline(a.pipeline or a.track)
+        except ValueError as e:
+            sys.exit(f"--pipeline: {e}")
+    why = claude_refusal(a.harness, cfg, a.role) or role_refusal(a.role, cfg, os.environ.get("AGENT_JOB_ID"))
+    if why:
+        sys.exit(f"refused: {why}")
+    job_id = f"{now():%Y%m%d-%H%M%S}-{a.role}-{secrets.token_hex(2)}"
+    d = JOBS / cfg["name"] / job_id
+    d.mkdir(parents=True)
+    job = {
+        "id": job_id, "project": cfg["name"], "role": a.role, "harness": a.harness or "auto",
+        "model": a.model or f"{a.role}.{slot}", "effort": a.effort,
+        "route": None if a.harness else {"slot": slot, "tried": [], "fallbacks": []}, "repo": cfg["repo"],
+        "track": preset if pipeline else None, "pipeline": pipeline, "design_approval": a.design_approval, "branch": a.branch, "task": a.task,
+        "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs],
+        "parent": os.environ.get("AGENT_JOB_ID"), "created": now().isoformat(timespec="seconds"),
+        "turn": 0, "session": None, "workdir": None,
+    }
+    (d / "job.json").write_text(json.dumps(job, indent=2))
+    (d / "status").write_text("queued")
+    if cfg["paused"]:
+        print(f"warning: project {cfg['name']} is paused; the job waits until it is resumed", file=sys.stderr)
+    if not server_pid():
+        print("warning: agent server is not running; the job waits until it starts", file=sys.stderr)
+    print(job_id)
+
+
+def cmd_wait(a):
+    deadline = time.time() + a.timeout
+    dirs = {}
+    for i in a.ids:
+        d = find_job(i)
+        if not d:
+            sys.exit(f"no such job: {i}")
+        dirs[i] = d
+    while True:
+        st = {i: read(d / "status").strip() for i, d in dirs.items()}
+        if all(s in FINAL for s in st.values()) or time.time() >= deadline:
+            break
+        time.sleep(TICK)
+    pending = [i for i, s in st.items() if s not in FINAL]
+    for i, d in dirs.items():
+        sm = job_summary(d)
+        print(f"=== {i}: {st[i]} (turn {sm['turn']}, {sm['role']} {sm['harness']}/{sm['model']}, {fmt_secs(sm['seconds'])})")
+        if sm["role"] == "orchestrator":
+            prog = [l for l in read(d / "progress.md").splitlines() if l.strip()]
+            if prog:
+                print("progress:\n" + "\n".join("  " + l for l in prog[-8:]))
+            print("jobs:\n" + jobs_table(d))
+        if st[i] in FINAL:
+            res = read(d / "result.md").strip() or f"(no result; see {d / 'run.log'})"
+            if len(res) > a.max_chars:
+                res = res[: a.max_chars] + f"\n… truncated, full text: {d / 'result.md'}"
+            print(f"result file: {d / 'result.md'}\n{res}\n")
+    if pending:
+        print(f"still running: {' '.join(pending)} — call wait again")
+        sys.exit(2)
+
+
+def cmd_reply(a):
+    d = find_job(a.id)
+    if not d:
+        sys.exit(f"no such job: {a.id}")
+    job = json.loads(read(d / "job.json"))
+    st = read(d / "status").strip()
+    if st not in FINAL or st in ("rejected", "cancelled"):
+        sys.exit(f"job is {st}; reply works on done, blocked, failed or timeout jobs")
+    if not job.get("session") and not job.get("not_started"):
+        sys.exit("this job has no saved agent session; delegate a new job instead")
+    # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
+    if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
+        sys.exit(f"the previous turn's process {job['pid']} is still running (it holds the agent session); "
+                 "wait for it or cancel it first")
+    msg = {"message": a.message, "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs],
+           "from": os.environ.get("AGENT_JOB_ID") or "project-owner", "at": now().isoformat(timespec="seconds")}
+    (d / "pending_reply.json").write_text(json.dumps(msg, indent=2))
+    (d / "status").write_text("queued")
+    print(f"{a.id} queued for turn {job.get('turn', 1) + 1}; wait on the same id")
+
+
+def cmd_jobs(a):
+    pattern = f"{a.project}/*" if a.project else "*/*"
+    rows = sorted(JOBS.glob(pattern), key=lambda d: d.name)[-a.last:]
+    for d in rows:
+        j = json.loads(read(d / "job.json", "{}"))
+        print(f"{j.get('project', '?'):14} {d.name}  {read(d / 'status').strip():9} "
+              f"{j.get('harness')}/{j.get('model')}  {j.get('task', '')[:50]}")
+
+
+def cmd_cancel(a):
+    d = find_job(a.id)
+    if not d:
+        sys.exit(f"no such job: {a.id}")
+    st = read(d / "status").strip()
+    if st in ("queued", "interrupted"):
+        (d / "pending_reply.json").unlink(missing_ok=True)
+        (d / "status").write_text("cancelled")
+        print("cancelled")
+    elif st == "running":
+        (d / "cancel").write_text(now().isoformat())
+        print("cancel requested; the server stops it within a few seconds")
+    else:
+        print(f"job already {st}")
+
+
+def cmd_resign(a):
+    """Re-sign every commit of a branch that is not pushed yet: rebase --force-rebase --gpg-sign onto its base."""
+    cfg = load_project(a.project)
+    if not cfg:
+        sys.exit(f"no such project: {a.project}")
+    repo = Path(cfg["repo"])
+    branch = a.branch or git(repo, "branch", "--show-current").stdout.strip()
+    if not branch:
+        sys.exit("no branch: pass --branch")
+    if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+        sys.exit(f"no local branch {branch}")
+    busy = [c.name for c in (JOBS / cfg["name"]).glob("*") if (c / "job.json").exists()
+            and read(c / "status").strip() in ("queued", "running", "interrupted")
+            and json.loads(read(c / "job.json")).get("branch") == branch]
+    if busy:
+        sys.exit(f"jobs still work on {branch}: {' '.join(busy)}")
+    onto = a.onto
+    if not onto:
+        head = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+        onto = head or next((b for b in ("origin/main", "origin/master", "main", "master")
+                             if git(repo, "rev-parse", "--verify", "--quiet", b).returncode == 0), None)
+    if not onto:
+        sys.exit("cannot find the base branch: pass --onto")
+    base = git(repo, "merge-base", onto, branch).stdout.strip()
+    commits = git(repo, "rev-list", "--reverse", f"{base}..{branch}").stdout.split()
+    if not commits:
+        sys.exit(f"{branch} has no commits on top of {onto}")
+    on_remote = git(repo, "branch", "-r", "--contains", commits[0]).stdout.strip()
+    if on_remote:
+        sys.exit(f"refused: commits of {branch} are already on a remote ({on_remote.split()[0]}); "
+                 "re-signing would need a force-push")
+    wt = None
+    for block in git(repo, "worktree", "list", "--porcelain").stdout.split("\n\n"):
+        lines = dict(l.split(" ", 1) for l in block.splitlines() if " " in l)
+        if lines.get("branch") == f"refs/heads/{branch}":
+            wt = Path(lines["worktree"])
+    if wt and git(wt, "status", "--porcelain").stdout.strip():
+        sys.exit(f"refused: {wt} has uncommitted changes")
+    print(f"{len(commits)} commit(s) of {branch} on top of {onto} ({base[:8]}):")
+    print(git(repo, "log", "--format=  %h %G? %an  %s", f"{base}..{branch}").stdout.rstrip())
+    print("(%G?: N = unsigned, G = good signature)")
+    if not a.yes:
+        if input(f"Re-sign them{' in ' + str(wt) if wt else ''}? [y/N] ").strip().lower() != "y":
+            sys.exit("nothing changed")
+    merges = git(repo, "rev-list", "--merges", f"{base}..{branch}").stdout.strip()
+    rebase = ["rebase", "--force-rebase", "--gpg-sign", *(["--rebase-merges"] if merges else []), base]
+    renv = dict(os.environ, **identity_env(cfg))
+    key_owner = git(repo, "config", "user.email").stdout.strip()
+    if cfg.get("git_email") and key_owner.lower() != cfg["git_email"].lower():
+        print(f"warning: your active git profile is {key_owner}; its signing key may not match "
+              f"{cfg['git_email']} (GitHub then shows the commits as unverified)")
+    if wt:
+        r = subprocess.run(["git", "-C", str(wt), *rebase], env=renv)
+    else:  # not checked out anywhere: use a temporary worktree
+        tmp = STATE / "run" / f"resign-{slug(branch)}"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "--quiet", str(tmp), branch], check=True)
+        try:
+            r = subprocess.run(["git", "-C", str(tmp), *rebase], env=renv)
+        finally:
+            subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(tmp)])
+    if r.returncode != 0:
+        sys.exit("rebase failed; run `git rebase --abort` in that worktree if it is still in progress")
+    print(git(repo, "log", "--format=  %h %G? %s", f"{base}..{branch}").stdout.rstrip())
+    print(f"re-signed {branch}; push when ready")
+
+
+def cmd_routing(a):
+    if a.action == "clear":
+        marks = down_marks()
+        keep = {k: v for k, v in marks.items() if a.key and not (k == a.key or k.startswith(a.key + "/"))}
+        DOWN_FILE.write_text(json.dumps(keep, indent=2)) if RUN.exists() else None
+        print(f"cleared {len(marks) - len(keep)} mark(s)")
+        return
+    cfg = load_project(a.project) if a.project else None
+    if a.project and not cfg:
+        sys.exit(f"no such project: {a.project}")
+    marks = down_marks()
+    r = routing()
+    if a.markdown:
+        print("| Role | Slot | Priority (first = preferred) |\n|---|---|---|")
+    for role, slots in (r.get("roles") or {}).items():
+        for slot in slots:
+            cs = candidates(role, slot, cfg["name"] if cfg else None)
+            if a.markdown:
+                print(f"| {role} | {slot} | " + " → ".join(
+                    f"{c['harness']} `{c['model']}`" + (f" {c['effort']}" if c.get("effort") else "") for c in cs) + " |")
+                continue
+            parts = []
+            for c in cs:
+                tag = ""
+                if cfg and claude_refusal(c["harness"], cfg, role):
+                    tag = " [refused here]"
+                elif is_down(c, marks):
+                    m = is_down(c, marks)
+                    tag = f" [down: {m['kind']} until {dt.datetime.fromtimestamp(m['until']):%H:%M}]"
+                parts.append(ckey(c) + tag)
+            print(f"{role + '.' + slot:<20} " + "  →  ".join(parts))
+    if a.markdown:
+        rules = r.get("constraints") or {}
+        if rules:
+            print("\nConstraints: " + "; ".join(f"`{k}` " + ", ".join(f"{x} {y}" for x, y in v.items())
+                                               for k, v in rules.items()))
+        return
+    if marks:
+        print("\nDown now:")
+        for k, v in marks.items():
+            print(f"  {k:<28} {v['kind']:<6} until {dt.datetime.fromtimestamp(v['until']):%H:%M}  {v['reason'][:100]}")
+        print(f"(clear with `{SELF} routing clear [<harness>]`)")
+
+
+def cmd_usage(a):
+    if a.target and JOB_ID.match(a.target):
+        d = find_job(a.target)
+        if not d:
+            sys.exit(f"no job {a.target}")
+        pairs = task_jobs(d.parent.name, root=a.target)
+    elif a.target:
+        name = Path(a.target).name
+        hits = [p for p in LOGS.glob(f"*/tasks/{name}")] if not a.project else [LOGS / a.project / "tasks" / name]
+        hits = [h for h in hits if h.exists()]
+        if len(hits) != 1:
+            sys.exit(f"task file {name}: {'not found' if not hits else 'in several projects, pass --project'}")
+        pairs = task_jobs(hits[0].parent.parent.name, task=name)
+    else:
+        sys.exit("give an orchestrator job id or a task file name")
+    s = summarize(pairs)
+    print(json.dumps(s, indent=2) if a.json else usage_text(s))
+
+
+def cmd_stats(a):
+    projects = [a.project] if a.project else [c["name"] for c in all_projects()]
+    if a.project and not load_project(a.project):
+        sys.exit(f"no such project: {a.project}")
+    rows = collect(projects, a.days)
+    if a.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print(stats_text(rows, (a.project or "all projects") + (f", last {a.days} days" if a.days else "")))
+
+
+def cmd_quota(a):
+    if a.probe:
+        w = RUN / "probe"
+        w.mkdir(parents=True, exist_ok=True)
+        print("probing claude (haiku) and codex (luna) with one tiny call each …", file=sys.stderr, flush=True)
+        probe(w)
+    if Path(AGY).exists():
+        refresh_agy()
+    refresh_codex()  # newest codex session on this machine: the quota is per account
+    q = quota_view()
+    print(json.dumps(q, indent=2) if a.json else quota_text(q))
+
+
+def cmd_tail(a):
+    d = find_job(a.id)
+    if not d:
+        sys.exit(f"no such job: {a.id}")
+    color = sys.stdout.isatty() and not a.no_color
+    job = json.loads(read(d / "job.json", "{}"))
+    print(f"{job.get('role')} {job.get('harness')}/{job.get('model')} — {a.id}  [output: {output_mode(job)}]", flush=True)
+    try:
+        for k, text in follow(d, from_start=not a.new):
+            if k == "tick":
+                continue
+            if k == "end":
+                print(f"\n── job {text} ──")
+                return
+            for l in text.splitlines() or [""]:
+                prefix = {"msg": "» ", "think": "~ ", "edit": "✎ ", "tool": "· ", "err": "! ", "info": "# "}.get(k, "")
+                line = prefix + l
+                print(f"\033[{ANSI[k]}m{line}\033[0m" if color else line, flush=True)
+    except KeyboardInterrupt:
+        pass
+    except BrokenPipeError:  # e.g. piped into head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def cmd_ui(a):
+    import urllib.request
+    url = f"http://127.0.0.1:{a.port}/"
+    try:
+        urllib.request.urlopen(url + "api/jobs", timeout=2)
+        print(url)
+        if not a.no_open:
+            subprocess.run(["open", url])
+        return
+    except OSError:
+        pass
+    print(f"{url}  (server UI not reachable; serving from this process, Ctrl-C to stop)")
+    srv = start_ui(a.port)
+    if not srv:
+        sys.exit(f"port {a.port} is busy")
+    if not a.no_open:
+        subprocess.run(["open", url])
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+
+
+def is_managed():
+    """The login service exists and runs this hub (a test hub must never stop or start the real service)."""
+    try:
+        return plistlib.loads(PLIST.read_bytes()).get("WorkingDirectory") == str(HOME)
+    except (OSError, ValueError):
+        return False
+
+
+def launchctl(*args):
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+
+
+def cmd_server(a):
+    pid = server_pid()
+    domain = f"gui/{os.getuid()}"
+    if a.action == "install":
+        RUN.mkdir(parents=True, exist_ok=True)
+        PLIST.parent.mkdir(parents=True, exist_ok=True)
+        plist = {
+            "Label": LABEL,
+            "ProgramArguments": [sys.executable, str(SELF), "server", "run"],
+            "RunAtLoad": True,
+            "KeepAlive": {"SuccessfulExit": False},  # restart after a crash, not after a clean stop
+            "WorkingDirectory": str(HOME),
+            "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(Path.home())},
+            "StandardOutPath": str(SERVER_LOG), "StandardErrorPath": str(SERVER_LOG),
+        }
+        if pid and not launchctl("print", f"{domain}/{LABEL}").returncode == 0:
+            os.kill(pid, signal.SIGTERM); time.sleep(3)  # replace a manually started server
+        PLIST.write_bytes(plistlib.dumps(plist))
+        launchctl("bootout", f"{domain}/{LABEL}")
+        r = launchctl("bootstrap", domain, str(PLIST))
+        print(f"installed {PLIST}" if r.returncode == 0 else f"bootstrap failed: {r.stderr.strip()}")
+    elif a.action == "uninstall":
+        launchctl("bootout", f"{domain}/{LABEL}")
+        PLIST.unlink(missing_ok=True)
+        print("uninstalled")
+    elif a.action == "status":
+        managed = is_managed()
+        print(f"server: {'running, pid ' + str(pid) if pid else 'stopped'}"
+              f"{' (login service)' if managed else ''}; log {SERVER_LOG}")
+    elif a.action == "reload":
+        if not pid:
+            sys.exit("server is not running")
+        if not is_managed():
+            sys.exit("reload needs the login service (it restarts the server); use restart")
+        os.kill(pid, signal.SIGHUP)
+        for _ in range(30):
+            time.sleep(1)
+            new = server_pid()
+            if new and new != pid:
+                print(f"reloaded: pid {pid} → {new}; running jobs were adopted")
+                return
+        print(f"sent reload to {pid}; check `agent server status`")
+    elif a.action == "restart":
+        a.action = "stop"; cmd_server(a)
+        for _ in range(30):  # the old process may still be shutting down; starting now would see it as running
+            if not server_pid():
+                break
+            time.sleep(1)
+        a.action = "start"; cmd_server(a)
+    elif a.action == "stop" and a.drain and pid:
+        DRAIN.write_text(now().isoformat())
+        print(f"draining: no new jobs start; waiting up to {a.timeout} s for running jobs to finish …", flush=True)
+        end = time.time() + a.timeout
+        while server_pid() and time.time() < end:
+            time.sleep(2)
+        if server_pid():
+            DRAIN.unlink(missing_ok=True)
+            sys.exit("jobs still running; drain cancelled, server keeps running")
+        if is_managed():
+            launchctl("bootout", f"{domain}/{LABEL}")
+        print("drained and stopped")
+    elif a.action == "stop":
+        if is_managed():
+            launchctl("bootout", f"{domain}/{LABEL}")
+            print("stopped the login service (it starts again at next login, or with `agent server start`)")
+        elif pid:
+            os.kill(pid, signal.SIGTERM)
+            print(f"stopped {pid}")
+        else:
+            print("not running")
+    elif a.action == "start":
+        if pid:
+            print(f"already running, pid {pid}")
+        elif is_managed():
+            r = launchctl("bootstrap", domain, str(PLIST))
+            print("started the login service" if r.returncode == 0 else f"failed: {r.stderr.strip()}")
+        else:
+            RUN.mkdir(parents=True, exist_ok=True)
+            p = subprocess.Popen([sys.executable, str(SELF), "server", "run"], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=open(SERVER_LOG, "a"), stderr=subprocess.STDOUT)
+            time.sleep(1)
+            print(f"started, pid {p.pid}" if p.poll() is None else f"failed to start, see {SERVER_LOG}")
+    elif a.action == "run":
+        serve()
+
+
+def cmd_status(a):
+    cmd_server(argparse.Namespace(action="status"))
+    for cfg in all_projects():
+        sts = [read(s).strip() for s in JOBS.glob(f"{cfg['name']}/*/status")]
+        print(f"\n{cfg['name']}{' (paused)' if cfg['paused'] else ''}: "
+              f"{sts.count('queued')} queued, {sts.count('running')} running, limit {cfg['parallel']}")
+        for st in sorted(JOBS.glob(f"{cfg['name']}/*/status")):
+            if read(st).strip() == "running":
+                j = json.loads(read(st.parent / "job.json", "{}"))
+                print(f"  ▶ {st.parent.name} turn {j.get('turn', 1)}  {j.get('harness')}/{j.get('model')}  "
+                      f"{j.get('task', '')[:50]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="agent", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("project")
+    s.add_argument("action", choices=["add", "list", "set", "pause", "resume", "remove"])
+    s.add_argument("target", nargs="?", help="repo path for add, project name otherwise")
+    s.add_argument("--name"); s.add_argument("--parallel", type=int); s.add_argument("--orchestrators", type=int)
+    s.add_argument("--timeout", type=int, help="minutes per job turn")
+    s.add_argument("--orchestrator-timeout", type=int, help="minutes per orchestrator turn (default 3 × --timeout)")
+    s.add_argument("--design-approval", choices=["auto", "owner", "user"],
+                   help="default for this project: who picks the design option (auto = orchestrator)")
+    s.add_argument("--git-email", help="author/committer address for agent commits in this repo (required for implementers)")
+    s.add_argument("--git-name", help="author/committer name for agent commits (default: user.name at registration)")
+    s.add_argument("--local-services", choices=["on", "off"],
+                   help="the user runs the project's services (Docker) on localhost: codex jobs get loopback network "
+                        "access in their sandbox, and every agent is told to use them and never to run docker")
+    s.add_argument("--allow-signing", choices=["yes", "no"], help="same as --signing agent / block")
+    s.add_argument("--signing", choices=["block", "agent", "later"],
+                   help="commits when commit.gpgSign=true: block the job (default), let agents sign (cached passphrase), "
+                        "or later: agents commit unsigned and the user runs `agent resign` before pushing")
+    s.set_defaults(fn=cmd_project)
+    s = sub.add_parser("server")
+    s.add_argument("action", choices=["install", "uninstall", "start", "stop", "restart", "reload", "status", "run"])
+    s.add_argument("--drain", action="store_true", help="stop/restart: start nothing new, wait for running jobs to finish")
+    s.add_argument("--timeout", type=int, default=7200, help="--drain: seconds to wait (default 7200)")
+    s.set_defaults(fn=cmd_server)
+    s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("delegate")
+    s.add_argument("role"); s.add_argument("--repo", default=".")
+    s.add_argument("--branch")
+    s.add_argument("--harness", choices=["codex", "agy", "opencode", "claude-code"],
+                   help="omit with --model: config/routing.json picks (see `agent routing`)")
+    s.add_argument("--model"); s.add_argument("--effort")
+    s.add_argument("--slot", help="routing slot, default main (architect, implementer, researcher: helper; reviewer: second, third)")
+    s.add_argument("--pipeline", help="orchestrator only: blocks joined by '>' or a preset, e.g. "
+                   "'explore:2 > design:pair > implement:pair > review:pair > fix:2' (feature-dev, Pipelines); forced")
+    s.add_argument("--track", choices=list(PRESETS), help="orchestrator only: a preset pipeline (same as --pipeline <preset>)")
+    s.add_argument("--design-approval", choices=["auto", "owner", "user"],
+                   help="orchestrator only: who picks the design option — auto (orchestrator), owner (project-owner), user")
+    s.add_argument("--task", required=True); s.add_argument("--inputs", nargs="*", default=[])
+    s.set_defaults(fn=cmd_delegate)
+    s = sub.add_parser("reply"); s.add_argument("id"); s.add_argument("message")
+    s.add_argument("--inputs", nargs="*", default=[]); s.set_defaults(fn=cmd_reply)
+    s = sub.add_parser("wait"); s.add_argument("ids", nargs="+")
+    s.add_argument("--timeout", type=int, default=540); s.add_argument("--max-chars", type=int, default=8000)
+    s.set_defaults(fn=cmd_wait)
+    s = sub.add_parser("jobs"); s.add_argument("--project"); s.add_argument("--last", type=int, default=20)
+    s.set_defaults(fn=cmd_jobs)
+    s = sub.add_parser("cancel"); s.add_argument("id"); s.set_defaults(fn=cmd_cancel)
+    s = sub.add_parser("resign", help="re-sign the unpushed commits of a branch (signing: later projects); run by the user")
+    s.add_argument("project"); s.add_argument("--branch"); s.add_argument("--onto", help="base, default origin/HEAD")
+    s.add_argument("--yes", action="store_true"); s.set_defaults(fn=cmd_resign)
+    s = sub.add_parser("routing", help="show the routing table (config/routing.json) and harnesses marked down")
+    s.add_argument("action", nargs="?", choices=["show", "clear"], default="show"); s.add_argument("key", nargs="?")
+    s.add_argument("--project"); s.add_argument("--markdown", action="store_true"); s.set_defaults(fn=cmd_routing)
+    s = sub.add_parser("usage", help="resources a task used: tokens and cost per provider, time per role and model")
+    s.add_argument("target", nargs="?", help="orchestrator (or any root) job id, or a task file name")
+    s.add_argument("--project"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_usage)
+    s = sub.add_parser("stats", help="role statistics: findings that held up, success rates, rework, cost")
+    s.add_argument("--project"); s.add_argument("--days", type=int); s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_stats)
+    s = sub.add_parser("quota", help="used share of the 5-hour and 7-day windows: claude-code, codex, agy")
+    s.add_argument("--probe", action="store_true", help="one tiny claude and codex call for fresh values")
+    s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_quota)
+    s = sub.add_parser("tail", help="follow a job's harness output live, readable")
+    s.add_argument("id"); s.add_argument("--new", action="store_true", help="only output from now on")
+    s.add_argument("--no-color", action="store_true"); s.set_defaults(fn=cmd_tail)
+    s = sub.add_parser("ui", help="open the read-only web UI (served by the login service on 127.0.0.1)")
+    s.add_argument("--port", type=int, default=UI_PORT or 8765); s.add_argument("--no-open", action="store_true")
+    s.set_defaults(fn=cmd_ui)
+    a = ap.parse_args()
+    a.fn(a)
