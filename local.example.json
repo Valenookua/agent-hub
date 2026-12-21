@@ -1,0 +1,14 @@
+{
+  "_doc": "Copy to ~/agent-hub/local.json (never commit it). Machine-local settings that stay out of the repository.",
+  "opencode": {
+    "_doc": "OpenCode can use any provider. default_provider is prefixed to bare model ids in routing.json; metered: billed per token (routing prefers subscription harnesses, usage shows it as billed).",
+    "default_provider": "github-copilot",
+    "label": "GitHub Copilot",
+    "metered": true
+  },
+  "work": {
+    "_doc": "Work repositories: every harness may work there except claude-code. Matched by GitHub org of a remote, or by path.",
+    "github_orgs": ["example-corp"],
+    "paths": ["~/work-projects"]
+  }
+}
