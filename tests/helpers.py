@@ -34,6 +34,7 @@ class Hub:
         self.fake_state = self.tmp / "fake"
         self.env = dict(self.git_env, AGENT_HUB=str(self.hub), AGENT_TICK=str(tick), AGENT_UI_PORT="0")
         self.env.pop("AGENT_JOB_ID", None)
+        self.env.pop("CLAUDE_CONFIG_DIR", None)  # tests set it through local.json when they need it
         if fakes:
             self.env.update(PATH=f"{FAKES}:{os.environ['PATH']}", AGY_BIN=str(FAKES / "agy"),
                             CLAUDE_BIN=str(FAKES / "claude"),  # an inherited CLAUDE_BIN must not reach the real CLI

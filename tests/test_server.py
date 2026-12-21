@@ -63,6 +63,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((self.h.job_dir(ids["opencode"]) / "cost").read_text(), "0.0024")
 
     def test_claude_code_roles_sandbox_and_resume(self):
+        local = json.loads((self.h.hub / "local.json").read_text())
+        cfg_dir = self.h.tmp / "claude-config"
+        (self.h.hub / "local.json").write_text(json.dumps({**local, "claude_config_dir": str(cfg_dir)}))
         self.h.start()
         ch = mc.make()
         rev = self.h.delegate("reviewer", "claude-code", "claude-opus-5-5", mc.turn1_task(ch))
@@ -79,7 +82,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(rw[rw.index("--permission-mode") + 1], "acceptEdits")
         self.assertTrue(json.loads(rw[rw.index("--settings") + 1])["sandbox"]["enabled"])
         self.assertIn("--add-dir", rw)
-        self.assertTrue(calls["claude-opus-5-5"]["claude_config_dir"])
+        self.assertEqual(calls["claude-opus-5-5"]["claude_config_dir"], str(cfg_dir))
         first = self.h.job(rev)["session"]
         self.assertTrue(first)
         self.h.agent("reply", rev, mc.turn2_message(ch))
@@ -460,6 +463,11 @@ class ServerTest(unittest.TestCase):
         r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "agy", "--model", "m",
                          "--task", "t", check=False)
         self.assertEqual(r.returncode, 0)  # personal repositories are not affected
+
+    def test_claude_keeps_its_default_config_dir_when_none_is_set(self):
+        self.h.start()
+        self.h.wait(self.h.delegate("reviewer", "claude-code", "claude-opus-5-5", "t"))
+        self.assertIsNone(self.h.calls("claude")[-1]["claude_config_dir"])
 
     def test_unreadable_local_json_stops_instead_of_dropping_the_policy(self):
         (self.h.hub / "local.json").write_text("{not json")
