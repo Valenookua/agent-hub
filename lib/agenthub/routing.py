@@ -1,0 +1,147 @@
+"""config/routing.json: candidates per role and slot, harnesses marked down, failure classification."""
+import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
+from pathlib import Path
+from .config import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
+from .projects import *  # noqa: F401,F403
+from .quota import *  # noqa: F401,F403
+from .pipeline import *  # noqa: F401,F403
+
+
+def family(model):
+    m = (model or "").lower().split("/")[-1]
+    return next((f for p, f in FAMILIES if m.startswith(p)), "other")
+
+
+def routing():
+    try:
+        return json.loads(read(ROUTING_FILE, "{}") or "{}")
+    except ValueError as e:
+        raise SystemExit(f"config/routing.json is not valid JSON: {e}")
+
+
+def candidates(role, slot, project=None):
+    r = routing()
+    over = ((r.get("projects") or {}).get(project or "") or {}).get(role, {})
+    return list(over.get(slot) or (r.get("roles") or {}).get(role, {}).get(slot) or [])
+
+
+def slots_of(role):
+    return list(((routing().get("roles") or {}).get(role) or {}).keys())
+
+
+def down_marks():
+    try:
+        marks = json.loads(read(DOWN_FILE, "{}") or "{}")
+    except ValueError:
+        marks = {}
+    t = time.time()
+    return {k: v for k, v in marks.items() if v.get("until", 0) > t}
+
+
+def mark_down(key, kind, reason):
+    marks = down_marks()
+    minutes = (routing().get("down_minutes") or {}).get(kind, 60)
+    marks[key] = {"kind": kind, "reason": reason[:300], "until": time.time() + minutes * 60,
+                  "since": now().isoformat(timespec="seconds")}
+    RUN.mkdir(parents=True, exist_ok=True)
+    DOWN_FILE.write_text(json.dumps(marks, indent=2))
+    log(f"marked down {key} ({kind}, {minutes} min): {reason[:120]}")
+
+
+def is_down(c, marks=None):
+    marks = down_marks() if marks is None else marks
+    return marks.get(c["harness"]) or marks.get(f"{c['harness']}/{c['model']}")
+
+
+def ckey(c):
+    return f"{c['harness']}/{c['model']}" + (f"/{c['effort']}" if c.get("effort") else "")
+
+
+def sibling_models(job, role, slot):
+    """Models already bound to other jobs of the same parent and branch in role.slot (or the latest implementer)."""
+    out = set()
+    pdir = JOBS / job["project"]
+    for c in sorted(pdir.glob("*/job.json")):
+        try:
+            o = json.loads(c.read_text())
+        except ValueError:
+            continue
+        if o.get("id") == job["id"] or o.get("role") != role or o.get("harness") == "auto":
+            continue
+        if (o.get("route") or {}).get("slot", "main") != slot:
+            continue
+        if role in ("implementer", "researcher"):  # the latest one of that slot on this branch (explicit jobs count as main)
+            if job.get("branch") and o.get("branch") == job["branch"]:
+                out = {o.get("model")}
+            continue
+        if o.get("parent") == job.get("parent") and o.get("branch") == job.get("branch"):
+            out.add(o.get("model"))
+    return out
+
+
+def route_problems(job, c):
+    """Why candidate c may not run this routed job (constraints from routing.json), or None."""
+    role, slot = job["role"], (job.get("route") or {}).get("slot", "main")
+    rule = (routing().get("constraints") or {}).get(f"{role}.{slot}") or {}
+    others = rule.get("other_family_than") or []
+    for ref in [others] if isinstance(others, str) else others:  # one "role.slot" or a list of them
+        r2, s2 = (ref.split(".") + ["main"])[:2]
+        if family(c["model"]) in {family(m) for m in sibling_models(job, r2, s2) if m}:
+            return f"same model family as {ref}"
+    if rule.get("not_same_model_as"):
+        r2, s2 = (rule["not_same_model_as"].split(".") + ["main"])[:2]
+        if c["model"] in sibling_models(job, r2, s2):
+            return f"same model as {rule['not_same_model_as']}"
+    return None
+
+
+def quota_low(c):
+    """Why a candidate's subscription is (nearly) used up, from the last known quota; None if fine or unknown."""
+    e = quota_view().get(c["harness"])
+    min_left = routing().get("quota_min_remaining_pct", 10)
+    for k, w in ((e or {}).get("windows") or {}).items():
+        if w.get("status") == "rejected" or 100 - (w.get("used") or 0) < min_left:
+            return f"quota: {k} window {w.get('used', 0):.0f}% used"
+    return None
+
+
+def pick_route(job, cfg, running):
+    """(candidate, None) to start now; (None, None) to wait; (None, reason) when nothing can ever run it."""
+    route = job.get("route") or {}
+    marks, tried = down_marks(), set(route.get("tried") or [])
+    busy = lambda h: sum(x["job"]["harness"] == h and x["job"]["role"] != "orchestrator" for x in running) \
+        >= harness_limit(h)
+    usable, skipped = [], []
+    for c in candidates(job["role"], route.get("slot", "main"), cfg["name"]):
+        why = ("tried" if ckey(c) in tried else None) or claude_refusal(c["harness"], cfg, job["role"]) \
+            or (f"down: {is_down(c, marks)['reason'][:80]}" if is_down(c, marks) else None) or route_problems(job, c)
+        (skipped if why else usable).append((c, why))
+    low = [(c, w) for c, _ in usable if (w := quota_low(c))]
+    if low and len(low) < len(usable):  # prefer candidates with quota left; if none has, try anyway
+        usable = [(c, w) for c, w in usable if c not in [x for x, _ in low]]
+    if not usable:
+        return None, "no usable candidate: " + "; ".join(f"{ckey(c)} ({w})" for c, w in skipped) if skipped \
+            else f"no candidates for {job['role']}.{route.get('slot', 'main')} in routing.json"
+    first = usable[0][0]
+    if job["role"] == "orchestrator" or not busy(first["harness"]):
+        return first, None
+    if (routing().get("when_busy") or "wait") == "next_subscription":
+        for c, _ in usable[1:]:
+            if c["harness"] not in METERED and not busy(c["harness"]):
+                return c, None
+    return None, None
+
+
+def harness_failure(d, error):
+    """(kind, text) when a failed run looks like the harness could not serve it (quota, licence, model)."""
+    res = read(d / "result.md")
+    if res.strip() and not res.lstrip().startswith("SERVER:") and "STATUS:" in res:
+        return None  # the agent itself answered: not a harness failure
+    text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], read(d / "stdout.log")[-4000:]]))
+    for kind, rx in (("quota", QUOTA_RE), ("auth", AUTH_RE), ("model", MODEL_RE)):
+        m = rx.search(text)
+        if m:
+            line = next((l for l in text.splitlines() if m.group(0) in l), m.group(0))
+            return kind, line.strip()[:300]
+    return None
