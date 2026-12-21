@@ -1,0 +1,1 @@
+{"_comment": "Max simultaneous role jobs per harness across all projects (orchestrators not counted). Read every tick; no restart needed.", "harness": {"agy": 3, "opencode": 2, "codex": 3, "claude-code": 4}}
