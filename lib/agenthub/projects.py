@@ -58,7 +58,7 @@ def load_project(name):
 
 def save_project(cfg):
     PROJECTS.mkdir(parents=True, exist_ok=True)
-    (PROJECTS / f"{cfg['name']}.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    write_atomic(PROJECTS / f"{cfg['name']}.json", json.dumps(cfg, indent=2) + "\n")
 
 
 def all_projects():

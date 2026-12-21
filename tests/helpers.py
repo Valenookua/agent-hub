@@ -36,6 +36,7 @@ class Hub:
         self.env.pop("AGENT_JOB_ID", None)
         if fakes:
             self.env.update(PATH=f"{FAKES}:{os.environ['PATH']}", AGY_BIN=str(FAKES / "agy"),
+                            CLAUDE_BIN=str(FAKES / "claude"),  # an inherited CLAUDE_BIN must not reach the real CLI
                             FAKE_STATE=str(self.fake_state))
         self.env["CODEX_HOME"] = str(self.tmp / "codex")  # never the user's codex sessions
         self.server = None

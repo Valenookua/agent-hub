@@ -1,4 +1,5 @@
 """Command lines per harness, work directories, collecting results."""
+import hashlib
 import json
 from pathlib import Path
 
@@ -16,6 +17,11 @@ def workdir_for(job):
     if not job.get("branch"):
         return repo
     wt = WORKTREES / job["project"] / slug(job["branch"])
+    if wt.exists() and git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != job["branch"]:
+        # slug() is not one-to-one (feat/a-b, feat/a/b, Feat/A-B): another branch has this folder
+        wt = wt.with_name(f"{wt.name}-{hashlib.sha1(job['branch'].encode()).hexdigest()[:8]}")
+        if wt.exists() and git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != job["branch"]:
+            raise RuntimeError(f"worktree {wt} holds another branch, not {job['branch']}")
     if not wt.exists():
         wt.parent.mkdir(parents=True, exist_ok=True)
         exists = git(repo, "rev-parse", "--verify", "--quiet", job["branch"]).returncode == 0
@@ -165,6 +171,9 @@ def collect_result(r):
                 (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")
         prev = float(read(d / "cost", "0") or 0)
         (d / "cost").write_text(f"{prev + float(data.get('total_cost_usd') or 0):.4f}")
+    if not error and not read(d / "result.md").strip():  # every harness: an empty answer is not a result
+        error = f"{job['harness']} produced no output"
+        (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")
     if session:
         job["session"] = session
         save_job(d, job)

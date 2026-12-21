@@ -83,9 +83,6 @@ CLAUDE = os.environ.get("CLAUDE_BIN", "claude")
 
 
 # Claude Code reads its account from a cloak profile; the login service does not inherit the shell's variable.
-CLAUDE_CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".cloak/profiles/home")
-
-
 # standing user approval in every role of personal projects (never work repositories); not orchestrator: harness_cmd
 # runs claude-code without the job-file sandbox an orchestrator needs; tracker is for work projects only
 CLAUDE_ROLES = {"analyst", "explorer", "architect", "implementer", "reviewer", "researcher"}
@@ -95,11 +92,28 @@ CLAUDE_READ_TOOLS = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*
                      "Bash(git status:*)", "Bash(ls:*)"]
 
 
-# Machine-local settings that stay out of the repository (see local.example.json).
-try:
-    LOCAL = json.loads((HOME / "local.json").read_text())
-except (OSError, ValueError):
-    LOCAL = {}
+# Machine-local settings that stay out of the repository (see local.example.json). A missing file means no
+# work repositories; an existing file that cannot be read stops everything, because it may hold a policy
+# (forbidden_harnesses) that must not silently fall away.
+def _load_local(path):
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or not isinstance(data.get("work", {}), dict):
+            raise ValueError("expected a JSON object with an optional \"work\" object")
+        return data
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"agent-hub: cannot use {path}: {e}") from e
+
+
+LOCAL = _load_local(HOME / "local.json")
+
+
+# Claude Code keeps its account in CLAUDE_CONFIG_DIR (default ~/.claude). The login service does not inherit the
+# shell's variable, so set "claude_config_dir" in local.json when you use another one; None keeps Claude's default.
+CLAUDE_CONFIG_DIR = (os.environ.get("CLAUDE_CONFIG_DIR")
+                     or (str(Path(LOCAL["claude_config_dir"]).expanduser()) if LOCAL.get("claude_config_dir") else None))
 
 
 # Work repositories, listed in local.json: {"work": {"github_orgs": [...], "paths": [...], "forbidden_harnesses": [...]}}.
@@ -111,7 +125,9 @@ WORK_FORBIDDEN = list((LOCAL.get("work") or {}).get("forbidden_harnesses", []))
 
 
 _ORGS = [re.escape(o) for o in (LOCAL.get("work") or {}).get("github_orgs", [])]
-WORK_REMOTE = re.compile(r"github\.com[:/](" + "|".join(_ORGS) + r")/", re.I) if _ORGS else re.compile(r"(?!)")
+# scp-style (git@github.com:org/…) and URLs, with an optional port (ssh://git@github.com:22/org/…)
+WORK_REMOTE = (re.compile(r"github\.com(?::\d+)?[:/](" + "|".join(_ORGS) + r")/", re.I) if _ORGS
+               else re.compile(r"(?!)"))
 
 
 ROUTING_FILE = CONFIG / "routing.json"

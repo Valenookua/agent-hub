@@ -185,4 +185,4 @@ def finish(d, job, status):
 
 
 def save_job(d, job):
-    (d / "job.json").write_text(json.dumps(job, indent=2))
+    write_atomic(d / "job.json", json.dumps(job, indent=2))

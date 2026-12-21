@@ -1,12 +1,13 @@
 """Offline tests of bin/agent with fake harnesses. Free and fast: python3 -m unittest discover ~/agent-hub/tests"""
 import json
 import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
 
 import memory_challenge as mc
-from helpers import Hub
+from helpers import AGENT, Hub
 
 HARNESSES = ["codex", "agy", "opencode"]
 
@@ -373,7 +374,7 @@ class ServerTest(unittest.TestCase):
         cases = {
             ("codex", "BLOCKME"): "blocked", ("agy", "BLOCKME"): "blocked", ("opencode", "BLOCKME"): "blocked",
             ("codex", "FAILME"): "failed", ("agy", "FAILME"): "failed", ("opencode", "FAILME"): "failed",
-            ("agy", "EMPTYME"): "failed",
+            ("agy", "EMPTYME"): "failed", ("codex", "EMPTYME"): "failed", ("opencode", "EMPTYME"): "failed",
         }
         ids = {k: self.h.delegate(harness=k[0], task=k[1]) for k in cases}
         self.h.wait(*ids.values())
@@ -459,6 +460,54 @@ class ServerTest(unittest.TestCase):
         r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "agy", "--model", "m",
                          "--task", "t", check=False)
         self.assertEqual(r.returncode, 0)  # personal repositories are not affected
+
+    def test_unreadable_local_json_stops_instead_of_dropping_the_policy(self):
+        (self.h.hub / "local.json").write_text("{not json")
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("local.json", r.stderr)
+
+    def test_work_remote_with_a_port_is_a_work_repo(self):
+        repo = self.h.make_repo("p", remote="ssh://git@github.com:22/example-corp/p.git")
+        self.assertIn("work repo", self.h.agent("project", "add", repo).stdout)
+        r = self.h.agent("delegate", "explorer", "--repo", repo, "--harness", "claude-code", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertIn("claude-code may not work in work repositories", r.stderr)
+
+    def test_branches_with_the_same_slug_get_their_own_worktrees(self):
+        self.h.register()
+        self.h.start()
+        a = self.h.delegate("explorer", "codex", "m", "t", "--branch", "feat/a-b")
+        self.h.wait(a)
+        b = self.h.delegate("explorer", "codex", "m", "t", "--branch", "feat/a/b")
+        self.h.wait(b)
+        wa, wb = Path(self.h.job(a)["workdir"]), Path(self.h.job(b)["workdir"])
+        self.assertNotEqual(wa, wb)
+        head = lambda w: subprocess.run(["git", "-C", str(w), "symbolic-ref", "--short", "HEAD"], capture_output=True,
+                                        text=True, env=self.h.git_env).stdout.strip()
+        self.assertEqual((head(wa), head(wb)), ("feat/a-b", "feat/a/b"))
+
+    def test_missing_harness_cli_fails_the_job_not_the_server(self):
+        self.h.register()
+        self.h.env["CLAUDE_BIN"] = str(self.h.tmp / "no-such-claude")
+        self.h.start()
+        i = self.h.delegate("explorer", "claude-code", "m", "t")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "failed")
+        self.assertIn("cannot run", self.h.result(i))
+        self.assertIsNone(self.h.server.poll())  # still serving
+        j = self.h.delegate("explorer", "codex", "m", "t")
+        self.h.wait(j)
+        self.assertEqual(self.h.status(j), "done")
+
+    def test_a_second_server_refuses_to_start(self):
+        self.h.start()
+        r = subprocess.run([sys.executable, str(AGENT), "server", "run"], env=self.h.env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("another server is running", r.stderr)
+        self.assertIsNone(self.h.server.poll())
 
     def test_agent_commits_use_the_project_identity_not_the_global_profile(self):
         import subprocess

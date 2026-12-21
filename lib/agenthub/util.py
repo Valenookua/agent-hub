@@ -1,5 +1,6 @@
 """Small helpers: time, files, git, text."""
 import datetime as dt
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -13,6 +14,14 @@ def now():
 
 def slug(s):
     return re.sub(r"[^a-z0-9.-]+", "-", s.lower()).strip("-")
+
+
+def write_atomic(p, text):
+    """Readers (the server, `agent wait`, the UI) never see a half-written file."""
+    p = Path(p)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, p)
 
 
 def read(p, default=""):

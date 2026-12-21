@@ -1,5 +1,7 @@
 {
   "_doc": "Copy to ~/agent-hub/local.json (never commit it). Machine-local settings that stay out of the repository.",
+  "claude_config_dir": "~/.claude",
+  "_claude_config_dir": "Optional. Claude Code's config folder when it is not the default ~/.claude; the login service does not see CLAUDE_CONFIG_DIR from your shell.",
   "opencode": {
     "_doc": "OpenCode can use any provider. default_provider is prefixed to bare model ids in routing.json; metered: billed per token (routing prefers subscription harnesses, usage shows it as billed).",
     "default_provider": "github-copilot",

@@ -39,7 +39,7 @@ def start_job(d, job, cfg):
         elif pending.exists():
             msg = json.loads(read(pending))
             turn = job.get("turn", 1) + 1
-            workdir = Path(job.get("workdir") or workdir_for(job))
+            workdir = workdir_for(job)  # recomputed from the validated repo and branch: job.json is editable
             prompt = build_reply_prompt(job, msg, turn)
             (d / "history").mkdir(exist_ok=True)
             (d / "history" / f"turn-{turn}-request.md").write_text(prompt)
@@ -76,12 +76,20 @@ def start_job(d, job, cfg):
     out = open(d / "stdout.log", "w")
     err = open(d / "run.log", "a")
     err.write(f"\n===== turn {turn} {now():%H:%M:%S} =====\n"); err.flush()
-    p = subprocess.Popen(cmd, cwd=workdir, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                         env=dict(os.environ, AGENT_JOB_ID=job["id"],
-                                  **(UNSIGNED_ENV if ROLES[job["role"]][1] and signing_mode(cfg) == "later" else {}),
-                                  **(identity_env(cfg) if ROLES[job["role"]][1] else {}),
-                                  **({"CLAUDE_CONFIG_DIR": CLAUDE_CONFIG_DIR} if job["harness"] == "claude-code" else {})),
-                         start_new_session=True)
+    try:
+        p = subprocess.Popen(cmd, cwd=workdir, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                             env=dict(os.environ, AGENT_JOB_ID=job["id"],
+                                      **(UNSIGNED_ENV if ROLES[job["role"]][1] and signing_mode(cfg) == "later" else {}),
+                                      **(identity_env(cfg) if ROLES[job["role"]][1] else {}),
+                                      **({"CLAUDE_CONFIG_DIR": CLAUDE_CONFIG_DIR}
+                                         if job["harness"] == "claude-code" and CLAUDE_CONFIG_DIR else {})),
+                             start_new_session=True)
+    except OSError as e:  # missing or broken harness CLI: fail this job, keep the server
+        out.close(); err.close()
+        (d / "result.md").write_text(f"Summary: not started — cannot run {cmd[0]}: {e}\n\n"
+                                     f"SERVER: cannot run {cmd[0]}: {e}\n\nSTATUS: blocked — harness not runnable\n")
+        finish(d, job, "failed")
+        return None
     job.update(pid=p.pid, pid_start=proc_start(p.pid))
     save_job(d, job)
     (d / "status").write_text("running")
@@ -225,12 +233,22 @@ def fallback(d, job, kind, why):
     return True
 
 
+KILL_GRACE = 20  # seconds a harness gets to exit after SIGTERM before SIGKILL
+
+
 def kill(r):
-    try:
-        os.killpg(r["p"].pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        pass
-    r["p"].wait()
+    """Stop a harness and its children; never waits longer than KILL_GRACE (also for adopted processes)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(r["p"].pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        end = time.time() + KILL_GRACE
+        while r["p"].poll() is None and time.time() < end:
+            time.sleep(0.2)
+        if r["p"].poll() is not None:
+            return
+    log(f"kill: pid {r['p'].pid} still alive after SIGKILL")
 
 
 def proc_start(pid):
@@ -449,6 +467,12 @@ def schedule(running, rr):
 
 def serve():
     RUN.mkdir(parents=True, exist_ok=True)
+    import fcntl
+    lock = open(RUN / "server.lock", "w")  # held for the life of the process, released by the kernel on exit
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(f"agent server: another server is running (pid {read(PIDFILE).strip() or '?'})") from None
     PIDFILE.write_text(str(os.getpid()))
     stop, reload = [], []
     signal.signal(signal.SIGHUP, lambda *_: (reload.append(1), stop.append(1)))
