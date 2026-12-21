@@ -77,12 +77,12 @@ def build_prompt(job, d, workdir):
             "\nBlocks and presets (rules: implement / research are followed by review; at most 3 fix rounds):\n"
             + pipeline_help())
         cfg_p = load_project(job["project"]) or {}
-        mode, src = ((job["design_approval"], "set for this job") if job.get("design_approval") else
-                     (cfg_p["design_approval"], "project default") if cfg_p.get("design_approval") else
-                     (None, None))
+        # precedence: this job, then the brief (task file), then the project default, then auto
+        default = cfg_p.get("design_approval") or "auto"
         parts.append("# Design approval\n" + (
-            f"`{mode}` ({src}). " if mode else
-            "Use `Design approval:` from the task file if it has one, else `auto`. ") +
+            f"`{job['design_approval']}` (set for this job). " if job.get("design_approval") else
+            f"Use `Design approval:` from the task file if it has one, else `{default}`"
+            + (" (project default). " if cfg_p.get("design_approval") else ". ")) +
             "auto: you pick the design option (orchestrator rules). owner / user: after the architect pair, do not pick: "
             "write the options, the architects' recommendation and your own to `## Escalations` as `Design decision`, end "
             "the turn with `STATUS: blocked — escalation: design decision` and continue on the answer (`user` means the "

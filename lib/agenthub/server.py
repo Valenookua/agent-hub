@@ -73,6 +73,7 @@ def start_job(d, job, cfg):
         job["checkout_branch"] = git(workdir, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or None
     save_job(d, job)
     (d / "result.md").unlink(missing_ok=True)
+    (d / "stdout.log").unlink(missing_ok=True)  # a new file per turn: followers notice it by its inode
     out = open(d / "stdout.log", "w")
     err = open(d / "run.log", "a")
     err.write(f"\n===== turn {turn} {now():%H:%M:%S} =====\n"); err.flush()
@@ -150,10 +151,12 @@ def pipeline_problems(project, root):
             continue
         if read(JOBS / project / w["id"] / "status").strip() != "done" or not w.get("branch"):
             continue
+        # a review counts only if it finished successfully after the writer's last turn
         later = [r for r in jobs if r.get("role") == "reviewer" and r.get("branch") == w["branch"]
-                 and (r.get("created") or "") >= (w.get("created") or "") and r.get("harness") != "auto"]
+                 and read(JOBS / project / r["id"] / "status").strip() == "done"
+                 and (r.get("finished") or "") >= (w.get("finished") or "") and r.get("harness") != "auto"]
         if not later:
-            out.append(f"{w['role']} {w['id']} on {w['branch']} was not reviewed")
+            out.append(f"{w['role']} {w['id']} on {w['branch']} has no successful review after its last turn")
         elif all(family(r.get("model")) == family(w.get("model")) for r in later):
             out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed only by its own model family ({family(w.get('model'))})")
     return out
@@ -213,12 +216,12 @@ def reap(r, forced=None):
 def fallback(d, job, kind, why):
     """Requeue a routed job on its next candidate after a harness failure on its first turn."""
     route = job["route"]
-    job.setdefault("runs", []).append(run_record(d, job, "failed"))
     tried = route.setdefault("tried", [])
     tried.append(route.get("bound") or f"{job['harness']}/{job['model']}")
     route.setdefault("fallbacks", []).append(f"{route.get('bound')} → {kind}: {why[:160]}")
     if len(tried) >= 5:
-        return False
+        return False  # out of candidates: reap() records this run with the final status
+    job.setdefault("runs", []).append(run_record(d, job, "failed"))
     hist = d / "history"
     hist.mkdir(exist_ok=True)
     for f in ("result.md", "stdout.log", "run.log"):

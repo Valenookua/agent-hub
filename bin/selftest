@@ -4,4 +4,4 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../tests"
 [[ "${1:-}" == "--live" ]] && export AGENT_HUB_LIVE=1
-PYTHONDONTWRITEBYTECODE=1 exec python3 -m unittest -v test_server test_contract test_live
+PYTHONDONTWRITEBYTECODE=1 exec python3 -m unittest -v test_units test_server test_contract test_live

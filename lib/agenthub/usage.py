@@ -95,7 +95,8 @@ def run_record(d, job, status):
 def job_runs(d, job, status):
     """Recorded runs; a running job adds its live run; jobs from before accounting get one partial entry."""
     runs = list(job.get("runs") or [])
-    if status == "running" and job.get("started"):
+    recorded = any(x.get("turn") == job.get("turn") and x.get("started") == job.get("started") for x in runs)
+    if status == "running" and job.get("started") and not recorded:  # reap() saves the run before the status
         r = run_record(d, job, "running")
         runs.append(r)
     elif not runs and job.get("started") and job.get("harness") not in (None, "auto"):

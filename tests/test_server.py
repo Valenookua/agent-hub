@@ -798,10 +798,14 @@ class ServerTest(unittest.TestCase):
         self.h.wait(imp, rs)
         rv = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "docs/b", "--harness", "agy",
                           "--model", "gemini-4-hydrogen-xhigh", "--task", "x", env=env).stdout.strip()
-        self.h.wait(rv)
+        bad = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "feat/a", "--harness", "codex",
+                           "--model", "m", "--task", "FAILME", env=env).stdout.strip()  # a failed review does not count
+        self.h.wait(rv, bad)
         self.h.wait(o, timeout=90)
         res = self.h.result(o)
-        self.assertIn(f"SERVER: pipeline rule: implementer {imp} on feat/a was not reviewed", res)
+        self.assertEqual(self.h.status(bad), "failed")
+        self.assertIn(f"SERVER: pipeline rule: implementer {imp} on feat/a has no successful review after its last turn",
+                      res)
         self.assertIn(f"researcher {rs} on docs/b was reviewed only by its own model family (google)", res)
 
     def test_task_usage_per_provider_and_role(self):
@@ -981,7 +985,7 @@ class ServerTest(unittest.TestCase):
         o1 = self.h.delegate("orchestrator", "codex", "m", "deliver")
         o2 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--design-approval", "user")
         self.h.wait(o1, o2)
-        self.assertIn("`owner` (project default)", (self.h.job_dir(o1) / "prompt.md").read_text())
+        self.assertIn("if it has one, else `owner` (project default)", (self.h.job_dir(o1) / "prompt.md").read_text())
         self.assertIn("`user` (set for this job)", (self.h.job_dir(o2) / "prompt.md").read_text())
         r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--design-approval", "user", "--task", "x", check=False)
         self.assertIn("are for orchestrator jobs", r.stderr)

@@ -56,6 +56,11 @@ def parse_pipeline(text):
             raise ValueError(f"{n} must be followed by a review block (another model family checks it)")
         if n == "fix" and "review" not in names[:i]:
             raise ValueError("fix needs a review block before it")
+    total = lambda n: sum(int(b.split(":")[1]) for b in blocks if b.split(":")[0] == n)
+    if total("fix") > MAX_FIX:
+        raise ValueError(f"at most {MAX_FIX} fix rounds in the whole pipeline (got {total('fix')})")
+    if total("explore") > MAX_EXPLORE:
+        raise ValueError(f"at most {MAX_EXPLORE} explorers in the whole pipeline (got {total('explore')})")
     norm = " > ".join(blocks)
     preset = next((k for k, v in PRESETS.items() if v == norm), None)
     return norm, preset

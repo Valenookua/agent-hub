@@ -184,7 +184,9 @@ def activity(d, job):
 def follow(d, from_start=True, poll=0.5):
     """Yield (kind, text) from a job's stdout as it grows; ends when the job reaches a final status.
     A new turn truncates stdout.log: then it restarts from the top."""
-    pos = 0 if from_start else (d / "stdout.log").stat().st_size if (d / "stdout.log").exists() else 0
+    f = d / "stdout.log"
+    pos = 0 if from_start else f.stat().st_size if f.exists() else 0
+    ino = f.stat().st_ino if f.exists() else None
     buf, turn, state = b"", None, {}
     while True:
         job = json.loads(read(d / "job.json", "{}"))
@@ -192,10 +194,12 @@ def follow(d, from_start=True, poll=0.5):
             if turn is not None:
                 yield ("info", f"── turn {job.get('turn')} ──")
             turn = job.get("turn")
-        f = d / "stdout.log"
-        size = f.stat().st_size if f.exists() else 0
-        if size < pos:
-            pos, buf = 0, b""
+        st_f = f.stat() if f.exists() else None
+        size = st_f.st_size if st_f else 0
+        if st_f and st_f.st_ino != ino:  # each turn writes a new stdout.log: read it from the top
+            ino, pos, buf, state = st_f.st_ino, 0, b"", {}
+        elif size < pos:
+            pos, buf, state = 0, b"", {}
         if size > pos:
             with open(f, "rb") as fh:
                 fh.seek(pos)

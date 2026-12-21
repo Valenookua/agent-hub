@@ -22,11 +22,17 @@ def raised(text):
     return {f"{m.group(1).upper()}{m.group(2)}": m.group(3).lower() for m in ITEM.finditer(text or "")}
 
 
+def turn_results(d):
+    """history/turn-N-result.md in turn order (turn-10 after turn-9, not after turn-1)."""
+    hist = d / "history"
+    files = hist.glob("turn-*-result.md") if hist.exists() else []
+    return sorted(files, key=lambda f: int(re.search(r"turn-(\d+)-", f.name).group(1)))
+
+
 def job_items(d):
     """Items raised by a job over all its turns (a later turn may re-raise the same number: last one wins)."""
     out = {}
-    hist = d / "history"
-    for f in sorted(hist.glob("turn-*-result.md")) if hist.exists() else []:
+    for f in turn_results(d):
         out.update(raised(read(f)))
     out.update(raised(read(d / "result.md")))
     return out
@@ -39,8 +45,7 @@ ITEM_ROLES = ("reviewer", "architect", "implementer", "researcher")
 
 def items_with_text(d):
     out = {}
-    hist = d / "history"
-    for f in [*(sorted(hist.glob("turn-*-result.md")) if hist.exists() else []), d / "result.md"]:
+    for f in [*turn_results(d), d / "result.md"]:
         for m in ITEM_LINE.finditer(read(f)):
             out[f"{m.group(1).upper()}{m.group(2)}"] = (m.group(3).lower(), m.group(4).strip()[:400])
     return out
