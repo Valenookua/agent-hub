@@ -1,0 +1,106 @@
+"""Registered projects, work-repo and Claude rules, git identity and signing."""
+import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
+from pathlib import Path
+from .config import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
+
+
+def job_timeout(cfg, job):
+    """Seconds a job may run: orchestrators get `orchestrator_timeout_min` (default 3 × timeout_min), others timeout_min."""
+    base = cfg.get("timeout_min") or 60
+    if job.get("role") == "orchestrator":
+        return (cfg.get("orchestrator_timeout_min") or base * 3) * 60
+    return base * 60
+
+
+def is_work_repo(repo):
+    """True for work repositories (by path or remote); claude-code is never allowed there."""
+    if any(inside(repo, p) for p in WORK_PATHS):
+        return True
+    return bool(WORK_REMOTE.search(git(repo, "remote", "-v").stdout))
+
+
+def role_refusal(role, cfg, parent):
+    if role == "tracker":
+        if not cfg.get("work"):
+            return "the tracker role (Jira) is for work projects only"
+        if parent:
+            return "the tracker role is started by the project-owner only, not by another job"
+    return None
+
+
+def claude_refusal(harness, cfg, role):
+    """claude-code has a standing user approval for CLAUDE_ROLES in personal projects, never in work repositories."""
+    if harness != "claude-code":
+        return None
+    if cfg.get("work") or is_work_repo(cfg["repo"]):
+        return "claude-code may not work in work repositories"
+    if role not in CLAUDE_ROLES:
+        return f"claude-code is approved only for {', '.join(sorted(CLAUDE_ROLES))}"
+    return None
+
+
+def harness_limit(h):
+    """Read on every scheduling pass, so edits to config/limits.json apply without a restart."""
+    try:
+        limits = json.loads((CONFIG / "limits.json").read_text()).get("harness", {})
+    except (OSError, ValueError):
+        limits = {}
+    return int(limits.get(h, HARNESS_LIMITS.get(h, 1)))
+
+
+def load_project(name):
+    p = PROJECTS / f"{name}.json"
+    if not p.exists():
+        return None
+    return {**PROJECT_DEFAULTS, **json.loads(p.read_text())}
+
+
+def save_project(cfg):
+    PROJECTS.mkdir(parents=True, exist_ok=True)
+    (PROJECTS / f"{cfg['name']}.json").write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def all_projects():
+    return [load_project(p.stem) for p in sorted(PROJECTS.glob("*.json"))]
+
+
+def project_for_path(path):
+    """The registered project a path belongs to: its repo, or one of its server worktrees."""
+    path = Path(path).expanduser().resolve()
+    for cfg in all_projects():
+        if inside(path, cfg["repo"]) or inside(path, WORKTREES / cfg["name"]):
+            return cfg
+    return None
+
+
+def signing_mode(cfg):
+    return cfg.get("signing") or ("agent" if cfg.get("allow_signing") else "block")
+
+
+# git reads these instead of config files: agents commit unsigned without touching any git config
+def identity_env(cfg):
+    """Author and committer for agent commits come from the project, whatever global git profile is active."""
+    name, email = cfg.get("git_name") or "", cfg.get("git_email") or ""
+    env = {"GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email} if email else {}
+    if name:
+        env.update(GIT_AUTHOR_NAME=name, GIT_COMMITTER_NAME=name)
+    return env
+
+
+def identity_problem(workdir, cfg):
+    """Why the repo's git identity does not fit the project, or None. Only for jobs that commit."""
+    dry = git(workdir, "commit", "--dry-run", "--allow-empty", "-q", "-m", "identity check")
+    if dry.returncode == 128:  # git refuses to commit at all, e.g. an invalid gpg.format left by a profile switch
+        err = " ".join(dry.stderr.split())[:240]
+        return f"git config: every commit would fail here ({err}). Fix the git config (often ~/.gitconfig after a profile switch), then reply."
+    if not cfg.get("git_email"):
+        return (f"git identity: project {cfg['name']} has no git_email; the user sets it with "
+                f"`agent project set {cfg['name']} --git-email <address> [--git-name <name>]`, then reply.")
+    sign = git(workdir, "config", "--bool", "commit.gpgSign").stdout.strip()
+    if sign == "true" and signing_mode(cfg) == "block":
+        return ("git identity: commit.gpgSign is true, and a headless agent cannot enter a signing passphrase. "
+                "Turn signing off for this repo (git config commit.gpgSign false) or allow it with "
+                f"`agent project set {cfg['name']} --signing later` (agents commit unsigned, you run `agent resign` "
+                "before pushing) or `--signing agent` if signing works without a prompt, then reply.")
+    return None
