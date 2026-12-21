@@ -1,0 +1,134 @@
+"""Prompts the server gives each role."""
+import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
+from pathlib import Path
+from .config import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
+from .projects import *  # noqa: F401,F403
+from .routing import *  # noqa: F401,F403
+from .jobs import *  # noqa: F401,F403
+
+
+def build_prompt(job, d, workdir):
+    skill, _ = ROLES[job["role"]]
+    inputs = "\n".join(f"- {p}" for p in job["inputs"]) or "- (none)"
+    parts = [
+        f"You are the **{job['role']}** in a multi-agent pipeline. The agent server started you non-interactively: "
+        "nobody can answer questions during this run, and no user is watching. "
+        + ("Decide what your role and brief let you decide. For a decision that belongs to the project-owner "
+           "(see your role's escalation rules), do not guess: end this turn with "
+           "`STATUS: blocked — escalation: <question>` after writing it to `## Escalations` in the task file "
+           "(what is blocked, options, your recommendation). Your child jobs keep running. The project-owner answers "
+           "with `agent reply`, and you continue in this same session with everything you know."
+           if job["role"] == "orchestrator" else
+           "If something only the one who delegated you can decide blocks you, end with "
+           "`STATUS: blocked — <question, options, your recommendation>`; they answer with `agent reply` and you "
+           "continue in this same session."),
+        "# Role\n" + read(CONFIG / "roles" / f"{job['role']}.md"),
+        "# Skill\n" + read(CONFIG / "skills" / f"{skill}.md"),
+        f"# Job {job['id']}\n- Project: {job['project']}\n- Work directory: {workdir}\n"
+        f"- Branch: {job.get('branch') or '(none)'}\n- Delegated by: {job.get('parent') or 'project-owner'}\n"
+        f"- Inputs (read them):\n{inputs}\n\n## Task\n{job['task']}",
+        "# Output contract\n"
+        f"- Your final message is saved verbatim as {d / 'result.md'} and returned to whoever delegated the job. "
+        "Make it complete and self-contained, in the skill's output format, in English.\n"
+        "- Its first line is `Summary: <one sentence — what you did or found, and the outcome>`. "
+        "It goes into the logs and the job list, so make it specific (names, numbers), not a heading.\n"
+        "- Where the skill says to stop for approval or to ask: do not wait. Put the open questions in the result "
+        "and finish. Approval comes from whoever delegated the job.\n"
+        "- If you cannot do the job without missing information, finish early.\n"
+        "- The last line of your final message must be exactly `STATUS: done` or `STATUS: blocked — <what is missing>`.\n"
+        "- Do not write the daily log, global_log.md or global_decisions.md; the server records the job. "
+        "Never push, never touch other repositories.",
+    ]
+    cfg_now = load_project(job["project"]) or {}
+    if ROLES[job["role"]][1] and signing_mode(cfg_now) == "later":
+        parts.append("# Commit signing\nThis project signs commits later: commit normally, your commits are made unsigned "
+                     "on purpose (the server sets that for your process). Do not try to sign, do not change git config; "
+                     "the user re-signs the branch before pushing.")
+    if job["role"] == "orchestrator" and signing_mode(cfg_now) == "later":
+        parts.append("# Commit signing\nImplementers commit unsigned in this project. End your report's "
+                     "`Not verified / risks` section with: Commits are unsigned — before pushing run "
+                     f"`agent resign {job['project']} --branch <branch>`.")
+    if cfg_now.get("local_services"):
+        parts.append("# Local services\nThe user runs this project's services (databases, caches and the like) in Docker on this "
+                     "machine; they listen on localhost. Use them for tests that need them. Never run docker or docker compose, "
+                     "never start, stop, reset or migrate the services' data yourself beyond what the test suite does. If you "
+                     "cannot connect (some harness sandboxes block localhost), do not work around it: list those tests under "
+                     "not verified, with the exact command to run them.")
+    if ROLES[job["role"]][1]:
+        parts.append(f"# Where you may write\nCreate and edit files only inside {workdir}. Do not write anywhere else "
+                     "(no home-directory files, no editor or app settings, no other repositories): a write outside "
+                     "is refused and, on some harnesses, aborts your whole run.")
+    if job.get("restarted"):
+        parts.append("# Restart\nAn earlier run of this job was interrupted by an agent-server restart before its "
+                     "session could be saved. The work directory may already hold its partial changes: check `git status` "
+                     "and `git log` first and continue from them instead of starting over.")
+    if (job.get("route") or {}).get("slot") == "helper":
+        parts.append("# Pair helper\nYou are the second half of a pair: check and correct the main agent's work. Number every "
+                     "correction `[C1] <blocker|major|minor|nit> …` (also the ones you fixed yourself: add `fixed in <commit>`).")
+    if job["role"] == "orchestrator":
+        forced = job.get("pipeline") or (PRESETS.get(job["track"]) if job.get("track") else None)
+        parts.append("# Pipeline\n" + (
+            f"`{forced}` — forced by the project-owner. Run exactly these blocks (`feature-dev`, Pipelines). You may add a "
+            "block (e.g. another review) with a recorded reason; never drop or weaken one. If it cannot meet the brief, "
+            "escalate (`STATUS: blocked — escalation: pipeline …`)." if forced else
+            "Not forced. If the task file has a `Pipeline:` (or `Track:`) line in the brief, it is forced: run it. "
+            "Otherwise compose one for this task from the blocks below, smallest that meets the brief. Before the first "
+            "delegation append to the task file `### Pipeline` with a line `Pipeline: <blocks>` and one sentence why. "
+            "Later you may add blocks: append a new `Pipeline:` line with the reason; never drop a rule.") +
+            "\nBlocks and presets (rules: implement / research are followed by review; at most 3 fix rounds):\n"
+            + pipeline_help())
+        cfg_p = load_project(job["project"]) or {}
+        mode, src = ((job["design_approval"], "set for this job") if job.get("design_approval") else
+                     (cfg_p["design_approval"], "project default") if cfg_p.get("design_approval") else
+                     (None, None))
+        parts.append("# Design approval\n" + (
+            f"`{mode}` ({src}). " if mode else
+            "Use `Design approval:` from the task file if it has one, else `auto`. ") +
+            "auto: you pick the design option (orchestrator rules). owner / user: after the architect pair, do not pick: "
+            "write the options, the architects' recommendation and your own to `## Escalations` as `Design decision`, end "
+            "the turn with `STATUS: blocked — escalation: design decision` and continue on the answer (`user` means the "
+            "project-owner must ask the user). A pipeline without a design block has nothing to approve.")
+        parts.append(
+            "# How to delegate\n"
+            f"Run roles with the agent command `{SELF}`. Do not pass --harness/--model: the server picks them from "
+            f"{ROUTING_FILE} (priority lists per role and slot, availability, quota fallback). Pairs, always both: architect "
+            "main + `--slot helper` (corrects the options; main answers each correction), implementer main then "
+            "`--slot helper` on the same branch (checks and corrects the commits; main fixes the rest), researcher the same "
+            "for document deliverables (analysis, research, plans), reviewer main + "
+            "`--slot second`; `--slot third` reviewer on risky changes. Pass --harness/--model only if the project-owner asked for a specific one.\n"
+            "```\n"
+            f"{SELF} delegate <role> --repo {job['repo']} [--branch <type/slug>] [--slot <slot>] --task \"...\" "
+            "[--inputs file ...]\n"
+            f"{SELF} wait <id> [<id> ...] --timeout 540\n"
+            "```\n"
+            "- `delegate` prints a job id. Delegate independent jobs first, then wait for all of them in one call.\n"
+            "- Give the wait shell command a timeout of at least 600000 ms. Exit code 2 means still running: call wait again.\n"
+            "- The implementer and the reviewers of its work get the same `--branch`; the server gives them one shared "
+            "git worktree for that branch.\n"
+            f"- Pass context between roles as files: write specs, briefs and plans into {d} and pass them with --inputs.\n"
+            "- You may write the task file and files in your job folder. You never edit code yourself.\n"
+            f"- To continue a finished or blocked job **with its context** (answer its question, send review findings "
+            f"to the same implementer, ask a reviewer to re-check), run `{SELF} reply <id> \"message\" [--inputs file ...]` "
+            "and then wait on the same id. Prefer this to a new job when the agent's earlier context matters.\n\n"
+            f"# Outcomes\nFor every numbered finding `[F…]` / correction `[C…]` of your jobs, append one JSON line to "
+            f"{d / 'outcomes.jsonl'} when it is settled (format in `feature-dev`, Outcomes ledger). Role statistics are built "
+            "from it.\n\n"
+            "# Progress\n"
+            f"After every stage (and every review/fix round) append one line to {d / 'progress.md'}: "
+            "`HH:MM <stage> — <outcome in one sentence>`, e.g. `14:05 explore — 2 briefs, audio_manager.gd owns pools`. "
+            "The project-owner and the UI read this while you run. Do not write global_log.md.\n\n"
+            "# Final report\n"
+            "Your final message is the report the project-owner accepts or rejects; also append it under `## Report` "
+            "in the task file. Use exactly this structure, keep each section short, write `none` where empty:\n"
+            + REPORT_TEMPLATE
+        )
+    return "\n\n".join(parts)
+
+
+def build_reply_prompt(job, msg, turn):
+    inputs = "\n".join(f"- {p}" for p in msg["inputs"]) or "- (none)"
+    return (f"# Message from {msg['from']} (turn {turn} of job {job['id']})\n{msg['message']}\n\n"
+            f"Inputs (read them):\n{inputs}\n\n"
+            "Continue the same job with this message. The same output contract applies: your final message becomes the "
+            "new result and its last line is `STATUS: done` or `STATUS: blocked — <what is missing>`.")
