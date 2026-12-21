@@ -82,9 +82,8 @@ TICK = float(os.environ.get("AGENT_TICK", "2"))  # seconds between server and wa
 CLAUDE = os.environ.get("CLAUDE_BIN", "claude")
 
 
-# Claude Code reads its account from a cloak profile; the login service does not inherit the shell's variable.
-# standing user approval in every role of personal projects (never work repositories); not orchestrator: harness_cmd
-# runs claude-code without the job-file sandbox an orchestrator needs; tracker is for work projects only
+# Roles claude-code may play. Not orchestrator: harness_cmd runs claude-code without the job-file sandbox an
+# orchestrator needs. Not tracker: it is for work projects. Work repositories may forbid it entirely (local.json).
 CLAUDE_ROLES = {"analyst", "explorer", "architect", "implementer", "reviewer", "researcher"}
 
 
