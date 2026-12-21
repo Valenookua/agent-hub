@@ -1,11 +1,12 @@
 """config/routing.json: candidates per role and slot, harnesses marked down, failure classification."""
-import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
-from pathlib import Path
+import json
+import time
+
 from .config import *  # noqa: F401,F403
-from .util import *  # noqa: F401,F403
+from .pipeline import *  # noqa: F401,F403
 from .projects import *  # noqa: F401,F403
 from .quota import *  # noqa: F401,F403
-from .pipeline import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
 
 
 def family(model):
@@ -17,7 +18,7 @@ def routing():
     try:
         return json.loads(read(ROUTING_FILE, "{}") or "{}")
     except ValueError as e:
-        raise SystemExit(f"config/routing.json is not valid JSON: {e}")
+        raise SystemExit(f"config/routing.json is not valid JSON: {e}") from e
 
 
 def candidates(role, slot, project=None):

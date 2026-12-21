@@ -20,20 +20,30 @@ Commands:
   agent cancel <id>                cancel a queued or running job
 Only the Python standard library is used.
 """
-import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
+import argparse
+import datetime as dt
+import json
+import os
+import plistlib
+import secrets
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
+
 from .config import *  # noqa: F401,F403
-from .util import *  # noqa: F401,F403
-from .projects import *  # noqa: F401,F403
-from .routing import *  # noqa: F401,F403
-from .jobs import *  # noqa: F401,F403
-from .prompts import *  # noqa: F401,F403
 from .harness import *  # noqa: F401,F403
-from .usage import *  # noqa: F401,F403
-from .stats import *  # noqa: F401,F403
+from .jobs import *  # noqa: F401,F403
 from .live import *  # noqa: F401,F403
-from .web import *  # noqa: F401,F403
+from .projects import *  # noqa: F401,F403
+from .prompts import *  # noqa: F401,F403
+from .routing import *  # noqa: F401,F403
 from .server import *  # noqa: F401,F403
+from .stats import *  # noqa: F401,F403
+from .usage import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
+from .web import *  # noqa: F401,F403
 
 
 def cmd_project(a):

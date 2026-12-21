@@ -7,8 +7,13 @@ Sources, none of which costs a model call:
 `agent quota --probe` makes one tiny claude and codex call to get fresh values.
 Stored in state/run/quota.json: {harness: {"as_of", "source", "windows": {"5h"|"7d": {"used", "resets", "status"}}}}.
 """
-import datetime as dt, fcntl, json, os, subprocess, time
+import datetime as dt
+import fcntl
+import json
+import os
+import subprocess
 from pathlib import Path
+
 from .config import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
 

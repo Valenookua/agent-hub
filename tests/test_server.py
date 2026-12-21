@@ -1,5 +1,8 @@
 """Offline tests of bin/agent with fake harnesses. Free and fast: python3 -m unittest discover ~/agent-hub/tests"""
-import json, subprocess, time, unittest
+import json
+import subprocess
+import time
+import unittest
 from pathlib import Path
 
 import memory_challenge as mc
@@ -107,7 +110,9 @@ class ServerTest(unittest.TestCase):
         self.assertIn("### Acceptance criteria", prompt)
 
     def test_web_ui_is_read_only_local_and_validates_ids(self):
-        import socket, urllib.request, urllib.error
+        import socket
+        import urllib.error
+        import urllib.request
         with socket.socket() as sk:
             sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
         self.h.env["AGENT_UI_PORT"] = str(port)
@@ -205,7 +210,8 @@ class ServerTest(unittest.TestCase):
         self.assertIn("# result: SUCCESS", out)
 
     def test_live_stream_sends_events_and_ends(self):
-        import socket, urllib.request
+        import socket
+        import urllib.request
         with socket.socket() as sk:
             sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
         self.h.env["AGENT_UI_PORT"] = str(port); self.h.env["FAKE_SLOW"] = "2"
@@ -272,7 +278,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(self.h.calls("codex")), 1, "the harness must not be started again")
 
     def test_process_start_time_ignores_the_locale(self):
-        import os, sys
+        import os
+        import sys
+
         from helpers import HUB_SRC
         sys.path.insert(0, str(HUB_SRC / "lib"))
         from agenthub import server as mod
@@ -761,7 +769,9 @@ class ServerTest(unittest.TestCase):
         self.assertIn("| opencode — GitHub Copilot (metered) | 1 |", self.h.result(o))
 
     def test_ui_data_commits_findings_and_status_line(self):
-        import sys, subprocess
+        import subprocess
+        import sys
+
         from helpers import HUB_SRC
         self.h.start()
         o = self.h.delegate("orchestrator", "codex", "m", "deliver")
@@ -831,7 +841,8 @@ class ServerTest(unittest.TestCase):
 
     def test_reply_works_where_ps_is_forbidden(self):
         """Orchestrators run `agent reply` inside a harness sandbox that refuses ps; it used to crash there."""
-        import os, sys
+        import os
+        import sys
         self.h.start()
         j = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/r")
         self.h.wait(j)
@@ -855,6 +866,7 @@ class ServerTest(unittest.TestCase):
 
     def test_task_status_survives_appended_status_lines(self):
         import sys
+
         from helpers import HUB_SRC
         sys.path.insert(0, str(HUB_SRC / "lib"))
         from agenthub.web import task_status
@@ -864,7 +876,9 @@ class ServerTest(unittest.TestCase):
         self.assertIsNone(task_status("# T\n"))
 
     def test_ui_shows_the_pipeline_of_a_task(self):
-        import sys, subprocess
+        import subprocess
+        import sys
+
         from helpers import HUB_SRC
         tasks = self.h.hub / "logs" / "repo" / "tasks"; tasks.mkdir(parents=True)
         (tasks / "2026-12-19-a.md").write_text("# A\nTrack: light\n## Report\n")
@@ -885,6 +899,7 @@ class ServerTest(unittest.TestCase):
 
     def test_orchestrator_has_its_own_timeout(self):
         import sys
+
         from helpers import HUB_SRC
         sys.path.insert(0, str(HUB_SRC / "lib"))
         from agenthub.projects import job_timeout

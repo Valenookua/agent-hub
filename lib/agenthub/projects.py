@@ -1,6 +1,7 @@
 """Registered projects, work-repo and Claude rules, git identity and signing."""
-import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
+import json
 from pathlib import Path
+
 from .config import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
 

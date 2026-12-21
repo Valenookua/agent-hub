@@ -3,7 +3,10 @@
 Free (only --help, no model calls). Run after any harness update. A failure here means bin/agent's
 harness_cmd() must be updated before jobs on that harness will work.
 """
-import os, shutil, subprocess, unittest
+import os
+import shutil
+import subprocess
+import unittest
 from pathlib import Path
 
 AGY = os.environ.get("AGY_BIN", str(Path.home() / ".local/bin/agy"))

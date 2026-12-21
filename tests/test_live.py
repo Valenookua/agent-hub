@@ -6,7 +6,8 @@ Each harness gets the memory challenge: turn 1 stores a random code table and pa
 `agent reply`) sends only the ciphertext. Passing proves the session was resumed with its context.
 Runs in a throw-away hub, not in ~/agent-hub/state.
 """
-import os, unittest
+import os
+import unittest
 
 import memory_challenge as mc
 from helpers import Hub
@@ -76,7 +77,7 @@ class LiveTest(unittest.TestCase):
                                       f"git commit -m 'test: {hn}'. Report the commit hash. No other changes.",
                                       "--branch", f"test/{hn}", *extra)
         self.h.wait(*ids.values(), timeout=400)
-        for hn, i in ids.items():
+        for hn in ids:
             with self.subTest(harness=hn):
                 body = g("cat-file", "commit", f"test/{hn}")  # the commit counts, not how the agent reported it
                 self.assertIn(f"test: {hn}", body)

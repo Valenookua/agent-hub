@@ -11,7 +11,11 @@ Memory: the first prompt of every session is stored, and a CIPHERTEXT message in
 from it (see tests/memory_challenge.py), the way a real agent would answer from its context.
 Every call is appended to $FAKE_STATE/calls.jsonl.
 """
-import json, os, sys, time, uuid
+import json
+import os
+import sys
+import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))

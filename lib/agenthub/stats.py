@@ -1,14 +1,16 @@
 """Role statistics: what each role/model found and how much of it held up, success rates, rework, cost per result."""
-import argparse, datetime as dt, json, os, plistlib, re, secrets, signal, subprocess, sys, time
-from pathlib import Path
+import datetime as dt
+import json
+import re
+
 from .config import *  # noqa: F401,F403
-from .util import *  # noqa: F401,F403
-from .projects import *  # noqa: F401,F403
-from .routing import *  # noqa: F401,F403
-from .jobs import *  # noqa: F401,F403
-from .prompts import *  # noqa: F401,F403
 from .harness import *  # noqa: F401,F403
+from .jobs import *  # noqa: F401,F403
+from .projects import *  # noqa: F401,F403
+from .prompts import *  # noqa: F401,F403
+from .routing import *  # noqa: F401,F403
 from .usage import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
 
 ITEM = re.compile(r"^\s*(?:[-*]|\d+\.)?\s*\**\[(F|C)(\d+)\]\**\s*\**(blocker|major|minor|nit)\b", re.I | re.M)
 SEVERITIES = ("blocker", "major", "minor", "nit")
