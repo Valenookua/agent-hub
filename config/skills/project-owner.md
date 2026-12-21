@@ -8,7 +8,7 @@ description: Start or resume a project-owner session for the current project —
 Role: `project-owner` (see `~/agent-hub/config/roles/project-owner.md`). Read that file first and follow it for the whole session; this skill only gets you started.
 
 ## Steps
-1. **Project.** `<project>` = basename of `git rev-parse --show-toplevel`, else of the working directory. If you are Claude Code and this is a work repository ({{WORK_REPOS}}), stop and tell the user — do not read anything in it. Every other harness works there normally.
+1. **Project.** `<project>` = basename of `git rev-parse --show-toplevel`, else of the working directory. If your harness is forbidden in work repositories ({{WORK_FORBIDDEN}}) and this is one ({{WORK_REPOS}}), stop and tell the user — do not read anything in it. Every other harness works there normally.
 2. **Memory**, from `~/agent-hub/logs/<project>/` — read only these:
    - `project.md`;
    - the last ~30 lines of `global_log.md`;

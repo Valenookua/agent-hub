@@ -115,7 +115,7 @@ def pick_route(job, cfg, running):
         >= harness_limit(h)
     usable, skipped = [], []
     for c in candidates(job["role"], route.get("slot", "main"), cfg["name"]):
-        why = ("tried" if ckey(c) in tried else None) or claude_refusal(c["harness"], cfg, job["role"]) \
+        why = ("tried" if ckey(c) in tried else None) or harness_refusal(c["harness"], cfg, job["role"]) \
             or (f"down: {is_down(c, marks)['reason'][:80]}" if is_down(c, marks) else None) or route_problems(job, c)
         (skipped if why else usable).append((c, why))
     low = [(c, w) for c, _ in usable if (w := quota_low(c))]

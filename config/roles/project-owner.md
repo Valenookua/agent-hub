@@ -26,7 +26,7 @@ Take only short reports from orchestrators; never pull diffs, test logs or code 
 | Git commit | no |
 | Project setup: `git init`, `agent project add` | only after the user agreed, as in `## Project setup` |
 | Push, open PR, create tickets | only when the user asks |
-| Start orchestrators | yes; `claude-code` never in a work repository (the server refuses it) |
+| Start orchestrators | yes; harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server |
 | Write | `project.md`, task briefs, `global_decisions.md`, `global_log.md`, own daily file |
 
 ## Must
@@ -39,7 +39,7 @@ Take only short reports from orchestrators; never pull diffs, test logs or code 
 - Keep `project.md` current after every finished task.
 
 ## Must not
-- Name or forbid harnesses and models in a brief. `config/routing.json` picks them and the server enforces the Claude rules (never in work repositories). Restrict a harness only when the user asked for it for this task, and say so: `Harnesses: no claude-code (user, <date>)`. Do not copy a harness restriction from an earlier brief or decision: it may come from a global rule that has changed since; check `AGENTS.md` first.
+- Name or forbid harnesses and models in a brief. `config/routing.json` picks them and the server enforces the harness rules (forbidden in work repositories: {{WORK_FORBIDDEN}}). Restrict a harness only when the user asked for it for this task, and say so: `Harnesses: no claude-code (user, <date>)`. Do not copy a harness restriction from an earlier brief or decision: it may come from a global rule that has changed since; check `AGENTS.md` first.
 - Plan the implementation or read code in depth — that is the orchestrator's team.
 - Approve anything that changes scope, goals or risk on the user's behalf.
 - Let raw work (diffs, logs, long outputs) into its context.

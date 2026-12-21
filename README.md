@@ -26,7 +26,7 @@ bin/
 lib/agenthub/               server code, modules in dependency order (each imports only the ones above it):
   config.py                 paths, constants, environment, local.json
   util.py                   time, files, git, text
-  projects.py               projects, work repositories, Claude rules, git identity and signing
+  projects.py               projects, work repositories and forbidden harnesses, git identity and signing
   quota.py                  subscription quota: 5-hour and 7-day windows of claude-code, codex, agy (agent quota)
   pipeline.py               pipelines from blocks (spec, explore, design, research, implement, review, fix, verify) and presets
   routing.py                routing.json: candidates, harnesses that are down, failure classification
@@ -45,7 +45,7 @@ local.example.json          template for ~/agent-hub/local.json
 ~/agent-hub/                ← runtime home, not in git
   config/                   built by install.sh: .md rendered with local values, .json symlinked to the repository
     projects/<name>.json    registered projects and their settings (only here)
-  local.json                private: work GitHub organisations and folders, the OpenCode provider
+  local.json                private: work repositories and harnesses forbidden there, the OpenCode provider
   bin -> <repo>/bin         so ~/agent-hub/bin/agent keeps working
   state/                    ← written by the server
     jobs/<project>/<id>/    job queue
@@ -74,21 +74,21 @@ Harnesses read a skill only as a folder with a `SKILL.md`, so the script creates
 
 In `~/.agents/skills`, read by Codex and OpenCode, `SKILL.md` is a **hard** link: Codex ignores a symlinked file. install.sh rewrites built files in place, which keeps hard links, but editors that save by replacing the file (TextEdit and others) break them and Codex keeps the old version. So **after editing a skill, run `bin/install.sh`**: it finds and repairs broken links.
 
-Work-only skills (`tracker`) are not installed for Claude Code: `CLAUDE_EXCLUDED_SKILLS` in `bin/install.sh`.
+Work-only skills (`tracker`) are not installed for Claude Code when `local.json` forbids it in work repositories (`CLAUDE_EXCLUDED_SKILLS` in `bin/install.sh`).
 
 ## Private settings: `~/agent-hub/local.json`
 
 ```json
 {
-  "work": {"github_orgs": ["example-corp"], "paths": ["~/work-projects"]},
+  "work": {"github_orgs": ["example-corp"], "paths": ["~/work-projects"], "forbidden_harnesses": ["claude-code"]},
   "opencode": {"default_provider": "github-copilot", "label": "GitHub Copilot", "metered": true}
 }
 ```
 
-- `work` — repositories that count as work: a remote in one of these GitHub organisations, or a path under one of these folders. Every harness may work there except `claude-code`.
+- `work` — repositories that count as work: a remote in one of these GitHub organisations, or a path under one of these folders. `forbidden_harnesses` never run there, whatever the reason (an employer's rule, a licence, a data policy): the server refuses them and routing takes the next candidate. Work-only skills (`tracker`) are not installed for Claude Code when it is forbidden.
 - `opencode` — OpenCode can use any provider. `default_provider` is prefixed to bare model ids from `routing.json` (`gemini-4-neon` → `github-copilot/gemini-4-neon`); ids with a `/` are used as they are. `metered: true` means billed per token: routing prefers subscription harnesses, and usage reports show the cost as billed.
 
-The guide and skills for agents contain placeholders (`{{WORK_REPOS}}`, `{{OPENCODE}}`, `{{REPO}}`); install.sh fills them from `local.json` and the repository path, so private names never get into git.
+The guide and skills for agents contain placeholders (`{{WORK_REPOS}}`, `{{WORK_FORBIDDEN}}`, `{{OPENCODE}}`, `{{REPO}}`); install.sh fills them from `local.json` and the repository path, so private names never get into git.
 
 ## Git: identity and signing
 

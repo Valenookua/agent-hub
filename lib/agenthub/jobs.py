@@ -143,7 +143,7 @@ def validate(job, d):
         return None, "job repo does not match the registered project"
     if job.get("role") not in ROLES:
         return None, f"unknown role {job.get('role')}"
-    why = claude_refusal(job.get("harness"), cfg, job.get("role")) or role_refusal(job.get("role"), cfg, job.get("parent"))
+    why = harness_refusal(job.get("harness"), cfg, job.get("role")) or role_refusal(job.get("role"), cfg, job.get("parent"))
     if why:
         return None, why
     return cfg, None

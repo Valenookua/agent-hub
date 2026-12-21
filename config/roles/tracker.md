@@ -19,7 +19,7 @@
 | More than 5 writes in one job | no, unless the task says so |
 | Edit project files, run builds, commit | no |
 | Other trackers, other Jira projects than the task names | no |
-| Harness | codex, agy or opencode — never `claude-code` (the server refuses it in work repositories) |
+| Harness | any harness allowed in work repositories — not {{WORK_FORBIDDEN}} (the server refuses those) |
 
 ## Must
 - Act only on the issue keys and the Jira project the task names.

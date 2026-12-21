@@ -30,13 +30,12 @@ def role_refusal(role, cfg, parent):
     return None
 
 
-def claude_refusal(harness, cfg, role):
-    """claude-code has a standing user approval for CLAUDE_ROLES in personal projects, never in work repositories."""
-    if harness != "claude-code":
-        return None
-    if cfg.get("work") or is_work_repo(cfg["repo"]):
-        return "claude-code may not work in work repositories"
-    if role not in CLAUDE_ROLES:
+def harness_refusal(harness, cfg, role):
+    """Why the server will not run this harness here: forbidden in work repositories (local.json), or
+    claude-code in a role it cannot play (CLAUDE_ROLES; an orchestrator needs a job-file sandbox it lacks)."""
+    if harness in WORK_FORBIDDEN and (cfg.get("work") or is_work_repo(cfg["repo"])):
+        return f"{harness} may not work in work repositories (forbidden_harnesses in local.json)"
+    if harness == "claude-code" and role not in CLAUDE_ROLES:
         return f"claude-code is approved only for {', '.join(sorted(CLAUDE_ROLES))}"
     return None
 

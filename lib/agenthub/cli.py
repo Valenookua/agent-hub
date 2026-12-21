@@ -137,7 +137,7 @@ def cmd_delegate(a):
             pipeline, preset = parse_pipeline(a.pipeline or a.track)
         except ValueError as e:
             sys.exit(f"--pipeline: {e}")
-    why = claude_refusal(a.harness, cfg, a.role) or role_refusal(a.role, cfg, os.environ.get("AGENT_JOB_ID"))
+    why = harness_refusal(a.harness, cfg, a.role) or role_refusal(a.role, cfg, os.environ.get("AGENT_JOB_ID"))
     if why:
         sys.exit(f"refused: {why}")
     job_id = f"{now():%Y%m%d-%H%M%S}-{a.role}-{secrets.token_hex(2)}"
@@ -329,7 +329,7 @@ def cmd_routing(a):
             parts = []
             for c in cs:
                 tag = ""
-                if cfg and claude_refusal(c["harness"], cfg, role):
+                if cfg and harness_refusal(c["harness"], cfg, role):
                     tag = " [refused here]"
                 elif is_down(c, marks):
                     m = is_down(c, marks)

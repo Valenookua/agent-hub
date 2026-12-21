@@ -82,6 +82,7 @@ home = str(Path.home())
 values = {"{{REPO}}": str(repo).replace(home, "~", 1),
           "{{OPENCODE}}": (lambda o: (o.get("label") or o.get("default_provider") or "no default provider")
                            + (", metered" if o.get("metered") else ""))(local.get("opencode") or {}),
+          "{{WORK_FORBIDDEN}}": ", ".join(f"`{h}`" for h in work.get("forbidden_harnesses", [])) or "none",
           "{{WORK_REPOS}}": ", ".join(x for x in parts if x) or "none configured on this machine: `work` in `~/agent-hub/local.json`"}
 manifest = dst / ".built"
 before = set(manifest.read_text().split("\n")) - {""} if manifest.exists() else set()
@@ -152,13 +153,16 @@ else
   echo "routing.json problem: $table"
 fi
 build  # models.md may have changed
-CLAUDE_EXCLUDED_SKILLS="tracker"
+# work-only skills are not given to Claude Code when it is forbidden in work repositories (local.json)
+CLAUDE_EXCLUDED_SKILLS=""
+if HUB="$HUB" python3 -c 'import json,os,sys; d=json.load(open(os.environ["HUB"]+"/local.json")); sys.exit(0 if "claude-code" in (d.get("work") or {}).get("forbidden_harnesses", []) else 1)' 2>/dev/null; then
+  CLAUDE_EXCLUDED_SKILLS="tracker"
+fi
 echo "== Skills =="
 for f in "$SRC"/skills/*.md; do
   name="$(basename "$f" .md)"
   for dir in "${SKILL_DIRS[@]}"; do
     target="$dir/$name"
-    # work-only skills are not given to Claude Code (Claude may not be used for work)
     if [[ " $CLAUDE_EXCLUDED_SKILLS " == *" $name "* && "$dir" == */.cloak/profiles/*/skills || " $CLAUDE_EXCLUDED_SKILLS " == *" $name "* && "$dir" == "$HOME/.claude/skills" ]]; then
       if [[ -L "$target/SKILL.md" ]]; then run rm "$target/SKILL.md"; run rmdir "$target" 2>/dev/null || true; echo "removed $target (work-only skill)"; fi
       continue

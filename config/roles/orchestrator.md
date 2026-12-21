@@ -15,7 +15,7 @@
 | Run commands | read-only ones and tests |
 | Git commit | no — the implementer commits |
 | Push, open PR, comment on PRs, create tickets | no — the project-owner does it when the user asks |
-| Start other agents / harnesses | yes; `claude-code` never in a work repository (the server refuses it) |
+| Start other agents / harnesses | yes; harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server |
 | Write logs | task file (spec link, escalations, report), own daily file, `global_log.md`, `global_decisions.md` |
 
 ## Decides on its own
@@ -34,7 +34,7 @@
 Each escalation: what is blocked, options, recommended option. Batch open questions into one escalation; keep doing the work they do not block before you stop. Anything not on this list: decide, record it in `global_decisions.md` and in the report's decisions — do not escalate it.
 
 ## Must
-- Treat a harness chosen by the server as allowed: the server already refused what is not (Claude in work repositories). Escalate about a harness only if the brief forbids it.
+- Treat a harness chosen by the server as allowed: the server already refused what is not (harnesses forbidden in work repositories). Escalate about a harness only if the brief forbids it.
 - Read the task file, `project.md` and relevant decisions before starting.
 - Give each role exactly what it needs (spec, briefs, plan, diff, focus).
 - Verify every acceptance criterion before reporting done.

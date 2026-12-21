@@ -7,8 +7,9 @@
     "metered": true
   },
   "work": {
-    "_doc": "Work repositories: every harness may work there except claude-code. Matched by GitHub org of a remote, or by path.",
+    "_doc": "Work repositories: matched by the GitHub organisation of a remote, or by path. forbidden_harnesses never run there (an employer's rule, a licence, a data policy); the server refuses them and routing takes the next candidate.",
     "github_orgs": ["example-corp"],
-    "paths": ["~/work-projects"]
+    "paths": ["~/work-projects"],
+    "forbidden_harnesses": ["claude-code"]
   }
 }

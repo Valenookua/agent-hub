@@ -444,6 +444,22 @@ class ServerTest(unittest.TestCase):
                                  "--task", "t")
                 self.assertTrue(r.stdout.strip())
 
+    def test_forbidden_harnesses_for_work_repos_come_from_local_json(self):
+        """Not only Claude: whoever runs the hub lists what may not run in their work repositories."""
+        (self.h.hub / "local.json").write_text(json.dumps(
+            {"work": {"github_orgs": ["example-corp"], "paths": [], "forbidden_harnesses": ["agy"]}}))
+        repo = self.h.make_repo("z", remote="git@github.com:example-corp/z.git")
+        self.h.agent("project", "add", repo)
+        d = lambda h: self.h.agent("delegate", "explorer", "--repo", repo, "--harness", h, "--model", "m",
+                                   "--task", "t", check=False)
+        r = d("agy")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("agy may not work in work repositories", r.stderr)
+        self.assertEqual(d("claude-code").returncode, 0)  # not forbidden on this machine
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "agy", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertEqual(r.returncode, 0)  # personal repositories are not affected
+
     def test_agent_commits_use_the_project_identity_not_the_global_profile(self):
         import subprocess
         g = lambda *x: subprocess.run(["git", "-C", str(self.h.repo), *x], check=True, capture_output=True, text=True,

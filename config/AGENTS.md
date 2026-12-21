@@ -7,7 +7,7 @@ A project's own AGENTS.md / CLAUDE.md overrides this file.
 
 | Harness id | Tool | Models | Notes |
 |---|---|---|---|
-| `claude-code` | Claude Code CLI | Claude (Opus, Sonnet, Haiku) | Claude subscription. **Standing user approval in every role of personal projects** except orchestrator (not supported by the server yet); order per role in `routing.json` / `models.md`. **Never in work repositories** (see below), not even with approval |
+| `claude-code` | Claude Code CLI | Claude (Opus, Sonnet, Haiku) | Claude subscription. **Standing user approval in every role of personal projects** except orchestrator (not supported by the server yet); order per role in `routing.json` / `models.md` |
 | `codex` | OpenAI Codex CLI | GPT Astra, Sol, Luna | own subscription |
 | `opencode` | OpenCode CLI | any provider configured in OpenCode: `provider/model` ids; a bare id gets the default provider from `local.json` (here: {{OPENCODE}}) | metered providers bill per token — watch context size |
 | `agy` | Antigravity CLI | Gemini 4 Neon, Carbon, Hydrogen | paid Google AI plan; 5-hour + weekly quota (`agy usage`) |
@@ -16,7 +16,7 @@ Which harness and model plays which role: `~/agent-hub/config/routing.json` (pri
 
 How harnesses talk to each other: through the **agent server** `~/agent-hub/bin/agent`, a login service (launchd) that runs outside any sandbox. Agents only write and read job files.
 - Harness limits (all projects together): `config/limits.json`, applied without a restart.
-- Projects must be registered first (`agent project add <repo>`, by the project-owner with the user). Settings live in `~/agent-hub/config/projects/<name>.json` (parallel, orchestrators, timeout_min, paused); agents never edit them. Work repositories ({{WORK_REPOS}}) are registered like any other, flagged `work`, and the server refuses `claude-code` jobs for them.
+- Projects must be registered first (`agent project add <repo>`, by the project-owner with the user). Settings live in `~/agent-hub/config/projects/<name>.json` (parallel, orchestrators, timeout_min, paused); agents never edit them. Work repositories ({{WORK_REPOS}}) are registered like any other, flagged `work`; harnesses forbidden there ({{WORK_FORBIDDEN}}) are refused by the server, not even with approval.
 - Delegate: `agent delegate <role> --repo <path> [--branch <type/slug>] [--slot <helper|second|third>] --task "..." [--inputs files]` — the server picks harness and model from `routing.json` and falls back on quota / licence errors; `--harness <h> --model <m> [--effort <e>]` only to force one. Old form: `agent delegate <role> --repo <path> --harness <codex|agy|opencode> --model <m> [--effort <e>] --task "..." [--inputs files]` → prints a job id.
 - Pipelines: an orchestrator composes the process from blocks (`spec`, `explore:N`, `design`, `research`, `implement`, `review`, `fix:N`, `verify`) or runs a forced one: `agent delegate orchestrator … --pipeline "<preset|blocks>"` (presets `light`, `standard`, `heavy`, `research`; see `feature-dev`).
 - Docker / local services: agents never run docker (their sandboxes block the Docker socket). For projects whose tests need databases or caches, the user starts them (`docker compose up -d …`) and the project gets `agent project set <name> --local-services on`: agents are told to use them on localhost, and codex jobs get loopback network access in their sandbox (agy's sandbox still blocks it: such tests are reported as not verified).
@@ -51,7 +51,7 @@ The user talks to the project-owner. An orchestrator takes one brief and returns
 | `reviewer` | checks the diff against the spec, read-only | `review` |
 | `tracker` | Jira for work projects: ticket → digest and brief draft; writes back only the agreed comment / status / issues; started by the project-owner | `tracker` |
 
-One session plays one role at a time. Only the orchestrator may switch roles inside a session, and only when it cannot delegate; it then follows that role's rules and logs under that role's file. `claude-code` is never used in a work repository.
+One session plays one role at a time. Only the orchestrator may switch roles inside a session, and only when it cannot delegate; it then follows that role's rules and logs under that role's file. A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is never used in one.
 
 ## Logs
 

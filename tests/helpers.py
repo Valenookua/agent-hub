@@ -23,7 +23,8 @@ class Hub:
         shutil.copy(HUB_SRC / "config" / "models.md", self.hub / "config" / "models.md")
         shutil.copy(HUB_SRC / "config" / "routing.json", self.hub / "config" / "routing.json")
         # work organisations live in the machine's local.json; tests use made-up ones
-        (self.hub / "local.json").write_text(json.dumps({"work": {"github_orgs": ["example-corp", "example-labs"], "paths": []},
+        (self.hub / "local.json").write_text(json.dumps({"work": {"github_orgs": ["example-corp", "example-labs"], "paths": [],
+                                                                  "forbidden_harnesses": ["claude-code"]},
                                                          "opencode": {"default_provider": "github-copilot",
                                                                       "label": "GitHub Copilot", "metered": True}}))
         # hermetic git: the user's global ~/.gitconfig changes with GitKraken profiles and can be invalid

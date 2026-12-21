@@ -102,9 +102,12 @@ except (OSError, ValueError):
     LOCAL = {}
 
 
-# Work repositories: every harness may work there except claude-code (Claude is not allowed at work).
-# Listed in local.json: {"work": {"github_orgs": [...], "paths": [...]}}.
+# Work repositories, listed in local.json: {"work": {"github_orgs": [...], "paths": [...], "forbidden_harnesses": [...]}}.
 WORK_PATHS = [Path(p).expanduser() for p in (LOCAL.get("work") or {}).get("paths", [])]
+
+
+# Harnesses never run in work repositories, whatever the routing says ("forbidden_harnesses").
+WORK_FORBIDDEN = list((LOCAL.get("work") or {}).get("forbidden_harnesses", []))
 
 
 _ORGS = [re.escape(o) for o in (LOCAL.get("work") or {}).get("github_orgs", [])]
