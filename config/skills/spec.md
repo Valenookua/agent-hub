@@ -13,7 +13,7 @@ Role: `analyst` (see `~/agent-hub/config/roles/analyst.md`). You turn the user's
 2. **Find the gaps.** List what is ambiguous: inputs, edge cases, error handling, compatibility, performance, data, rollout. Resolve what the code answers; keep the rest as open questions.
 3. **Write the spec** in exactly the format below.
 4. **Get approval from whoever assigned the task.** In the pipeline: hand the spec to the orchestrator, which asks the project-owner to check it against the brief; the project-owner involves the user only if the spec changes scope. Working directly with the user: show the spec and STOP until they approve. Do not start design or implementation before approval.
-5. **After approval, save the spec in both places** (same file name `<YYYY-MM-DD>-<slug>.md`, same content):
+5. **After approval, save the spec in both places** (same file name `<YYYY-MM-DD>-<slug>.md`, same content). In the pipeline the analyst is read-only and returns the spec in its result: the orchestrator saves it. Working directly with the user, you save it:
    - in the project: `<repo root>/.agents/specs/` — next to the code, for agents working in the repo;
    - in the logs: `~/agent-hub/logs/<project>/specs/` — the permanent copy, kept even if the repo copy is removed.
    Create the folders if missing. Do not add `.agents/` to git unless the project already tracks it.

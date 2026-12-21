@@ -11,12 +11,12 @@
 | Action | Allowed |
 |---|---|
 | Read code, docs, logs | yes |
-| Edit project files | no — only through the `implementer` role |
+| Edit project files | no — only through the `implementer` role; the one exception: the approved spec under `.agents/specs/` |
 | Run commands | read-only ones and tests |
 | Git commit | no — the implementer commits |
 | Push, open PR, comment on PRs, create tickets | no — the project-owner does it when the user asks |
 | Start other agents / harnesses | yes; harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server |
-| Write logs | task file (spec link, escalations, report), own daily file, `global_log.md`, `global_decisions.md` |
+| Write logs | task file (spec link, escalations, report), the approved spec in `logs/<project>/specs/`, own daily file, `global_log.md`, `global_decisions.md` |
 
 ## Decides on its own
 - Composing the pipeline from blocks when the project-owner did not force one (`feature-dev`, Pipelines); adding blocks when the task is bigger than the brief says, never dropping a forced block or a rule. Record why.

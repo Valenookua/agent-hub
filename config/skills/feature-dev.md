@@ -36,7 +36,7 @@ The stage table below lists every stage in order; a pipeline runs only the stage
 
 | # | Stage | Skill | Role | Who decides |
 |---|---|---|---|---|
-| 1 | Specify | `spec` | analyst | project-owner checks it against the brief |
+| 1 | Specify | `spec` | analyst (read-only: returns the spec) | project-owner checks it against the brief; then you save it |
 | 2 | Explore | `explore` | explorer | — (2–3 focuses in parallel if possible) |
 | 3 | Design | `design` | architect pair (main + helper) | orchestrator, within the spec |
 | 4 | Implement | `implement` | implementer pair (main, then helper) | orchestrator; plan problems come back to stage 3 |
@@ -48,6 +48,7 @@ The stage table below lists every stage in order; a pipeline runs only the stage
 **Pairs (always both, they correct each other):**
 - **Architect pair** — `architect` (main) drafts the options and the plan; `architect --slot helper` (other model family: Opus where Claude may run, else Sol) reviews and corrects them as numbered corrections `[C1] <severity> …` (wrong assumptions, missing options, risks, plan gaps); the main architect answers each correction (`agent reply`: accept and revise, or rebut with a reason). The orchestrator decides on the revised options; unresolved disagreements go into the decision record.
 - **Implementer pair** — `implementer` (main) implements the plan on the branch; then `implementer --slot helper` on the same branch (never at the same time) checks the commits against the plan and spec and corrects them: small fixes as its own commits, larger problems as a list; every correction numbered `[C1] <severity> …` (fixed ones too, marked `fixed in <commit>`); the main implementer gets that list (`agent reply`) and fixes or rebuts. Only then the reviewer pair runs. The same pair does the fix rounds after review: `agent reply <main implementer id>` with the findings, then `agent reply <helper id>`, and the reviewers re-check with `agent reply <reviewer id>` — the same jobs and sessions, which keep their context. Start a new job only when a session is gone (`reply` says it has none) or the brief changed.
+- The analyst runs read-only and returns the spec in its result. Once the project-owner approves it, save it yourself in both places (`spec` skill, step 5: `<repo root>/.agents/specs/` and `~/agent-hub/logs/<project>/specs/`) and link it in the task file under `## Spec`.
 - Do not start stage 3 before the spec is approved, or stage 4 before a design option is chosen and recorded in `global_decisions.md`.
 - Pass each stage the outputs of the previous ones (brief, spec, briefs, plan, diff). Do not make roles rediscover them.
 - For a small task, stages 2–3 may be one short design note.
@@ -78,4 +79,4 @@ Append to `## Report` in the task file, and return as your final message, in thi
 ### Not verified / risks / open questions
 ```
 When run by the agent server, the server appends the list of jobs (models, durations, costs) itself.
-Set the status to `done` and hand over to the project-owner. Do not push or open a PR.
+Leave the task status as it is (the project-owner sets `done` or `rejected` after acceptance) and hand over to the project-owner. Do not push or open a PR.
