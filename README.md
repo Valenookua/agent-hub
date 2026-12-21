@@ -102,11 +102,13 @@ The guide and skills for agents contain placeholders (`{{WORK_REPOS}}`, `{{WORK_
 ## Setup
 
 ```bash
-cp local.example.json ~/agent-hub/local.json   # once: your work organisations and folders, OpenCode provider
 bin/install.sh --dry-run   # show what would change
 bin/install.sh             # apply; running it again changes nothing
+$EDITOR ~/agent-hub/local.json && bin/install.sh   # first time only: replace the example values, rebuild
 agent server install       # the login service (launchd), runs bin/agent from this repository
 ```
+
+The first run creates `~/agent-hub` (or `$AGENT_HUB`) and copies `local.example.json` to `local.json` there; later runs leave it alone and stop if it is not valid JSON.
 
 New skill: add `config/skills/<name>.md` with `name` and `description` frontmatter, run `bin/install.sh`.
 

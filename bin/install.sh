@@ -128,6 +128,20 @@ if not dry:
 PY
 }
 
+echo "== Local settings =="
+NEW_LOCAL=0
+if [[ ! -e "$HUB/local.json" ]]; then  # first install: start from the example, the user edits it
+  run mkdir -p "$HUB"
+  run cp "$REPO/local.example.json" "$HUB/local.json"
+  echo "new     $HUB/local.json (from local.example.json)"
+  NEW_LOCAL=1
+elif ! python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert isinstance(d, dict)' "$HUB/local.json" 2>/dev/null; then
+  echo "error: $HUB/local.json is not a valid JSON object; fix it and run again" >&2  # the server refuses it too
+  exit 1
+else
+  echo "ok      $HUB/local.json"
+fi
+
 echo "== Build $SRC from $REPO/config =="
 build
 
@@ -209,3 +223,9 @@ if [[ "${CLAUDE_DIRS[0]}" != "$HOME/.claude" ]]; then
 fi
 
 (( DRY )) && echo "(dry run, nothing changed)" || echo "done"
+if (( NEW_LOCAL )); then
+  echo
+  echo "Next: edit $HUB/local.json — it holds example values. Set your work GitHub organisations and folders,"
+  echo "the harnesses forbidden there (or []), and your OpenCode provider; remove what you do not use."
+  echo "Then run bin/install.sh again so the guide and skills show your settings."
+fi
