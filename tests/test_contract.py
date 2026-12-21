@@ -4,6 +4,7 @@ Free (only --help, no model calls). Run after any harness update. A failure here
 harness_cmd() must be updated before jobs on that harness will work.
 """
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -18,7 +19,8 @@ def help_text(*cmd):
 
 
 def flags_in(text, flags):
-    return [f for f in flags if f not in text]
+    """Flags missing from a help text, matched as whole tokens (`-m` is not found inside `--model`)."""
+    return [f for f in flags if not re.search(rf"(?<![\w-]){re.escape(f)}(?![\w-])", text)]
 
 
 class ContractTest(unittest.TestCase):
@@ -68,17 +70,20 @@ class ContractTest(unittest.TestCase):
 
     def test_models_in_models_md_still_exist(self):
         """Every agy and codex model id named in config/models.md is still offered (catches renamed models)."""
-        import re
         md = (Path(__file__).resolve().parent.parent / "config" / "models.md").read_text()
         table = md.split("## Rules")[0]
         if shutil.which("codex"):
             have = help_text("codex", "debug", "models")
-            for m in sorted(set(re.findall(r"codex · `([^`]+)`", table))):
+            ids = sorted(set(re.findall(r"\bcodex `([^`]+)`", table)))
+            self.assertTrue(ids, "no codex model ids found in models.md: the table format changed")
+            for m in ids:
                 with self.subTest(codex=m):
                     self.assertIn(f'"{m}"', have)
         if Path(AGY).exists():
             have = help_text(AGY, "models")
-            for m in sorted(set(re.findall(r"agy · `([^`]+)`", table))):
+            ids = sorted(set(re.findall(r"\bagy `([^`]+)`", table)))
+            self.assertTrue(ids, "no agy model ids found in models.md: the table format changed")
+            for m in ids:
                 with self.subTest(agy=m):
                     self.assertIn(m, have)
 
