@@ -888,7 +888,12 @@ class ServerTest(unittest.TestCase):
         self.h.wait(imp)
         rv = dl("reviewer", "--harness", "codex", "--model", "gpt-6.2-sol", "--branch", "feat/c", "--task", "FINDINGS")
         self.h.wait(rv)
-        (self.h.job_dir(o) / "outcomes.jsonl").write_text(json.dumps({"ref": f"{rv}#F2", "outcome": "rejected", "note": "fine"}) + "\n")
+        head = subprocess.run(["git", "-C", str(self.h.repo), "rev-parse", "--short", "feat/c"], capture_output=True,
+                              text=True).stdout.strip()
+        (self.h.job_dir(o) / "outcomes.jsonl").write_text("".join(json.dumps(x) + "\n" for x in (
+            {"ref": f"{rv}#F2", "outcome": "rejected", "note": "fine"},
+            {"ref": f"{rv}#F1", "outcome": "fixed", "by": imp, "commits": [head, "--output=/tmp/x"]},  # named commit
+            {"ref": f"{rv}#C1", "outcome": "fixed", "by": imp})))  # only the fixer job: its commits
         b = self.h.delegate("explorer", "codex", "m", "BLOCKME")
         self.h.wait(b)
         code = (f"import sys,json; sys.path.insert(0,{str(HUB_SRC / 'lib')!r}); from agenthub import web, stats, usage, jobs, config; "
@@ -899,7 +904,10 @@ class ServerTest(unittest.TestCase):
         self.assertIn("feat: fake commit", out["c"])
         self.assertIn("committed.txt", out["c"])
         f = {x["ref"]: x for x in out["f"]}
-        self.assertEqual((f["F1"]["severity"], f["F1"]["text"], f["F1"]["outcome"]), ("major", "`calc.py:2` — wrong sum", None))
+        self.assertEqual((f["F1"]["severity"], f["F1"]["text"], f["F1"]["outcome"]), ("major", "`calc.py:2` — wrong sum", "fixed"))
+        self.assertEqual((f["F1"]["commits"], f["F1"]["commits_exact"]), ([{"sha": head, "subject": "feat: fake commit"}], True))
+        self.assertEqual(([c["subject"] for c in f["C1"]["commits"]], f["C1"]["commits_exact"]), (["feat: fake commit"], False))
+        self.assertEqual(f["F3"]["commits"], [])
         self.assertEqual((f["F2"]["outcome"], f["F2"]["note"], f["F3"]["severity"], f["C1"]["role"]), ("rejected", "fine", "nit", "reviewer"))
         self.assertEqual(out["s"], "STATUS: blocked — fake question")
         cur = subprocess.run(["git", "-C", str(self.h.repo), "symbolic-ref", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()

@@ -61,8 +61,9 @@ Who picks the design option after the architect pair: `auto` — you (default); 
 
 ## Outcomes ledger (statistics)
 Findings and corrections are numbered by the role that raises them: reviewers `[F1] <severity> …`, architect, implementer and researcher helpers `[C1] <severity> …` (severity: blocker, major, minor, nit). When one is settled, append one JSON line to `outcomes.jsonl` in your job folder:
-`{"ref": "<job id>#F1", "outcome": "fixed|accepted|rejected|deferred|duplicate", "by": "<job id that fixed it, if any>", "same_as": "<other ref, for duplicates and findings two reviewers both raised>", "note": "<short reason, required for rejected>"}`
+`{"ref": "<job id>#F1", "outcome": "fixed|accepted|rejected|deferred|duplicate", "by": "<job id that fixed it, if any>", "commits": ["<short sha that fixed it>"], "same_as": "<other ref, for duplicates and findings two reviewers both raised>", "note": "<short reason, required for rejected>"}`
 - `fixed` — changed in code; `accepted` — valid and acted on without code (plan/design changed); `rejected` — not a real problem (false positive) — say why; `deferred` — valid, left for later (minors); `duplicate` — the same as `same_as`.
+- For `fixed`, name the commits in `commits`: the implementer reports them as `[F1] fixed in <sha>` (the UI shows them next to the finding; without them it can only show every commit of the fixer job).
 - Every numbered finding and correction gets exactly one line before your report. The server builds role statistics from these lines (`agent stats`); a finding without a line counts as unresolved.
 
 ## Stage 7 — Report

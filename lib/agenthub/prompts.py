@@ -64,6 +64,9 @@ def build_prompt(job, d, workdir):
         parts.append("# Restart\nAn earlier run of this job was interrupted by an agent-server restart before its "
                      "session could be saved. The work directory may already hold its partial changes: check `git status` "
                      "and `git log` first and continue from them instead of starting over.")
+    if job["role"] in ("implementer", "researcher"):
+        parts.append("# Fixes\nWhen you fix numbered findings or corrections ([F1], [C1]), list each with the commit that "
+                     "fixed it: `[F1] fixed in <short sha>` (one line each; several commits: `fixed in <sha>, <sha>`).")
     if (job.get("route") or {}).get("slot") == "helper":
         parts.append("# Pair helper\nYou are the second half of a pair: check and correct the main agent's work. Number every "
                      "correction `[C1] <blocker|major|minor|nit> …` (also the ones you fixed yourself: add `fixed in <commit>`).")

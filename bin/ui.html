@@ -278,6 +278,9 @@ function findingsView(list,project){const box=el('div','');if(!list||!list.lengt
   const by=el('td','',f.role+(f.slot&&f.slot!=='main'?'·'+f.slot:''));by.append(el('div','m',f.model.replace(/gemini-4-|claude-|gpt-/g,'')));by.style.cursor='pointer';by.title=f.job;
   by.onclick=()=>{sel={project,id:f.job};tab='result';render();loadDetail(true)};
   const oc=el('td','oc-'+(f.outcome||'none'),f.outcome||'unresolved');const extra=[f.note,f.by&&'by '+f.by,f.same_as&&'same as '+f.same_as].filter(Boolean).join(' · ');if(extra)oc.append(el('div','m',extra));
+  if(f.commits&&f.commits.length){const cm=el('div','m cm');if(!f.commits_exact)cm.append(el('span','','commits of '+(f.by||'the fixer')+': '));
+   cm.title=f.commits_exact?'commits that fixed it':'every commit of the job that fixed it — not tied to this one finding';
+   f.commits.forEach((c,i)=>{const s=el('code','',c.sha);s.title=c.sha+' '+c.subject;if(i)cm.append(' ');cm.append(s)});oc.append(cm)}
   tr.append(el('td','',f.ref),el('td','sv-'+f.severity,f.severity),by,el('td','',f.text),oc);tb.append(tr)}
  box.append(tb);return box}
 let notifyOn=localStorage.getItem('agenthub.notify')==='1'&&!!window.Notification&&Notification.permission==='granted',seen=null;

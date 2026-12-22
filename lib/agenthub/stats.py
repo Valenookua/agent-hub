@@ -51,15 +51,51 @@ def items_with_text(d):
     return out
 
 
+SHA = re.compile(r"[0-9a-f]{7,40}")
+FIXED_IN = re.compile(r"fixed in ((?:`?\b[0-9a-f]{7,40}\b`?(?:\s*,\s*|\s+and\s+)?)+)", re.I)
+
+
+def commit_list(repo, revs):
+    """[{sha, subject}] for commits or a range; unknown ones are left out."""
+    if not repo or not revs:
+        return []
+    r = git(repo, "log", "--no-walk=unsorted" if ".." not in revs[0] else "--reverse", "--format=%h %s", *revs)
+    if r.returncode != 0:
+        return []
+    return [{"sha": l.split(" ", 1)[0], "subject": l.split(" ", 1)[1] if " " in l else ""}
+            for l in r.stdout.splitlines() if l.strip()][:20]
+
+
+def fix_commits(project, repo, o, text):
+    """Commits that fixed a finding: named in the ledger ("commits") or in the finding (`fixed in <sha>`) — exact;
+    else every commit of the job that fixed it ("by") — the fixer's work, not tied to this one finding."""
+    # only hex ids reach git: the ledger is written by agents
+    named = [c for c in (o.get("commits") or []) if isinstance(c, str) and SHA.fullmatch(c)] or [s for m in FIXED_IN.findall(text or "") for s in SHA.findall(m)]
+    if named:
+        return commit_list(repo, named), True
+    by = o.get("by") if isinstance(o.get("by"), str) and "/" not in o.get("by") else None
+    try:
+        fixer = json.loads(read(JOBS / project / by / "job.json", "{}")) if by else {}
+    except ValueError:
+        fixer = {}
+    base, tip = fixer.get("head_first") or fixer.get("head_before"), fixer.get("head_after")
+    if base and tip and base != tip and SHA.fullmatch(base) and SHA.fullmatch(tip):
+        return commit_list(repo, [f"{base}..{tip}"]), False
+    return [], False
+
+
 def task_findings(project, pairs):
     """Every numbered finding / correction of a task's jobs with its outcome from outcomes.jsonl."""
     led, out = outcomes(project), []
+    repo = (load_project(project) or {}).get("repo")
     for d, j in pairs:
         if j.get("role") not in ITEM_ROLES:
             continue
         for ref, (sev, text) in items_with_text(d).items():
             o = led.get(f"{j['id']}#{ref}") or {}
-            out.append({"ref": ref, "job": j["id"], "role": j.get("role"), "slot": (j.get("route") or {}).get("slot", "main"),
+            commits, exact = fix_commits(project, repo, o, text) if o.get("outcome") == "fixed" or FIXED_IN.search(text) \
+                else ([], False)
+            out.append({"commits": commits, "commits_exact": exact,"ref": ref, "job": j["id"], "role": j.get("role"), "slot": (j.get("route") or {}).get("slot", "main"),
                         "model": f"{j.get('harness')}/{j.get('model')}", "severity": sev, "text": text,
                         "outcome": o.get("outcome"), "note": o.get("note"), "by": o.get("by"), "same_as": o.get("same_as")})
     return out
