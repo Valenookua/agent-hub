@@ -236,7 +236,7 @@ def stats_text(rows, title, models=True):
         out.append(f"| {r['role']} | {r['model']} | {r['jobs']} | {pct(r['done'], fin)} | {pct(r['blocked'], fin)} "
                    f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {r['by_preference'] or '—'} "
                    f"| {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
-                   f"| {fmt_tokens(r['tokens'])} | {'$%.2f' % r['cost_usd'] if r['cost_usd'] else '—'} |")
+                   f"| {fmt_tokens(r['tokens'])} | {fmt_usd(r['cost_usd']) if r['cost_usd'] else '—'} |")
     if models:
         out += ["", "## Per model (all roles)", f"Accounted as in `agent usage`; {TIME_SPLIT_NOTE}.", "",
                 *model_table(per_model(rows))]

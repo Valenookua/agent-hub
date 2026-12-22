@@ -305,6 +305,12 @@ def fmt_tokens(n):
     return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.0f}K" if n >= 1e3 else str(n)
 
 
+def fmt_usd(x, plan=False):
+    """A cost at the 4 decimals it is accounted in (run_usage, run_parts): rows then add up to their totals as
+    shown, and the CLI and the web UI (toFixed(4)) print the same digits."""
+    return f"{'≈' if plan else ''}${x:.4f}"
+
+
 TIME_SPLIT_NOTE = "agent time of a run that used several models is split by their output tokens (an estimate)"
 
 
@@ -316,8 +322,8 @@ def model_table(rows):
         other = [i for i in m["ids"] if i != m["model"]]
         out.append(f"| {m['harness']} | {m['provider']} | {m['model']}{' (' + ', '.join(other) + ')' if other else ''} "
                    f"| {m['runs']} | {fmt_secs(m['seconds'])} | {fmt_tokens(m['tokens'])} "
-                   f"| {'$%.2f' % m['billed_usd'] if m['billed_usd'] else '—'} "
-                   f"| {'≈$%.2f' % m['plan_usd'] if m['plan_usd'] else '—'} |")
+                   f"| {fmt_usd(m['billed_usd']) if m['billed_usd'] else '—'} "
+                   f"| {fmt_usd(m['plan_usd'], plan=True) if m['plan_usd'] else '—'} |")
     return out
 
 
@@ -328,10 +334,11 @@ def usage_text(s):
     out = [f"Wall time {fmt_secs(s['wall_seconds'])} ({s['started']} → {s['finished']}), {s['runs']} run(s)",
            f"Total: agent time {fmt_secs(t['agent_seconds'])}, tokens {fmt_tokens(t['tokens'])} "
            f"(input {fmt_tokens(t['input'])}, cached {fmt_tokens(t['cached'])}, output {fmt_tokens(t['output'])}), "
-           f"billed ${t['billed_usd']:.2f}" + (f", plan-covered ≈ ${t['plan_usd']:.2f}" if t["plan_usd"] else ""), "",
+           f"billed {fmt_usd(t['billed_usd'])}" + (f", plan-covered {fmt_usd(t['plan_usd'], plan=True)}"
+                                                    if t["plan_usd"] else ""), "",
            "| Provider | Runs | Agent time | Input | Cached | Output | Cost |", "|---|---|---|---|---|---|---|"]
     for p in s["by_provider"]:
-        cost = f"${p['cost_usd']:.2f}" + (" (billed)" if p["harness"] in METERED else " (plan)" if p["cost_usd"] else "")
+        cost = fmt_usd(p['cost_usd']) + (" (billed)" if p["harness"] in METERED else " (plan)" if p["cost_usd"] else "")
         out.append(f"| {p['harness']} — {p['provider']} | {p['runs']} | {fmt_secs(p['seconds'])} | {fmt_tokens(p['input'])} "
                    f"| {fmt_tokens(p['cached'])} | {fmt_tokens(p['output'])} | {cost if p['cost_usd'] else '—'}"
                    f"{' *' if p['partial'] else ''} |")

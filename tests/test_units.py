@@ -339,11 +339,40 @@ class Units(unittest.TestCase):
                           round(sum(m["plan_usd"] for m in s["by_model"]), 4)),
                          (t["agent_seconds"], t["tokens"], t["billed_usd"], t["plan_usd"]))
         self.assertEqual((t["billed_usd"], t["plan_usd"]), (0.9, 1.02))
-        self.assertIn("| opencode | github-copilot | grok-4.7 | 1 | 1m40s | 6K | $0.50 | — |", text)
+        self.assertIn("| opencode | github-copilot | grok-4.7 | 1 | 1m40s | 6K | $0.5000 | — |", text)
+        self.assertIn("billed $0.9000, plan-covered ≈$1.0200", text)
+        self.assertIn("| $0.9000 (billed) |", text)
         self.assertIn("| agy | google | gemini-4-neon (gemini-4-neon-high) | 1 |", text)
         self.assertIn("| claude-code | anthropic | claude-haiku-4.5 (claude-haiku-4-5-20251001) | 1 | 25s |", text)
         self.assertIn(usage.TIME_SPLIT_NOTE, text)
         self.assertIn("| reviewer | opencode/mai-code-2 | 2 | 1m40s |", text)
+
+    def test_costs_show_the_four_decimals_they_add_up_in(self):
+        from unittest import mock
+        P = "cents"
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        run = lambda m, cost: {"turn": 1, "harness": "opencode", "model": m, "started": "2026-12-22T10:00:00",
+                               "finished": "2026-12-22T10:00:10", "seconds": 10, "status": "done", "input": 1,
+                               "cached": 0, "output": 1, "cost_usd": cost}
+        for i, m, cost, k in (("o", "grok-4.7", 0.006, {"inputs": [str(tasks / "t.md")]}),
+                              ("a", "mai-code-2", 0.006, {"parent": "o"}), ("b", "kimi-k3.1-pro", 0.125, {"parent": "o"})):
+            self._job_dir(P, i, {"id": i, "project": P, "role": "explorer", "harness": "opencode", "model": m,
+                                 "started": "2026-12-22T10:00:00", "turn": 1, "runs": [run(m, cost)], **k}, "done")
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            text = usage.usage_text(usage.summarize(usage.task_jobs(P, root="o")))
+            stats_md = stats.stats_text(stats.collect([P]), P)
+        # rows of $0.0060 and $0.0060 add up to $0.0120 as printed (at 2 decimals: $0.01 + $0.01 = $0.01), and the
+        # half cent of $0.1250 is not rounded differently by Python and JS (toFixed)
+        for cost in ("| $0.0060 | — |", "| $0.1250 | — |"):
+            self.assertIn(cost, text)
+        self.assertIn("billed $0.1370", text)
+        self.assertIn("| $0.1370 (billed) |", text)
+        self.assertIn("| 10s | 2 | $0.0060 |", stats_md)
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        self.assertNotIn("toFixed(2)", ui)
+        self.assertIn("function usd(x){return '$'+x.toFixed(4)}", ui)
 
     def test_stats_account_per_model_as_usage_does(self):
         from unittest import mock

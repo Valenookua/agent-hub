@@ -175,6 +175,8 @@ const SCROLLERS='.gwrap,pre,.md table';
 function gScroll(D){return [...D.querySelectorAll(SCROLLERS)].map(w=>[w.scrollLeft,w.scrollTop,w.scrollHeight-w.scrollTop-w.clientHeight<30])}
 function gRestore(D,xs){[...D.querySelectorAll(SCROLLERS)].forEach((w,i)=>{const x=xs[i];if(!x)return;w.scrollLeft=x[0];w.scrollTop=w.classList.contains('tail')&&x[2]?w.scrollHeight:x[1]})}
 let lastDraw='';  // skip re-rendering when nothing changed: keeps scroll positions and text selection
+// costs at the 4 decimals they are accounted in, as `agent usage` prints them (fmt_usd): rows add up to the totals
+function usd(x){return '$'+x.toFixed(4)}
 function fmtTok(n){return !n?'':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?Math.round(n/1e3)+'K':String(n)}
 function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w3.org/2000/svg';
  const W=176,H=60,GX=56,GY=14,PAD=14,HEAD=22;
@@ -360,8 +362,8 @@ function usageStrip(u){const t=u.totals||{},S=el('div','kpis');
  k(hms(u.wall_seconds)+(t.running?' …':''),'wall time',(u.started||'')+' → '+(u.finished||''));
  k(hms(t.agent_seconds),'agent time','sum over all roles and runs');
  k(fmtTok(t.tokens)||'0','tokens','input '+fmtTok(t.input)+' · cached '+fmtTok(t.cached)+' · output '+fmtTok(t.output));
- k('$'+(t.billed_usd||0).toFixed(2),'billed','metered providers (billed per token)');
- if(t.plan_usd)k('≈$'+t.plan_usd.toFixed(2),'plan-covered','notional cost reported by subscription harnesses');
+ k(usd(t.billed_usd||0),'billed','metered providers (billed per token)');
+ if(t.plan_usd)k('≈'+usd(t.plan_usd),'plan-covered','notional cost reported by subscription harnesses');
  k(String(u.runs),'runs','');
  for(const p of u.by_provider||[])k(hms(p.seconds)+' · '+(fmtTok(p.input+p.cached+p.output)||'0'),p.harness,p.provider+(p.partial?' (partial)':''));
  return S}
@@ -373,7 +375,7 @@ function modelTable(rows,key,note){const d=el('details','mods'),dflt=rows.length
  const tb=el('table','fnd'),hr=el('tr');for(const h of ['harness','provider','model','runs','agent time','tokens','billed','plan-covered'])hr.append(el('th','',h));tb.append(hr);
  for(const m of rows){const tr=el('tr'),ids=(m.ids||[]).filter(i=>i!==m.model);
   for(const v of [m.harness,m.provider,m.model+(ids.length?' ('+ids.join(', ')+')':''),String(m.runs),hms(m.seconds),fmtTok(m.tokens)||'0',
-   m.billed_usd?'$'+m.billed_usd.toFixed(2):'—',m.plan_usd?'≈$'+m.plan_usd.toFixed(2):'—'])tr.append(el('td','',v));tb.append(tr)}
+   m.billed_usd?usd(m.billed_usd):'—',m.plan_usd?'≈'+usd(m.plan_usd):'—'])tr.append(el('td','',v));tb.append(tr)}
  d.append(tb);return d}
 async function loadTask(){const r=await fetch('/api/task?project='+encodeURIComponent(sel.project)+'&name='+encodeURIComponent(sel.task));
  if(!r.ok)return;const t=await r.json();const D=$('#detail');
