@@ -25,6 +25,7 @@ from .web import *  # noqa: F401,F403
 def start_job(d, job, cfg):
     """Start turn 1 of a job, or the next turn when a reply is pending."""
     pending = d / "pending_reply.json"
+    request = None  # (history file, text) of a reply turn: written once the turn really starts
     try:
         if pending.exists() and job.get("not_started") and not job.get("session"):
             msg = json.loads(read(pending))  # blocked by the server before any harness ran: start it now
@@ -34,16 +35,13 @@ def start_job(d, job, cfg):
                 f"\n\n# Message from {msg['from']}\nThis job was held by the server before it started; it is starting "
                 f"now. {msg['message']}" + "".join(f"\n- input: {i}" for i in msg["inputs"]))
             (d / "prompt.md").write_text(prompt)
-            pending.unlink()
             cmd = harness_cmd(job, prompt, workdir, d)
         elif pending.exists():
             msg = json.loads(read(pending))
             turn = job.get("turn", 1) + 1
             workdir = workdir_for(job)  # recomputed from the validated repo and branch: job.json is editable
             prompt = build_reply_prompt(job, msg, turn)
-            (d / "history").mkdir(exist_ok=True)
-            (d / "history" / f"turn-{turn}-request.md").write_text(prompt)
-            pending.unlink()
+            request = (d / "history" / f"turn-{turn}-request.md", prompt)
             cmd = harness_cmd(job, prompt, workdir, d, session=job["session"])
         else:
             turn = 1
@@ -58,7 +56,11 @@ def start_job(d, job, cfg):
             save_job(d, job)
             (d / "result.md").write_text(f"Summary: not started — {why}\n\nSERVER: {why}\n\nSTATUS: blocked — {why}\n")
             finish(d, job, "blocked")
-            return None
+            return None  # the pending message stays: the next `agent reply` adds to it
+        if request:
+            request[0].parent.mkdir(exist_ok=True)
+            request[0].write_text(request[1])
+        pending.unlink(missing_ok=True)  # delivered with this turn
     except Exception as e:  # noqa: BLE001 — any setup error fails the job, not the server
         (d / "result.md").write_text(f"Server could not start the job: {e}\n\nSTATUS: blocked — setup error")
         finish(d, job, "failed")
@@ -163,10 +165,13 @@ def pipeline_problems(project, root):
             continue
         if read(JOBS / project / w["id"] / "status").strip() != "done" or not w.get("branch"):
             continue
-        # a review counts only if it finished successfully after the writer's last turn
+        # a review counts only if it succeeded and its last turn started after every writer on the branch (main,
+        # helper, fix rounds) had finished: it saw the final revision
+        last_write = max((o.get("finished") or "" for o in jobs if o.get("role") in ("implementer", "researcher")
+                          and o.get("branch") == w["branch"]), default="")
         later = [r for r in jobs if r.get("role") == "reviewer" and r.get("branch") == w["branch"]
                  and read(JOBS / project / r["id"] / "status").strip() == "done"
-                 and (r.get("finished") or "") >= (w.get("finished") or "") and r.get("harness") != "auto"]
+                 and (r.get("started") or "") >= last_write and r.get("harness") != "auto"]
         if not later:
             out.append(f"{w['role']} {w['id']} on {w['branch']} has no successful review after its last turn")
             continue
@@ -219,7 +224,7 @@ def reap(r, forced=None):
         status = "failed"
     elif rc != 0 and not res.strip():
         status = "failed"
-    elif re.search(r"^STATUS:\s*blocked", res, re.M | re.I):
+    elif re.match(r"STATUS:\s*blocked", (re.findall(r"^STATUS:.*$", res, re.M | re.I) or [""])[-1], re.I):
         status = "blocked"
     elif rc != 0:
         status = "failed"
@@ -344,6 +349,11 @@ def interrupt(r, why):
     for f in r["files"]:
         f.close()
     peek_session(r)
+    job = r["job"]
+    if job.get("started") and not any(x.get("turn") == job.get("turn") and x.get("started") == job.get("started")
+                                      for x in job.get("runs") or []):
+        job.setdefault("runs", []).append(run_record(r["d"], job, "interrupted"))  # ends now, not at recovery
+        save_job(r["d"], job)
     append(r["d"] / "run.log", f"\n===== interrupted {now():%H:%M:%S}: {why} =====\n")
     (r["d"] / "status").write_text("interrupted")
     log(f"interrupted {r['d'].name}: {why}")
@@ -446,8 +456,21 @@ def recover(running):
         requeue(d, job, why)
 
 
-def schedule(running, rr):
-    """Start queued jobs: projects take turns (round-robin), within limits per project, harness and orchestrators."""
+def serves_running(d, job, running):
+    """True if a job descends from a running job (an orchestrator waiting for its children)."""
+    ids, seen = {x["job"].get("id") for x in running}, set()
+    p = job.get("parent")
+    while p and p not in seen:
+        if p in ids:
+            return True
+        seen.add(p)
+        p = (load_job(d.parent / p) or {}).get("parent")
+    return False
+
+
+def schedule(running, rr, drain=False):
+    """Start queued jobs: projects take turns (round-robin), within limits per project, harness and orchestrators.
+    While draining only jobs that running work waits for start (children of running orchestrators)."""
     queued = {}
     for st in sorted(JOBS.glob("*/*/status")):
         if read(st).strip() == "queued":
@@ -476,6 +499,8 @@ def schedule(running, rr):
                     (d / "result.md").write_text("Rejected by the server: job.json is unreadable\n\n"
                                                  "STATUS: blocked — job.json unreadable")
                     finish(d, {}, "rejected")
+                    continue
+                if drain and not serves_running(d, job, running):
                     continue
                 cfg, why = validate(job, d)
                 if why:
@@ -563,6 +588,7 @@ def serve():
             if not running:
                 log("drained: no running jobs")
                 break
+            schedule(running, rr, drain=True)  # only jobs that running work waits for
         else:
             schedule(running, rr)
         time.sleep(TICK)

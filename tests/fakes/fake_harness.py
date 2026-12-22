@@ -40,6 +40,8 @@ def answer(harness, prompt, session, resumed):
         return ""
     if "SLOWME" in prompt:
         time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
+    if "QUOTEBLOCK" in prompt:  # quotes an earlier blocked status, ends done
+        return "Summary: unblocked\nThe last turn said:\nSTATUS: blocked — old question\nNow it is answered.\nSTATUS: done"
     if "EDITCALC" in prompt:  # change a tracked file that may already be modified
         with open("calc.py", "a") as f:
             f.write("# edited by a read-only role\n")

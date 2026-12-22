@@ -55,6 +55,8 @@ def apply_settings(cfg, a):
             cfg[k] = v
     if a.local_services:
         cfg["local_services"] = a.local_services == "on"
+    if "allow_signing" in cfg and not cfg.get("signing"):  # old setting: keep what it meant before dropping it
+        cfg["signing"] = signing_mode(cfg)
     if a.allow_signing:
         cfg["signing"] = "agent" if a.allow_signing == "yes" else "block"
     if a.signing:
@@ -196,7 +198,12 @@ def cmd_reply(a):
     d = find_job(a.id)
     if not d:
         sys.exit(f"no such job: {a.id}")
-    job = json.loads(read(d / "job.json"))
+    with job_lock(d):  # two replies at once: the second sees `queued` and stops
+        reply_locked(a, d)
+
+
+def reply_locked(a, d):
+    job = load_job(d) or {}
     st = read(d / "status").strip()
     if st not in FINAL or st in ("rejected", "cancelled"):
         sys.exit(f"job is {st}; reply works on done, blocked, failed or timeout jobs")
@@ -208,7 +215,14 @@ def cmd_reply(a):
                  "wait for it or cancel it first")
     msg = {"message": a.message, "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs],
            "from": os.environ.get("AGENT_JOB_ID") or "project-owner", "at": now().isoformat(timespec="seconds")}
-    (d / "pending_reply.json").write_text(json.dumps(msg, indent=2))
+    try:  # a message the server held back (the job was blocked before its turn started) is delivered too
+        old = json.loads(read(d / "pending_reply.json", "") or "null")
+    except ValueError:
+        old = None
+    if isinstance(old, dict) and old.get("message"):
+        msg.update(message=f"{old['message']}\n\n(then, from {msg['from']}:)\n{msg['message']}",
+                   inputs=list(old.get("inputs") or []) + msg["inputs"])
+    write_atomic(d / "pending_reply.json", json.dumps(msg, indent=2))
     (d / "status").write_text("queued")
     print(f"{a.id} queued for turn {job.get('turn', 1) + 1}; wait on the same id")
 
@@ -497,10 +511,13 @@ def cmd_server(a):
         print(f"sent reload to {pid}; check `agent server status`")
     elif a.action == "restart":
         a.action = "stop"; cmd_server(a)
-        for _ in range(30):  # the old process may still be shutting down; starting now would see it as running
+        for _ in range(120):  # the old process may still be stopping its jobs (up to KILL_GRACE per signal each)
             if not server_pid():
                 break
             time.sleep(1)
+        if server_pid():
+            sys.exit(f"the old server (pid {server_pid()}) is still shutting down; run `agent server start` once "
+                     "`agent server status` shows it stopped")
         a.action = "start"; cmd_server(a)
     elif a.action == "stop" and a.drain and pid:
         DRAIN.write_text(now().isoformat())

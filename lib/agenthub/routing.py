@@ -95,13 +95,17 @@ def route_problems(job, c):
         r2, s2 = (ref.split(".") + ["main"])[:2]
         if c["model"] in sibling_models(job, r2, s2):
             return f"same model as {ref}"
-    # the other way round: a slot that must differ from this one may already be bound (second can start first)
+    # the other way round: a slot that must differ from this one may already be bound (a helper or second reviewer
+    # can start first, or main falls back after it)
     me = f"{role}.{slot}"
     for other, r in (routing().get("constraints") or {}).items():
-        if me in as_list((r or {}).get("not_same_model_as")):
-            r2, s2 = (other.split(".") + ["main"])[:2]
-            if c["model"] in sibling_models(job, r2, s2):
-                return f"same model as {other}"
+        r2, s2 = (other.split(".") + ["main"])[:2]
+        if me in as_list((r or {}).get("not_same_model_as")) and c["model"] in sibling_models(job, r2, s2):
+            return f"same model as {other}"
+        # family only within one role (main vs helper): a writer must not dodge the families of its reviewers
+        if r2 == role and me in as_list((r or {}).get("other_family_than")) and \
+                family(c["model"]) in {family(m) for m in sibling_models(job, r2, s2) if m}:
+            return f"same model family as {other}"
     return None
 
 
@@ -147,7 +151,9 @@ def harness_failure(d, error):
     res = read(d / "result.md")
     if res.strip() and not res.lstrip().startswith("SERVER:") and "STATUS:" in res:
         return None  # the agent itself answered: not a harness failure
-    text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], read(d / "stdout.log")[-4000:]]))
+    # claude prints a rate_limit_event on every run, also when it is allowed: telemetry, not an error
+    out = "\n".join(l for l in read(d / "stdout.log")[-20000:].splitlines() if '"rate_limit_event"' not in l)[-4000:]
+    text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], out]))
     for kind, rx in (("quota", QUOTA_RE), ("auth", AUTH_RE), ("model", MODEL_RE)):
         m = rx.search(text)
         if m:

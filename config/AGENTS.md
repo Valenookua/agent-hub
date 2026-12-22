@@ -30,7 +30,7 @@ How harnesses talk to each other: through the **agent server** `~/agent-hub/bin/
 - Web UI for people: `agent ui` opens http://127.0.0.1:8765/ (read-only; job tree, results, turns, prompts, live activity), served by the login service.
 - Jobs: `~/agent-hub/state/jobs/<project>/<id>/`; branch worktrees: `~/agent-hub/state/worktrees/<project>/`; service pid and log: `~/agent-hub/state/run/`. The server appends job lines to the logs below.
 - A delegated agent cannot ask questions: its result starts with `Summary: <one sentence>` (used in logs and job lists) and ends with `STATUS: done` or `STATUS: blocked — <what is missing>`.
-- Restarts: `agent server stop|restart --drain` lets running jobs finish first. After a plain stop, a crash or a reboot the server adopts harness processes that are still alive, collects results that finished meanwhile, and resumes interrupted jobs in their own session (orchestrators get their child jobs' state); jobs without a saved session rerun once. At most 2 recoveries per job.
+- Restarts: `agent server stop|restart --drain` lets running jobs finish first (no new work starts, except jobs a running orchestrator waits for). After a plain stop, a crash or a reboot the server adopts harness processes that are still alive, collects results that finished meanwhile, and resumes interrupted jobs in their own session (orchestrators get their child jobs' state); jobs without a saved session rerun once. At most 2 recoveries per job.
 
 ## Roles
 

@@ -613,6 +613,49 @@ class ServerTest(unittest.TestCase):
         self.h.wait(imp2)
         self.assertEqual(self.h.status(imp2), "done")
 
+    def test_a_reply_held_back_by_the_server_is_delivered_later(self):
+        import subprocess
+        cfg = lambda *x: subprocess.run(["git", "-C", str(self.h.repo), "config", *x], check=True, env=self.h.git_env)
+        self.h.start()
+        imp = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/q")
+        self.h.wait(imp)
+        cfg("commit.gpgSign", "true")
+        self.h.agent("reply", imp, "FIRST-MSG")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "blocked")  # held before the turn ran
+        self.assertTrue((self.h.job_dir(imp) / "pending_reply.json").exists())
+        cfg("--unset", "commit.gpgSign")
+        self.h.agent("reply", imp, "SECOND-MSG")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "done")
+        prompt = self.h.calls("codex")[-1]["argv"][-1]
+        self.assertIn("FIRST-MSG", prompt)
+        self.assertIn("SECOND-MSG", prompt)
+        self.assertEqual(len(list((self.h.job_dir(imp) / "history").glob("turn-*-request.md"))), 1)
+
+    def test_a_second_reply_before_the_first_ran_is_refused(self):
+        imp = self.h.delegate("explorer", "codex", "m", "x")
+        self.h.start(); self.h.wait(imp); self.h.stop()
+        self.h.agent("reply", imp, "one")
+        r = self.h.agent("reply", imp, "two", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("job is queued", r.stderr)
+
+    def test_status_comes_from_the_last_status_line(self):
+        self.h.start()
+        i = self.h.delegate(task="QUOTEBLOCK")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "done")
+
+    def test_an_old_signing_approval_survives_other_settings(self):
+        p = self.h.hub / "config" / "projects" / "repo.json"
+        cfg = json.loads(p.read_text())
+        cfg.pop("signing", None)
+        p.write_text(json.dumps({**cfg, "allow_signing": True}))
+        self.h.agent("project", "set", "repo", "--parallel", "3")
+        cfg = json.loads(p.read_text())
+        self.assertEqual((cfg.get("signing"), "allow_signing" in cfg), ("agent", False))
+
     def test_broken_git_config_blocks_writing_jobs(self):
         (self.h.tmp / "gitconfig").write_text("[gpg]\n\tformat = \n")  # what a GitKraken profile switch left
         self.h.start()
