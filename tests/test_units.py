@@ -293,6 +293,39 @@ class Units(unittest.TestCase):
                          (0, 25, 1))
         self.assertNotIn("## Per model", stats.stats_text(rows, "ps", models=False))
 
+    def test_usage_stats_orchestrator_block_and_ui_agree_on_one_task(self):
+        from unittest import mock
+        P, repo = "pu", TMP / "pu-repo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo)})
+
+        def printed(fn, **a):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fn(argparse.Namespace(**a))
+            return out.getvalue()
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            tf = self._per_model_task(P)
+            cli_usage = json.loads(printed(cli.cmd_usage, target=tf.name, project=P, json=True))
+            cli_stats = printed(cli.cmd_stats, project=P, days=None, json=False)
+            block = usage.usage_text(usage.summarize(usage.task_jobs(P, root="o")))  # what reap() appends
+            H = web.make_ui_handler(8765)
+            got = {u: self._http_get(H, u) for u in (f"/api/task?project={P}&name={tf.name}", f"/api/stats?project={P}",
+                                                     "/api/jobs")}
+        self.assertEqual([c for c, _, _ in got.values()], [200, 200, 200])  # old records render too
+        ui_task, ui_stats = (json.loads(got[u][2]) for u in list(got)[:2])
+        pick = lambda ms: [(m["label"], m["runs"], m["seconds"], m["tokens"], m["cost_usd"], m["billed_usd"],
+                            m["plan_usd"], sorted(m["ids"])) for m in ms]
+        self.assertEqual(len(cli_usage["by_model"]), 8)
+        self.assertEqual(pick(ui_task["usage"]["by_model"]), pick(cli_usage["by_model"]))
+        self.assertEqual(pick(ui_stats["models"]), pick(cli_usage["by_model"]))
+        self.assertEqual(ui_task["usage"]["totals"], cli_usage["totals"])
+        table = "\n".join(usage.model_table(cli_usage["by_model"]))
+        for name, text in (("orchestrator block", block), ("ui resources", ui_task["usage_md"]), ("agent stats", cli_stats)):
+            self.assertIn(table, text, name)
+        self.assertNotIn("## Per model", ui_stats["md"])  # the UI draws it as its own collapsible table
+
     def test_pair_families_hold_whichever_half_is_routed_first(self):
         rules = {"constraints": {"architect.helper": {"other_family_than": "architect.main"},
                                  "reviewer.second": {"other_family_than": "implementer.main"}}}

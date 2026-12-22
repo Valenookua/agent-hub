@@ -44,6 +44,7 @@ header button{font:inherit;font-size:12px;padding:2px 8px;border:1px solid var(-
 .viewsw{display:flex;gap:4px;margin:10px 0}.viewsw button{font:inherit;font-size:12px;padding:3px 10px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer}.viewsw button.on{border-color:var(--run);color:var(--run)}
 h2{font-size:15px;margin:4px 0 8px}h3{font-size:13px;margin:16px 0 6px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
 #quota{display:flex;gap:10px;margin-left:14px;font-size:12px}.qh{display:inline-flex;gap:4px;align-items:center}.qh b{font-weight:600}.qw{padding:0 6px;border-radius:8px}.qg{background:#2e7d3226;color:#43a047}.qa{background:#f9a82533;color:#e69500}.qr{background:#c6282833;color:#ef5350}
+.mods{margin:0 0 10px}.mods summary{cursor:pointer;user-select:none;margin-bottom:4px}
 .kpis{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 10px}.kpi{border:1px solid var(--line);background:var(--card);border-radius:6px;padding:4px 10px;display:flex;flex-direction:column;min-width:70px}.kpi b{font-size:15px}.kpi span{font-size:11px;color:var(--mut)}
 .meta{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;font-size:13px}.meta div:nth-child(odd){color:var(--mut)}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:10px;margin:0;font:12px/1.5 var(--mono);max-height:70vh;overflow:auto}
@@ -363,13 +364,23 @@ function usageStrip(u){const t=u.totals||{},S=el('div','kpis');
  k(String(u.runs),'runs','');
  for(const p of u.by_provider||[])k(hms(p.seconds)+' · '+(fmtTok(p.input+p.cached+p.output)||'0'),p.harness,p.provider+(p.partial?' (partial)':''));
  return S}
+// per-model rows (harness, provider, model) of a task or of the stats, accounted as `agent usage` does; long lists start collapsed
+const SPLIT='time of a run with several models is split by their output tokens (estimate)';
+function modelTable(rows,key,note){const d=el('details','mods'),dflt=rows.length<=8;d.open=COLL.has(key)?!dflt:dflt;
+ d.ontoggle=()=>{d.open!==dflt?COLL.add(key):COLL.delete(key);localStorage.setItem('agenthub.collapsed',JSON.stringify([...COLL]))};
+ d.append(el('summary','m','per model ('+rows.length+')'+(note?' · '+note:'')));
+ const tb=el('table','fnd'),hr=el('tr');for(const h of ['harness','provider','model','runs','agent time','tokens','billed','plan-covered'])hr.append(el('th','',h));tb.append(hr);
+ for(const m of rows){const tr=el('tr'),ids=(m.ids||[]).filter(i=>i!==m.model);
+  for(const v of [m.harness,m.provider,m.model+(ids.length?' ('+ids.join(', ')+')':''),String(m.runs),hms(m.seconds),fmtTok(m.tokens)||'0',
+   m.billed_usd?'$'+m.billed_usd.toFixed(2):'—',m.plan_usd?'≈$'+m.plan_usd.toFixed(2):'—'])tr.append(el('td','',v));tb.append(tr)}
+ d.append(tb);return d}
 async function loadTask(){const r=await fetch('/api/task?project='+encodeURIComponent(sel.project)+'&name='+encodeURIComponent(sel.task));
  if(!r.ok)return;const t=await r.json();const D=$('#detail');
  const sig='t'+taskView+$('#raw').checked+JSON.stringify(t)+(taskView==='graph'?JSON.stringify((data?data.jobs:[]).filter(j=>j.project===t.project)):'');if(sig===lastDraw)return;lastDraw=sig;
  const keepY=D.scrollTop,keepX=gScroll(D);D.textContent='';
  const m=el('div','meta');m.append(el('div','','task file'),el('div','',t.path));{const pj=(data?data.jobs:[]).filter(j=>j.project===t.project),rs=pj.filter(j=>j.task_file===t.file),brs=taskBranches(rs.concat(...rs.map(r=>descendants(pj,r.id))));if(brs.length)m.append(el('div','','branch'+(brs.length>1?'es':'')),el('div','',brs.join(', ')))}D.append(el('h2','','Task · '+t.file),m);
  const roots=(data?data.jobs:[]).filter(j=>j.project===t.project&&j.role==='orchestrator'&&j.task_file===t.file).sort((a,b)=>a.id<b.id?-1:1);
- if(t.usage&&t.usage.runs)D.append(usageStrip(t.usage));
+ if(t.usage&&t.usage.runs)D.append(usageStrip(t.usage),modelTable(t.usage.by_model||[],'mods:task',t.usage.time_split?SPLIT:''));
  const nf=(t.findings||[]).length,sw=el('div','viewsw');for(const [k,n] of [['graph','Flow graph'],['find','Findings'+(nf?' ('+nf+')':'')],['brief','Brief & report'],['res','Resources']]){const b=el('button',taskView===k?'on':'',n);b.onclick=()=>{taskView=k;localStorage.setItem('agenthub.taskview',k);loadTask()};sw.append(b)}D.append(sw);
  if(taskView==='graph'){if(!roots.length)D.append(view('(no orchestrator for this task yet)'));
   for(const r of roots){const pj=data.jobs.filter(j=>j.project===t.project);if(roots.length>1)D.append(el('h3','',r.id+' · '+r.status));D.append(pipelineBar(pipeOf(r),r,pj),flowGraph(r,pj))}}
@@ -438,6 +449,6 @@ async function loadStats(){localStorage.setItem('agenthub.statsf',JSON.stringify
  const ps=el('select');ps.append(new Option('all projects',''));for(const pr of (data?data.projects:[]))ps.append(new Option(pr.name+(pr.work?' (work)':''),pr.name));ps.value=SF.project;
  const ds=el('select');for(const [v,n] of [['','all time'],['1','last 24 h'],['7','last 7 days'],['30','last 30 days']])ds.append(new Option(n,v));ds.value=SF.days;
  ps.onchange=()=>{SF.project=ps.value;loadStats()};ds.onchange=()=>{SF.days=ds.value;loadStats()};
- bar.append(el('b','','Stats'),ps,ds);D.append(bar,view(t.md))}
+ bar.append(el('b','','Stats'),ps,ds);D.append(bar,...(t.models&&t.models.length?[modelTable(t.models,'mods:stats','all roles · '+SPLIT)]:[]),view(t.md))}
 $('#statsbtn').onclick=()=>{liveClose();sel=null;lastDraw='';loadStats()};$('#hideold').onchange=render;$('#collall').onclick=()=>setAll(true);$('#expall').onclick=()=>setAll(false);$('#raw').onchange=loadDetail;loadList();let ticking=false;setInterval(async()=>{if(ticking||document.hidden&&!notifyOn)return;ticking=true;try{await loadList();if(sel&&!document.hidden)await loadDetail()}finally{ticking=false}},3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadList();if(sel)loadDetail()}});
 </script></body></html>

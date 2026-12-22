@@ -335,8 +335,9 @@ def make_ui_handler(port, repo=None):
                     proj = q.get("project", "")
                     names = [proj] if proj and load_project(proj) else [c["name"] for c in all_projects()]
                     days = int(q["days"]) if q.get("days", "").isdigit() else None
-                    return self.send(200, json.dumps({"md": stats_text(collect(names, days), ", ".join(names))}),
-                                     "application/json")
+                    rows = collect(names, days)
+                    return self.send(200, json.dumps({"md": stats_text(rows, ", ".join(names), models=False),
+                                                      "models": per_model(rows)}), "application/json")
                 if u.path == "/api/job":
                     det = job_detail(q.get("project", ""), q.get("id", ""))
                     if det is None:
