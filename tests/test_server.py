@@ -969,6 +969,10 @@ class ServerTest(unittest.TestCase):
         turns = json.loads(subprocess.run([sys.executable, "-c", code], env=self.h.env, capture_output=True, text=True).stdout)
         self.assertEqual([(x["n"], x["status"]) for x in turns], [(1, "done"), (2, "done")])  # the UI draws one node per turn
         self.assertLessEqual(turns[0]["start"], turns[1]["start"])
+        runs = self.h.job(j)["runs"]  # each turn shows its own tokens, not the whole job's
+        self.assertEqual([x["tokens"] for x in turns],
+                         [sum(sum(r.get(k) or 0 for k in ("input", "cached", "output")) for r in runs if r["turn"] == n)
+                          for n in (1, 2)])
 
     def test_task_status_survives_appended_status_lines(self):
         import sys

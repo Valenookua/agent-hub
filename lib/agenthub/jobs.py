@@ -76,7 +76,10 @@ def job_turns(d, job, status):
                 secs = int((stop - dt.datetime.fromisoformat(start)).total_seconds()) if stop else None
         except ValueError:
             pass
-        out.append({"n": k, "start": start, "end": end, "status": st, "seconds": secs, "first": summary_line(text)[:200]})
+        runs = [r for r in job.get("runs") or [] if r.get("turn") == k]  # none yet while the turn runs
+        tokens = sum(sum(r.get(x) or 0 for x in ("input", "cached", "output")) for r in runs) if runs else None
+        out.append({"n": k, "start": start, "end": end, "status": st, "seconds": secs, "tokens": tokens,
+                    "first": summary_line(text)[:200]})
     return out
 
 
