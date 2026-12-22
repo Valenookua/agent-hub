@@ -33,16 +33,18 @@ def run_usage(harness, raw):
     models: the same numbers per model id as the harness reported it (agy's init event, Claude's per-result usage,
     opencode steps that name their model; None = a step that named none); absent when it names no model (codex):
     the run then counts to its routed model.
-    OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route.
-    A bare model uses the route's provider. A step without a model uses the full route passed via `-m`.
+    OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route; its
+    providerID is kept apart in `provider` (modelID is never split: OpenRouter's x-ai/grok-4.7 is one model id).
+    A model without providerID uses the route's provider. A step without a model uses the full route passed via `-m`.
     Model switches are visible only when the events report them. Current versions print no model in these events
     (checked 2026-12-23), so in practice an opencode run counts to its route; opencode's session storage and exports
     are never read (they hold the conversation)."""
     u = {"input": 0, "cached": 0, "output": 0, "cost_usd": 0.0}
     models = {}
 
-    def per_model(mid, i, c, o, cost=0.0):
-        m = models.setdefault(mid, {"model": mid, "input": 0, "cached": 0, "output": 0, "cost_usd": 0.0})
+    def per_model(mid, i, c, o, cost=0.0, provider=None):
+        m = models.setdefault((mid, provider), {"model": mid, **({"provider": provider} if provider else {}),
+                                                "input": 0, "cached": 0, "output": 0, "cost_usd": 0.0})
         m["input"] += i; m["cached"] += c; m["output"] += o; m["cost_usd"] += cost
 
     if harness == "codex":
@@ -81,8 +83,9 @@ def run_usage(harness, raw):
                 step = (t.get("input") or 0, (t.get("cache") or {}).get("read") or 0,
                         (t.get("output") or 0) + (t.get("reasoning") or 0), p.get("cost") or 0)
                 u["input"] += step[0]; u["cached"] += step[1]; u["output"] += step[2]; u["cost_usd"] += step[3]
-                mid, prov = p.get("modelID") or e.get("modelID"), p.get("providerID") or e.get("providerID")
-                per_model(f"{prov}/{mid}" if mid and prov else mid, *step)
+                # kept apart: an OpenRouter modelID such as x-ai/grok-4.7 names no provider
+                per_model(p.get("modelID") or e.get("modelID"), *step,
+                          provider=p.get("providerID") or e.get("providerID"))
     elif harness == "claude-code":
         for e in _events(raw):
             if e.get("type") == "result":
@@ -99,7 +102,7 @@ def run_usage(harness, raw):
                         per_model(mid, (m.get("inputTokens") or 0) + (m.get("cacheCreationInputTokens") or 0),
                                   m.get("cacheReadInputTokens") or 0, m.get("outputTokens") or 0, m.get("costUSD") or 0)
     u["cost_usd"] = round(u["cost_usd"], 4)
-    if any(models):  # at least one model id reported
+    if any(m["model"] for m in models.values()):  # at least one model id reported
         u["models"] = list(models.values())
     return u
 
@@ -212,10 +215,14 @@ def run_parts(r, job=None):
     reported = [m for m in r.get("models") or [] if isinstance(m, dict)]
     if not reported:
         return [(routed_key, dict(whole, ids=[routed] if routed else []))]
-    groups = {}  # reported ids of one model (effort variants, provider prefixes) are one part
+    groups = {}  # reported ids of one model (effort variants, snapshots) are one part
     for m in reported:
-        mid = m.get("model") or routed
-        g = groups.setdefault(model_key(h, mid, routed_key[1]), {"ids": [], **{k: 0 for k in (*TOKENS, "cost_usd")}})
+        # a reported id is never split at "/" (OpenRouter's x-ai/grok-4.7 is a model, not provider x-ai): the provider
+        # is the one reported with it, else the route's
+        mid = m.get("model")
+        key = (routed_key[0], (m.get("provider") or routed_key[1]).lower(), canonical_model(mid)) if mid else routed_key
+        mid = mid or routed
+        g = groups.setdefault(key, {"ids": [], **{k: 0 for k in (*TOKENS, "cost_usd")}})
         g["ids"] += [mid] if mid and mid not in g["ids"] else []
         for k in (*TOKENS, "cost_usd"):
             g[k] += m.get(k) or 0

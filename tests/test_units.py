@@ -173,9 +173,10 @@ class Units(unittest.TestCase):
             "input": 10, "output": 2, "reasoning": 1, "cache": {"read": 100}}}}
         oc = usage.run_usage("opencode", ev(step(0.1, modelID="grok-4.7", providerID="github-copilot"),
                                             step(0.2, modelID="x-ai/grok-4.7", providerID="openrouter"), step(0.3)))
-        self.assertEqual(((oc["input"], oc["cost_usd"]), [(m["model"], m["output"], m["cost_usd"]) for m in oc["models"]]),
-                         ((30, 0.6), [("github-copilot/grok-4.7", 3, 0.1), ("openrouter/x-ai/grok-4.7", 3, 0.2),
-                                      (None, 3, 0.3)]))
+        self.assertEqual(((oc["input"], oc["cost_usd"]),
+                          [(m["model"], m.get("provider"), m["output"], m["cost_usd"]) for m in oc["models"]]),
+                         ((30, 0.6), [("grok-4.7", "github-copilot", 3, 0.1), ("x-ai/grok-4.7", "openrouter", 3, 0.2),
+                                      (None, None, 3, 0.3)]))
         cc = usage.run_usage("claude-code", ev({"type": "result", "total_cost_usd": 1.02, "usage": {
             "input_tokens": 10, "cache_creation_input_tokens": 990, "cache_read_input_tokens": 9000, "output_tokens": 400},
             "modelUsage": {"claude-opus-5-5": {"inputTokens": 9, "cacheCreationInputTokens": 891, "cacheReadInputTokens": 9000,
@@ -255,6 +256,24 @@ class Units(unittest.TestCase):
             self.assertEqual(parts, {("github-copilot", "grok-4.7"): 0.12, ("github-copilot", "mai-code-2"): 0.18,
                                      ("openrouter", "grok-4.7"): 0.24})
             self.assertEqual(round(sum(parts.values()), 4), recorded["cost_usd"])
+
+    def test_an_opencode_model_id_is_never_read_as_its_provider(self):
+        from unittest import mock
+
+        step = lambda cost, **k: json.dumps({"type": "step_finish", "part": {
+            "type": "step-finish", "cost": cost, **k, "tokens": {"input": 10, "output": 4}}})
+        (self.d / "stdout.log").write_text("\n".join([step(0.1, modelID="x-ai/grok-4.7"),
+                                                      step(0.2, modelID="x-ai/grok-4.7", providerID="openrouter"),
+                                                      step(0.3, modelID="grok-4.7", providerID="OpenRouter")]))
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "github-copilot"}):
+            recorded = usage.run_record(self.d, {"harness": "opencode", "model": "openrouter/x-ai/grok-4.7"}, "done")
+            parts = usage.run_parts(recorded)
+            # one model on one provider: OpenRouter's x-ai/grok-4.7, with or without providerID — never provider x-ai
+            self.assertEqual([(k, p["cost_usd"], p["output"], p["ids"]) for k, p in parts],
+                             [(("opencode", "openrouter", "grok-4.7"), 0.6, 12, ["x-ai/grok-4.7", "grok-4.7"])])
+            other = usage.run_parts({**recorded, "models": [{"model": "x-ai/grok-4.7", "provider": "github-copilot",
+                                                             "output": 1}]})
+            self.assertEqual([k for k, _ in other], [("opencode", "github-copilot", "grok-4.7")])
 
     def _per_model_task(self, P):
         """One task: two models through opencode, Neon through agy and through opencode, a claude-code run that used
@@ -531,7 +550,8 @@ class Units(unittest.TestCase):
                "route": {"by_preference": True}}
         job["runs"] = [{"harness": "opencode", "provider": "github-copilot", "model": job["model"],
                         "started": started, "turn": 1, "seconds": 10, "output": 8, "cost_usd": 0.12,
-                        "by_preference": True, "models": [{"model": "openrouter/mai-code-2", "output": 8, "cost_usd": 0.12}]}]
+                        "by_preference": True, "models": [{"model": "mai-code-2", "provider": "openrouter", "output": 8,
+                                                              "cost_usd": 0.12}]}]
         self._job_dir(job["project"], "j", job, "done")
 
         with mock.patch.dict(usage.OPENCODE, {"default_provider": "openrouter"}):
