@@ -431,10 +431,35 @@ def cmd_tail(a):
 
 
 def cmd_ui(a):
+    import urllib.error
+    import urllib.parse
     import urllib.request
-    url = f"http://127.0.0.1:{a.port}/"
+    base = f"http://127.0.0.1:{a.port}/"
+    if a.preview is not None:
+        if not valid_branch(a.preview):
+            sys.exit(f"invalid branch name: {a.preview}")
+        url = base + "preview/" + urllib.parse.quote(a.preview, safe="/") + "/"
+        try:
+            with urllib.request.urlopen(base + "api/jobs", timeout=2):
+                pass
+        except OSError as e:
+            sys.exit(f"live UI server not reachable at {base} ({e}); start it first")
+        try:
+            with urllib.request.urlopen(url, timeout=10):
+                pass
+        except urllib.error.HTTPError as e:
+            e.close()
+            sys.exit(f"preview unavailable for branch {a.preview} (HTTP {e.code})")
+        except OSError as e:
+            sys.exit(f"preview check failed for branch {a.preview}: {e}")
+        print(url)
+        if not a.no_open:
+            subprocess.run(["open", url])
+        return
+    url = base
     try:
-        urllib.request.urlopen(url + "api/jobs", timeout=2)
+        with urllib.request.urlopen(url + "api/jobs", timeout=2):
+            pass
         print(url)
         if not a.no_open:
             subprocess.run(["open", url])
@@ -638,6 +663,7 @@ def main():
     s.add_argument("--no-color", action="store_true"); s.set_defaults(fn=cmd_tail)
     s = sub.add_parser("ui", help="open the read-only web UI (served by the login service on 127.0.0.1)")
     s.add_argument("--port", type=int, default=UI_PORT or 8765); s.add_argument("--no-open", action="store_true")
+    s.add_argument("--preview", metavar="BRANCH", help="preview bin/ui.html from a local agent-hub branch")
     s.set_defaults(fn=cmd_ui)
     a = ap.parse_args()
     a.fn(a)

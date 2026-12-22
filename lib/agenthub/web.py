@@ -1,6 +1,9 @@
 """Read-only local web UI."""
+import html
 import json
+import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -113,7 +116,119 @@ def all_jobs():
                   key=lambda r: r["id"], reverse=True)
 
 
-def make_ui_handler(port):
+_BAD_BRANCH_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+_HEX_RE = re.compile(rb"^[0-9a-f]{40,64}$")
+_BODY_RE = re.compile(r"<body\b[^>]*>", re.I)
+_DEFAULT_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+_PREVIEW_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+)
+_GIT_RO_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
+               "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+_GIT_RO_FLAGS = ("--no-optional-locks", "--no-replace-objects", "-c", "protocol.allow=never",
+                 "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false")
+
+
+def valid_branch(name):
+    """True only for local branch names — never options, traversals, or refs outside refs/heads."""
+    if not isinstance(name, str) or not (1 <= len(name.encode("utf-8")) <= 255):
+        return False
+    if name in ("HEAD", "@") or name.startswith(("refs/", "-")) or name.endswith(".") or ".." in name or "@{" in name:
+        return False
+    if _BAD_BRANCH_RE.search(name) or any(c.isspace() or not c.isprintable() for c in name):
+        return False
+    return all(part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/"))
+
+
+_GIT_STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+
+
+def _git_ro(repo, *args, timeout=5):
+    """Bounded read-only git plumbing call returning bytes: no network, lazy fetch, replace refs, or locks."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_STRIP_ENV}
+    env.update(_GIT_RO_ENV)
+    try:
+        return subprocess.run(
+            ["git", *_GIT_RO_FLAGS, "-C", str(repo), *args],
+            capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _is_partial_clone(repo):
+    """True (fail closed) if repo uses a promisor remote / partial clone or config cannot be read."""
+    packs = repo / ".git" / "objects" / "pack"
+    if (repo / ".git").is_dir() and packs.is_dir() and any(packs.glob("*.promisor")):
+        return True
+    r = _git_ro(repo, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$")
+    if r is None or r.returncode not in (0, 1):
+        return True
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            k, _, v = line.partition(b" ")
+            if not k.endswith(b".promisor") or v.strip().lower() not in (b"false", b"no", b"0", b"off"):
+                return True
+    return False
+
+
+def inject_preview_banner(page, branch, short_sha):
+    label = f"preview {html.escape(branch, quote=True)}@{html.escape(short_sha, quote=True)}"
+    banner = (
+        '<div id="preview-banner" style="position:fixed;bottom:8px;right:8px;z-index:9999;'
+        'background:#b7791f;color:#fff;padding:4px 10px;border-radius:6px;'
+        'box-shadow:0 2px 8px rgba(0,0,0,.25);'
+        'font:600 12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;'
+        'display:flex;align-items:center;gap:10px">'
+        f'<span>{label}</span><a href="/" style="color:#fff;text-decoration:underline">live UI</a></div>'
+    )
+    out, n = _BODY_RE.subn(lambda m: m.group(0) + banner, page, count=1)
+    return out if n else banner + page
+
+
+def preview_ui(branch, repo=None):
+    """Read bin/ui.html straight from an exact local branch in git, with the preview banner, or None."""
+    if not valid_branch(branch):
+        return None
+    repo = Path(repo) if repo is not None else UI_REPO
+    if not (repo / ".git").exists() or _is_partial_clone(repo):
+        return None
+    ref = f"refs/heads/{branch}".encode("utf-8")
+    r = _git_ro(repo, "for-each-ref", "--format=%(objectname) %(refname)", "--end-of-options", "refs/heads")
+    if not r or r.returncode != 0:
+        return None
+    commit = None
+    for line in r.stdout.splitlines():
+        oid, sep, name = line.partition(b" ")
+        if sep and name == ref and _HEX_RE.fullmatch(oid):
+            commit = oid.decode("ascii")
+            break
+    if not commit:
+        return None
+    ls = _git_ro(repo, "ls-tree", "--end-of-options", commit, "--", "bin/ui.html")
+    if not ls or ls.returncode != 0:
+        return None
+    entries = ls.stdout.strip().splitlines()
+    if len(entries) != 1 or b"\t" not in entries[0]:
+        return None
+    meta, path = entries[0].split(b"\t", 1)
+    mp = meta.split(b" ")
+    if len(mp) != 3 or mp[0] not in (b"100644", b"100755") or mp[1] != b"blob" \
+            or path != b"bin/ui.html" or not _HEX_RE.fullmatch(mp[2]):
+        return None
+    blob = _git_ro(repo, "cat-file", "blob", "--end-of-options", mp[2].decode("ascii"))
+    if not blob or blob.returncode != 0:
+        return None
+    try:
+        page = blob.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return inject_preview_banner(page, branch, commit[:7])
+
+
+def make_ui_handler(port, repo=None):
     import http.server
     import urllib.parse
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -122,14 +237,29 @@ def make_ui_handler(port):
         def log_message(self, *a):
             pass
 
+        def _is_preview(self):
+            raw = getattr(self, "path", "") or ""
+            if not raw:
+                parts = getattr(self, "raw_requestline", b"").split(None, 2)
+                raw = parts[1].decode("latin-1", "ignore") if len(parts) >= 2 else ""
+            p = raw.split("?", 1)[0]
+            return p == "/preview" or p.startswith("/preview/")
+
+        def end_headers(self):
+            if self._is_preview():
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", _PREVIEW_CSP)
+            super().end_headers()
+
         def send(self, code, body, ctype):
             data = body.encode() if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+            if not self._is_preview():
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", _DEFAULT_CSP)
             self.end_headers()
             self.wfile.write(data)
 
@@ -163,11 +293,24 @@ def make_ui_handler(port):
         def do_GET(self):
             if self.headers.get("Host") not in hosts:  # blocks DNS rebinding from web pages
                 return self.send(403, "forbidden", "text/plain")
-            u = urllib.parse.urlparse(self.path)
+            raw_path = self.path.split("?", 1)[0]
+            u = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(u.query))
             try:
                 if u.path == "/":
                     return self.send(200, read(UI_FILE) or "ui.html missing", "text/html; charset=utf-8")
+                if raw_path.startswith("/preview/"):
+                    raw = raw_path[len("/preview/"):]
+                    if raw.endswith("/"):
+                        raw = raw[:-1]
+                    try:
+                        branch = urllib.parse.unquote(raw, errors="strict")
+                    except UnicodeDecodeError:
+                        return self.send(404, "not found", "text/plain")
+                    page = preview_ui(branch, repo=repo)
+                    if page is None:
+                        return self.send(404, "not found", "text/plain")
+                    return self.send(200, page, "text/html; charset=utf-8")
                 if u.path in ("/favicon.svg", "/favicon.ico"):  # Chrome also asks for /favicon.ico on its own
                     return self.send(200, read(FAVICON_FILE), "image/svg+xml")
                 if u.path == "/api/jobs":
@@ -205,11 +348,11 @@ def make_ui_handler(port):
     return H
 
 
-def start_ui(port):
+def start_ui(port, repo=None):
     import http.server
     import threading
     try:
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_ui_handler(port))
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_ui_handler(port, repo=repo))
     except OSError as e:
         log(f"ui not started on port {port}: {e}")
         return None
