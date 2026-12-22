@@ -35,7 +35,9 @@ def run_usage(harness, raw):
     the run then counts to its routed model.
     OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route.
     A bare model uses the route's provider. A step without a model uses the full route passed via `-m`.
-    Model switches are visible only when the events report them."""
+    Model switches are visible only when the events report them. Current versions print no model in these events
+    (checked 2026-12-23), so in practice an opencode run counts to its route; opencode's session storage and exports
+    are never read (they hold the conversation)."""
     u = {"input": 0, "cached": 0, "output": 0, "cost_usd": 0.0}
     models = {}
 
