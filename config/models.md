@@ -15,15 +15,15 @@ Source of truth: **`config/routing.json`** — an ordered priority list per role
 | orchestrator | main | codex `gpt-6.3-astra` low |
 | analyst | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6.2-sol` medium → opencode `gemini-4-hydrogen` high |
 | explorer | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6-luna` medium → opencode `gemini-4-hydrogen` high |
-| architect | main | agy `gemini-4-neon-high` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
-| architect | helper | claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
-| implementer | main | agy `gemini-4-neon-high` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
-| implementer | helper | claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
+| architect | main | claude-code `claude-opus-5-5` xhigh → agy `gemini-4-neon-high` → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
+| architect | helper | claude-code `claude-opus-5-5` xhigh → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
+| implementer | main | claude-code `claude-opus-5-5` xhigh → agy `gemini-4-neon-high` → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
+| implementer | helper | claude-code `claude-opus-5-5` xhigh → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
 | researcher | main | claude-code `claude-opus-5-5` high → codex `gpt-6.3-astra` high → agy `gemini-4-carbon-high` → opencode `gemini-4-carbon` high → opencode `gpt-6.2-sol` high |
 | researcher | helper | agy `gemini-4-carbon-high` → codex `gpt-6.3-astra` high → opencode `gemini-4-carbon` high → opencode `grok-4.7` high |
 | reviewer | main | codex `gpt-6.2-sol` high → opencode `mai-code-2` high → opencode `grok-4.7` high → opencode `kimi-k3.1-pro` high |
 | reviewer | second | agy `gemini-4-hydrogen-xhigh` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `mai-code-2` high |
-| reviewer | third | opencode `grok-4.7` high → opencode `mai-code-2` high → opencode `kimi-k3.1-pro` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high |
+| reviewer | third | opencode `mai-code-2` high → opencode `grok-4.7` high → opencode `kimi-k3.1-pro` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high |
 | tracker | main | codex `gpt-6-luna` medium → agy `gemini-4-hydrogen-high` → opencode `mai-code-2` medium |
 
 Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.main']; `reviewer.second` other_family_than ['implementer.main', 'researcher.main'], not_same_model_as reviewer.main; `reviewer.third` not_same_model_as ['reviewer.main', 'reviewer.second']; `architect.helper` other_family_than architect.main; `implementer.helper` other_family_than implementer.main; `researcher.helper` other_family_than researcher.main
@@ -32,7 +32,7 @@ Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.
 **Slots (strict helpers):** `architect.helper`, `implementer.helper` and `researcher.helper` — the second half of a pair, other model family than main: Opus where Claude may run, Sol in work repos or when Claude is down; `reviewer.main` + `reviewer.second` — the review pair, both of another family than the main implementer or researcher, `second` not the same model as `main`; `reviewer.third` — a third model, neither main's nor second's: on risky changes and always on large ones (15+ files or 400+ changed lines).
 
 **Pairs (always both, they correct each other):**
-- **Architect pair** — `architect` (main) drafts the options and the plan; `architect --slot helper` (other model family: Opus where Claude may run, else Sol) reviews and corrects them (wrong assumptions, missing options, risks, plan gaps); the main architect answers each correction (`agent reply`: accept and revise, or rebut with a reason). The orchestrator decides on the revised options; unresolved disagreements go into the decision record.
+- **Architect pair** — `architect` (main) drafts the options and the plan; `architect --slot helper` (another model family: main is Opus xhigh where Claude may run, else Neon; the helper is then Sol, or Opus when main fell back off Claude) reviews and corrects them (wrong assumptions, missing options, risks, plan gaps); the main architect answers each correction (`agent reply`: accept and revise, or rebut with a reason). The orchestrator decides on the revised options; unresolved disagreements go into the decision record.
 - **Implementer pair** — `implementer` (main) implements the plan on the branch; then `implementer --slot helper` on the same branch (never at the same time) checks the commits against the plan and spec and corrects them: small fixes as its own commits, larger problems as a list; the main implementer gets that list (`agent reply`) and fixes or rebuts. Only then the reviewer pair runs. The same pair does the fix rounds after review.
 - **Researcher pair** — for document deliverables (analysis, calculations, research): `researcher` (main) writes and commits the document; then `researcher --slot helper` on the same branch recomputes the numbers and checks the sources independently, fixes clear errors and lists the rest as numbered corrections; main fixes or rebuts. Opus + Carbon where Claude may run, otherwise Carbon + Astra (high).
 
@@ -45,7 +45,7 @@ Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.
 - **Independent review.** At least two reviewers (different models) must come from a different model family than the implementer: `reviewer.main` and `reviewer.second` are both routed that way, and the server flags a task where fewer did. Gemini family: Neon, Hydrogen, Carbon. OpenAI: Sol, Astra, Luna. Anthropic: Opus, Sonnet, Haiku. Others: MAI (Microsoft), Grok (xAI), Kimi (Moonshot). With a Gemini implementer the pair is Sol + Opus (Sol + MAI in work repositories); with a Claude or OpenAI implementer Hydrogen joins the pair.
 - **Review pair.** Main and second review the same diff independently; the orchestrator merges the findings, keeps a finding if either reviewer makes it concrete, and marks findings both raised as higher confidence.
 - **Architect pair.** The architect drafts (`architect.main`); `architect.helper` reviews the options before the orchestrator chooses. Two families on design on purpose.
-- **Fallback** is automatic, in the order of `routing.json` (subscription harnesses before metered opencode in every list, except `reviewer.third`: it prefers models of other families — Grok, MAI, Kimi through OpenCode — because a third reviewer is there to find what the first two miss). A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is skipped there: the next candidate runs.
+- **Fallback** is automatic, in the order of `routing.json` (subscription harnesses before metered opencode in every list, except `reviewer.third`: it prefers models of other families — MAI, Grok, Kimi through OpenCode — because a third reviewer is there to find what the first two miss). A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is skipped there: the next candidate runs.
 - **Cost guard for opencode.** Keep sessions under ~200K context (auto compaction is configured), one session per task step, no long idle sessions (cold cache after a pause is expensive).
 - Record which model did what in the daily log file name (`<role>-<harness>-<model>.md`).
 
