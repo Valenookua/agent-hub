@@ -217,4 +217,5 @@ ANSI = {"cmd": "36;1", "out": "2", "msg": "0", "think": "2;3", "edit": "33", "to
 TASK_NAME = re.compile(r"^[\w.-]+\.md$")
 
 
+FAVICON_FILE = BIN / "favicon.svg"
 UI_FILE = BIN / "ui.html"  # read on every request: UI edits need no restart

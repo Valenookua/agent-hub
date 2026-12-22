@@ -168,6 +168,8 @@ def make_ui_handler(port):
             try:
                 if u.path == "/":
                     return self.send(200, read(UI_FILE) or "ui.html missing", "text/html; charset=utf-8")
+                if u.path in ("/favicon.svg", "/favicon.ico"):  # Chrome also asks for /favicon.ico on its own
+                    return self.send(200, read(FAVICON_FILE), "image/svg+xml")
                 if u.path == "/api/jobs":
                     projects = [{"name": c["name"], "paused": c["paused"], "work": c.get("work", False),
                                  "parallel": c["parallel"]} for c in all_projects()]
