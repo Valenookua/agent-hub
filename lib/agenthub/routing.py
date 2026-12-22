@@ -48,13 +48,17 @@ def parse_families(prefer, avoid):
 def families_text(f):
     """`prefer anthropic, avoid google; implementer: prefer openai` — for wait, the UI and the task file."""
     f = f if isinstance(f, dict) else {}
-    out = []
-    for who in ["*", *sorted({r for k in ("prefer", "avoid") for r in (f.get(k) or {}) if r != "*"})]:
-        parts = [f"{k} {', '.join(map(str, f[k][who]))}" for k in ("prefer", "avoid")
-                 if isinstance(f.get(k), dict) and f[k].get(who)]
-        if parts:
-            out.append(("" if who == "*" else f"{who}: ") + ", ".join(parts))
-    return "; ".join(out)
+    by_role = {}
+    for kind in ("prefer", "avoid"):
+        entries = f.get(kind)
+        if not isinstance(entries, dict):
+            continue
+        for role, names in entries.items():
+            if isinstance(names, list) and (role == "*" or role in ROLES):
+                text = ", ".join(name for name in names if isinstance(name, str))
+                if text:
+                    by_role.setdefault(role, []).append(f"{kind} {text}")
+    return "; ".join(("" if role == "*" else f"{role}: ") + ", ".join(by_role[role]) for role in sorted(by_role))
 
 
 def family_pref(job):

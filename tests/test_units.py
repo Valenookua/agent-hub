@@ -193,6 +193,8 @@ class Units(unittest.TestCase):
         self.assertEqual(routing.families_text({"prefer": {"*": ["anthropic"], "implementer": ["openai"]},
                                                 "avoid": {"*": ["google"]}}),
                          "prefer anthropic, avoid google; implementer: prefer openai")
+        self.assertEqual(routing.families_text({"prefer": 1, "avoid": {"*": ["google", 3], "implementer": 7}}),
+                         "avoid google")
 
     def test_a_roles_own_family_entry_overrides_the_task_wide_one(self):
         f = {"prefer": {"*": ["anthropic"], "implementer": ["google"]}, "avoid": {"*": ["google"]}}
