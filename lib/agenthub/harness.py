@@ -172,7 +172,7 @@ def collect_result(r):
                 session = session or e.get("session_id")
                 if e.get("type") == "result":
                     data = e
-                cost += claude_result_cost(e)
+                    cost += claude_result_cost(e)
         text = (data.get("result") or "").strip()
         (d / "result.md").write_text(text + "\n")
         if data.get("is_error") or not text:
