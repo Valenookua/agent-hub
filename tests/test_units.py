@@ -274,8 +274,8 @@ class Units(unittest.TestCase):
             other = usage.run_parts({**recorded, "models": [{"model": "x-ai/grok-4.7", "provider": "github-copilot",
                                                              "output": 1}]})
             self.assertEqual([k for k, _ in other], [("opencode", "github-copilot", "grok-4.7")])
-            legacy = usage.run_parts({**recorded, "models": [{"model": "github-copilot/grok-4.7", "output": 1}]})
-            self.assertEqual([k for k, _ in legacy], [("opencode", "github-copilot", "grok-4.7")])
+            unnamed = usage.run_parts({**recorded, "models": [{"model": "x-ai/grok-4.7", "output": 1}]})
+            self.assertEqual([k for k, _ in unnamed], [("opencode", "openrouter", "grok-4.7")])  # no provider field
             self.assertIsNone(recorded["models"][0]["provider"])
 
     def _per_model_task(self, P):
