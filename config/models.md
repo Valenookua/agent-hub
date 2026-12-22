@@ -3,7 +3,7 @@
 Which harness and model each role runs on. The orchestrator picks from this table when it delegates.
 The project-owner is not listed: it is whatever session the user starts.
 
-Harness ids: `codex` (ChatGPT subscription), `agy` (Antigravity, subscription), `opencode` (any provider configured in OpenCode; in this routing the GitHub Copilot provider, **metered per token**: `opencode` in `local.json`), `claude-code` (Claude subscription; **standing user approval in every role of personal projects** except orchestrator). Harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server. **Codex** in this routing: in personal projects it ranks below Claude and agy in main slots but stays first where an independent second opinion from another family is wanted (`reviewer.second`, helpers when main is Claude); in work projects it takes the place of a forbidden harness, and agy keeps the slots it leads.
+Harness ids: `codex` (ChatGPT subscription), `agy` (Antigravity, subscription), `opencode` (any provider configured in OpenCode; in this routing the GitHub Copilot provider, **metered per token**: `opencode` in `local.json`), `claude-code` (Claude subscription; **standing user approval in every role of personal projects** except orchestrator). Harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server. **Codex** in this routing: in personal projects it ranks below Claude and agy in main slots but leads where an independent opinion from another family is wanted (`reviewer.main`, `researcher.main` after Claude, helpers when main is Claude); in work projects it takes the place of a forbidden harness, and agy keeps the slots it leads.
 
 ## Table
 
@@ -19,17 +19,17 @@ Source of truth: **`config/routing.json`** — an ordered priority list per role
 | architect | helper | claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
 | implementer | main | agy `gemini-4-neon-high` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
 | implementer | helper | claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
-| researcher | main | claude-code `claude-opus-5-5` high → agy `gemini-4-carbon-high` → codex `gpt-6.3-astra` high → opencode `gemini-4-carbon` high → opencode `gpt-6.2-sol` high |
+| researcher | main | claude-code `claude-opus-5-5` high → codex `gpt-6.3-astra` high → agy `gemini-4-carbon-high` → opencode `gemini-4-carbon` high → opencode `gpt-6.2-sol` high |
 | researcher | helper | agy `gemini-4-carbon-high` → codex `gpt-6.3-astra` high → opencode `gemini-4-carbon` high → opencode `grok-4.7` high |
-| reviewer | main | agy `gemini-4-hydrogen-xhigh` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `mai-code-2` high |
-| reviewer | second | codex `gpt-6.2-sol` high → opencode `mai-code-2` high → opencode `grok-4.7` high |
-| reviewer | third | claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `grok-4.7` high |
+| reviewer | main | codex `gpt-6.2-sol` high → opencode `mai-code-2` high → opencode `grok-4.7` high → opencode `kimi-k3.1-pro` high |
+| reviewer | second | agy `gemini-4-hydrogen-xhigh` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `mai-code-2` high |
+| reviewer | third | opencode `grok-4.7` high → opencode `mai-code-2` high → opencode `kimi-k3.1-pro` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high |
 | tracker | main | codex `gpt-6-luna` medium → agy `gemini-4-hydrogen-high` → opencode `mai-code-2` medium |
 
-Constraints: `reviewer.second` other_family_than ['implementer.main', 'researcher.main'], not_same_model_as reviewer.main; `reviewer.third` not_same_model_as reviewer.main; `architect.helper` other_family_than architect.main; `implementer.helper` other_family_than implementer.main; `researcher.helper` other_family_than researcher.main
+Constraints: `reviewer.second` other_family_than ['implementer.main', 'researcher.main'], not_same_model_as reviewer.main; `reviewer.third` not_same_model_as ['reviewer.main', 'reviewer.second']; `architect.helper` other_family_than architect.main; `implementer.helper` other_family_than implementer.main; `researcher.helper` other_family_than researcher.main
 <!-- routing:end -->
 
-**Slots (strict helpers):** `architect.helper`, `implementer.helper` and `researcher.helper` — the second half of a pair, other model family than main: Opus where Claude may run, Sol in work repos or when Claude is down; `reviewer.main` + `reviewer.second` — the review pair, `second` never of the main implementer's family nor the same model as `main`; `reviewer.third` — optional on risky changes.
+**Slots (strict helpers):** `architect.helper`, `implementer.helper` and `researcher.helper` — the second half of a pair, other model family than main: Opus where Claude may run, Sol in work repos or when Claude is down; `reviewer.main` + `reviewer.second` — the review pair, `second` never of the main implementer's family nor the same model as `main`; `reviewer.third` — a third model, neither main's nor second's: on risky changes and always on large ones (15+ files or 400+ changed lines).
 
 **Pairs (always both, they correct each other):**
 - **Architect pair** — `architect` (main) drafts the options and the plan; `architect --slot helper` (other model family: Opus where Claude may run, else Sol) reviews and corrects them (wrong assumptions, missing options, risks, plan gaps); the main architect answers each correction (`agent reply`: accept and revise, or rebut with a reason). The orchestrator decides on the revised options; unresolved disagreements go into the decision record.
@@ -42,10 +42,10 @@ Constraints: `reviewer.second` other_family_than ['implementer.main', 'researche
 
 ## Rules
 
-- **Independent review.** At least one reviewer must come from a different model family than the implementer. Gemini family: Neon, Hydrogen, Carbon. OpenAI: Sol, Astra, Luna. Anthropic: Opus, Sonnet, Haiku. Others: MAI (Microsoft), Grok (xAI). The default pair (Hydrogen + Sol) satisfies this for a Neon implementer through Sol; if Sol is unavailable, replace it with opencode `mai-code-2` or `grok-4.7`, never with another Gemini model.
-- **Review pair.** Hydrogen and Sol review the same diff independently; the orchestrator merges the findings, keeps a finding if either reviewer makes it concrete, and marks findings both raised as higher confidence.
+- **Independent review.** At least one reviewer must come from a different model family than the implementer. Gemini family: Neon, Hydrogen, Carbon. OpenAI: Sol, Astra, Luna. Anthropic: Opus, Sonnet, Haiku. Others: MAI (Microsoft), Grok (xAI), Kimi (Moonshot). `reviewer.main` starts with Sol, so a Neon implementer is always checked by another family; `reviewer.second` starts with Hydrogen but skips it when the implementer is Gemini (then Opus, or MAI in work repositories).
+- **Review pair.** Main and second review the same diff independently; the orchestrator merges the findings, keeps a finding if either reviewer makes it concrete, and marks findings both raised as higher confidence.
 - **Architect pair.** The architect drafts (`architect.main`); `architect.helper` reviews the options before the orchestrator chooses. Two families on design on purpose.
-- **Fallback** is automatic, in the order of `routing.json` (subscription harnesses before metered opencode in every list). A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is skipped there: the next candidate runs.
+- **Fallback** is automatic, in the order of `routing.json` (subscription harnesses before metered opencode in every list, except `reviewer.third`: it prefers models of other families — Grok, MAI, Kimi through OpenCode — because a third reviewer is there to find what the first two miss). A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is skipped there: the next candidate runs.
 - **Cost guard for opencode.** Keep sessions under ~200K context (auto compaction is configured), one session per task step, no long idle sessions (cold cache after a pause is expensive).
 - Record which model did what in the daily log file name (`<role>-<harness>-<model>.md`).
 

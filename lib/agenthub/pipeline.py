@@ -3,7 +3,8 @@
 Syntax: blocks joined by `>`, each `name` or `name:arg`, e.g. `explore:2 > design:pair > implement:pair > review:pair > fix:2`.
 Presets (the former tracks) are names for common pipelines. Rules every pipeline keeps (also when forced):
   - implement and research are each followed by a review block (the reviewer pair covers another model family);
-  - at most MAX_FIX fix rounds, at most MAX_EXPLORE explorers; no empty pipeline.
+  - at most MAX_FIX fix rounds, at most MAX_EXPLORE explorers; no empty pipeline;
+  - a large change (LARGE_CHANGE_*) is reviewed by at least 3 different models (checked on the result).
 """
 import re
 
@@ -18,10 +19,12 @@ BLOCKS = {  # name: (allowed args, default arg, short meaning)
     "verify": ((None,), None, "run the project's checks / a manual checklist on the result"),
 }
 MAX_FIX, MAX_EXPLORE = 3, 4
+# a large change gets at least 3 reviewers (different models find different problems); the server checks it
+LARGE_CHANGE_LINES, LARGE_CHANGE_FILES, LARGE_CHANGE_REVIEWERS = 400, 15, 3
 PRESETS = {
     "light": "implement:single > review:single > fix:1",
     "standard": "explore:1 > design:single > implement:pair > review:pair > fix:2",
-    "heavy": "spec > explore:2 > design:pair > implement:pair > review:pair > fix:2",
+    "heavy": "spec > explore:2 > design:pair > implement:pair > review:triple > fix:2",
     "research": "research:pair > review:single > fix:1",
 }
 ORDER_HINT = ["spec", "explore", "design", "research", "implement", "review", "fix", "verify"]

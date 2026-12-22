@@ -20,15 +20,15 @@ A pipeline is a list of blocks joined by `>`: `explore:2 > design:pair > impleme
 | `design:single\|pair` | architect main (+ `--slot helper`) | `pair` for real design questions; design approval applies here |
 | `research:single\|pair` | researcher main (+ `--slot helper` on the same branch) | document deliverables: analysis, calculations, plans |
 | `implement:single\|pair` | implementer main (+ `--slot helper` on the same branch) | code |
-| `review:single\|pair\|triple` | single: reviewer `--slot second`; pair: main + second; triple: + `--slot third` | `second` is always of another model family than the writer |
+| `review:single\|pair\|triple` | single: reviewer `--slot second`; pair: main + second; triple: + `--slot third` | `second` is always of another model family than the writer; `third` is a third model (Grok, MAI, Kimi first). `triple` for risky changes and always for large ones (15+ files or 400+ changed lines) |
 | `fix:N` | at most N fix rounds (0–3): the writer pair fixes, the reviewers re-check | |
 | `verify` | run the project's full checks, or walk a manual checklist on the result | before the report |
 
-Presets: `light` = `implement:single > review:single > fix:1` (small clear change); `standard` = `explore:1 > design:single > implement:pair > review:pair > fix:2` (scoped feature in known code); `heavy` = `spec > explore:2 > design:pair > implement:pair > review:pair > fix:2` (new subsystem, unclear scope, risky); `research` = `research:pair > review:single > fix:1` (a document).
+Presets: `light` = `implement:single > review:single > fix:1` (small clear change); `standard` = `explore:1 > design:single > implement:pair > review:pair > fix:2` (scoped feature in known code); `heavy` = `spec > explore:2 > design:pair > implement:pair > review:triple > fix:2` (new subsystem, unclear scope, risky); `research` = `research:pair > review:single > fix:1` (a document).
 
 **Who decides.** The project-owner may force a pipeline (`agent delegate orchestrator --pipeline "<blocks|preset>"`, `--track <preset>`, or a `Pipeline:` line in the brief): run exactly that; you may add a block with a recorded reason, never drop or weaken one; if it cannot meet the brief, escalate. Otherwise you compose it: the smallest pipeline that meets the brief. Before the first delegation append `### Pipeline` to the task file with `Pipeline: <blocks>` and one sentence why. If the task turns out bigger, add blocks: append a new `Pipeline:` line with the reason (also in `progress.md`). The UI and statistics read these lines.
 
-**Rules every pipeline keeps** (the server checks them when you finish and flags violations in your result): every `implement` / `research` is followed by a `review` block, and at least one reviewer is of another model family than the writer; at most 3 fix rounds.
+**Rules every pipeline keeps** (the server checks them when you finish and flags violations in your result): every `implement` / `research` is followed by a `review` block, and at least one reviewer is of another model family than the writer; a large change (15+ files or 400+ changed lines) is reviewed by at least 3 different models — if the change grew larger than planned, add a `--slot third` reviewer; at most 3 fix rounds.
 
 **Document deliverables** (analysis, research, calculations, a plan — no code): use `research` instead of `implement`: researcher main writes and commits the document the brief names, `--slot helper` on the same branch recomputes and corrects it. The brief's questions are the acceptance criteria; reviewers check facts, numbers, sources and completeness instead of code.
 

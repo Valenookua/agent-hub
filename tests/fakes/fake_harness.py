@@ -42,6 +42,14 @@ def answer(harness, prompt, session, resumed):
         time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
     if "WRITEME" in prompt:
         Path("touched.txt").write_text("x")
+    if "BIGCOMMIT" in prompt:  # a large change: 16 new files in one commit
+        import subprocess
+        for i in range(16):
+            Path(f"big{i}.txt").write_text("x\n")
+        subprocess.run(["git", "add", "."], capture_output=True)
+        c = subprocess.run(["git", "commit", "-q", "-m", "feat: big", "-m", "Sixteen files.\n\nVerified: none."],
+                           capture_output=True, text=True)
+        return f"Summary: big commit exit {c.returncode}\nSTATUS: done"
     if "COMMITME" in prompt:  # a real commit in the work dir, with whatever git config the server gave us
         import subprocess
         Path("committed.txt").write_text("x")

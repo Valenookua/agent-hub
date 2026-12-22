@@ -11,7 +11,7 @@ TMP = Path(tempfile.mkdtemp(prefix="agent-hub-units-")).resolve()
 os.environ["AGENT_HUB"] = str(TMP / "hub")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-from agenthub import live, pipeline, server, stats, usage  # noqa: E402
+from agenthub import live, pipeline, routing, server, stats, usage  # noqa: E402
 
 
 def tearDownModule():
@@ -50,6 +50,19 @@ class Units(unittest.TestCase):
                "route": {"bound": "codex/m", "tried": ["a", "b", "c", "d"]}}
         self.assertFalse(server.fallback(self.d, job, "quota", "out of quota"))
         self.assertNotIn("runs", job)
+
+    def test_third_reviewer_avoids_the_models_of_both_others(self):
+        rules = {"constraints": {"reviewer.third": {"not_same_model_as": ["reviewer.main", "reviewer.second"]}}}
+        bound = {"main": {"gemini-x"}, "second": {"gpt-y"}}
+        old = routing.routing, routing.sibling_models
+        routing.routing, routing.sibling_models = (lambda: rules), (lambda job, role, slot: bound.get(slot, set()))
+        try:
+            job = {"role": "reviewer", "route": {"slot": "third"}}
+            self.assertEqual(routing.route_problems(job, {"model": "gpt-y"}), "same model as reviewer.second")
+            self.assertEqual(routing.route_problems(job, {"model": "gemini-x"}), "same model as reviewer.main")
+            self.assertIsNone(routing.route_problems(job, {"model": "grok-z"}))
+        finally:
+            routing.routing, routing.sibling_models = old
 
     def test_follow_reads_a_new_turn_from_its_first_line(self):
         out = self.d / "stdout.log"

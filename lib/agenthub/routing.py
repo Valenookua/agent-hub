@@ -90,10 +90,11 @@ def route_problems(job, c):
         r2, s2 = (ref.split(".") + ["main"])[:2]
         if family(c["model"]) in {family(m) for m in sibling_models(job, r2, s2) if m}:
             return f"same model family as {ref}"
-    if rule.get("not_same_model_as"):
-        r2, s2 = (rule["not_same_model_as"].split(".") + ["main"])[:2]
+    same = rule.get("not_same_model_as") or []
+    for ref in [same] if isinstance(same, str) else same:  # one "role.slot" or a list of them
+        r2, s2 = (ref.split(".") + ["main"])[:2]
         if c["model"] in sibling_models(job, r2, s2):
-            return f"same model as {rule['not_same_model_as']}"
+            return f"same model as {ref}"
     return None
 
 

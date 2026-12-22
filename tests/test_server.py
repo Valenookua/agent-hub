@@ -735,14 +735,14 @@ class ServerTest(unittest.TestCase):
         self.h.register(work)
         self.h.start()
         pairs = []
-        for repo in (self.h.repo, work):  # personal: Opus + Carbon; work repo (no Claude): Carbon + Astra
+        for repo in (self.h.repo, work):  # personal: Opus + Carbon; work repo (no Claude): Astra + Carbon
             m = self.h.route("researcher", "x", "--branch", "docs/r", repo=repo)
             self.h.wait(m)
             hp = self.h.route("researcher", "x", "--branch", "docs/r", "--slot", "helper", repo=repo)
             self.h.wait(hp)
             pairs.append(tuple(self.h.job(i)["model"] for i in (m, hp)))
             self.assertEqual([self.h.status(i) for i in (m, hp)], ["done", "done"])
-        self.assertEqual(pairs, [("claude-opus-5-5", "gemini-4-carbon-high"), ("gemini-4-carbon-high", "gpt-6.3-astra")])
+        self.assertEqual(pairs, [("claude-opus-5-5", "gemini-4-carbon-high"), ("gpt-6.3-astra", "gemini-4-carbon-high")])
         self.assertIn("research", (self.h.job_dir(m) / "prompt.md").read_text())
 
     def test_routing_respects_work_repos_and_review_family(self):
@@ -759,12 +759,12 @@ class ServerTest(unittest.TestCase):
         ex = self.h.route("explorer", "x", repo=work)  # Sonnet first, refused here → agy
         self.h.wait(ex)
         self.assertEqual(self.h.job(ex)["harness"], "agy")
-        # implementer on an OpenAI model: the second reviewer must not be OpenAI (Sol) → next candidate
-        imp2 = self.h.delegate("implementer", "codex", "gpt-6.2-sol", "x", "--branch", "feat/r")
+        # implementer on a Gemini model: the second reviewer must not be Gemini (Hydrogen) → next candidate
+        imp2 = self.h.delegate("implementer", "agy", "gemini-4-neon-high", "x", "--branch", "feat/r")
         self.h.wait(imp2)
         rv = self.h.route("reviewer", "x", "--branch", "feat/r", "--slot", "second")
         self.h.wait(rv)
-        self.assertEqual(self.h.job(rv)["model"], "mai-code-2")
+        self.assertEqual(self.h.job(rv)["model"], "claude-opus-5-5")
         # nothing usable at all → blocked with the reasons, no harness started
         self.h.harness_down("codex"); self.h.harness_down("agy"); self.h.harness_down("opencode")
         tr = self.h.route("tracker", "pull X-1", repo=work)
@@ -815,6 +815,27 @@ class ServerTest(unittest.TestCase):
         self.assertIn(f"SERVER: pipeline rule: implementer {imp} on feat/a has no successful review after its last turn",
                       res)
         self.assertIn(f"researcher {rs} on docs/b was reviewed only by its own model family (google)", res)
+
+    def test_large_change_needs_three_reviewers(self):
+        self.h.register()
+        self.h.env["FAKE_SLOW"] = "8"  # the orchestrators outlive their children
+        self.h.start()
+        results = {}
+        for n, slots in ((2, ("main", "second")), (3, ("main", "second", "third"))):
+            o = self.h.delegate("orchestrator", "codex", "m", "SLOWME deliver")
+            env = dict(self.h.env, AGENT_JOB_ID=o)
+            br = f"feat/big{n}"
+            imp = self.h.agent("delegate", "implementer", "--repo", self.h.repo, "--branch", br, "--harness", "codex",
+                               "--model", "gpt-6.2-sol", "--task", "BIGCOMMIT", env=env).stdout.strip()
+            self.h.wait(imp)
+            rv = [self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", br, "--slot", s,
+                               "--task", "x", env=env).stdout.strip() for s in slots]
+            self.h.wait(*rv)
+            self.h.wait(o, timeout=90)
+            results[n] = (self.h.result(o), {self.h.job(i)["model"] for i in rv})
+        self.assertIn("is a large change (16 files", results[2][0])
+        self.assertNotIn("is a large change", results[3][0])
+        self.assertEqual(len(results[3][1]), 3)  # three different models
 
     def test_task_usage_per_provider_and_role(self):
         tasks = self.h.hub / "logs" / "repo" / "tasks"

@@ -141,6 +141,18 @@ def commit_message_problems(workdir, head_before):
     return "; ".join(out) + ". Fix the messages before pushing (`git rebase -i` by the user, or reply to this job)." if out else None
 
 
+def change_size(w):
+    """(files, changed lines) of a writer's branch since the job started, or None if unknown."""
+    base = w.get("head_first") or w.get("head_before")
+    if not base or not w.get("branch"):
+        return None
+    r = git(w["repo"], "diff", "--shortstat", base, w["branch"])
+    if r.returncode != 0:
+        return None
+    n = [int(x) for x in re.findall(r"(\d+) (?:files? changed|insertions?|deletions?)", r.stdout)]
+    return (n[0], sum(n[1:])) if n else (0, 0)
+
+
 def pipeline_problems(project, root):
     """Rules every pipeline keeps, checked on the jobs that ran: work on a branch that no reviewer from another
     model family checked afterwards."""
@@ -157,6 +169,13 @@ def pipeline_problems(project, root):
                  and (r.get("finished") or "") >= (w.get("finished") or "") and r.get("harness") != "auto"]
         if not later:
             out.append(f"{w['role']} {w['id']} on {w['branch']} has no successful review after its last turn")
+            continue
+        size = change_size(w)
+        models = {r.get("model") for r in later}
+        if size and (size[0] >= LARGE_CHANGE_FILES or size[1] >= LARGE_CHANGE_LINES) \
+                and len(models) < LARGE_CHANGE_REVIEWERS:
+            out.append(f"{w['role']} {w['id']} on {w['branch']} is a large change ({size[0]} files, {size[1]} lines) "
+                       f"reviewed by {len(models)} model(s); use review:triple (at least {LARGE_CHANGE_REVIEWERS})")
         elif all(family(r.get("model")) == family(w.get("model")) for r in later):
             out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed only by its own model family ({family(w.get('model'))})")
     return out
