@@ -157,6 +157,88 @@ class ServerTest(unittest.TestCase):
             get("/api/jobs", Host="evil.example")
         self.assertEqual(e.exception.code, 403)
 
+    def test_web_ui_preview_serves_branch_ui_and_cli_prints_url(self):
+        import hashlib
+        import socket
+        import urllib.error
+        import urllib.request
+
+        ui_repo = self.h.make_repo("ui-repo")
+        g = lambda *a: subprocess.run(["git", "-C", str(ui_repo), *a], check=True, capture_output=True, text=True,
+                                      env=self.h.git_env)
+        (ui_repo / "bin").mkdir()
+        (ui_repo / "bin" / "ui.html").write_text("<!DOCTYPE html><html><body>LIVE_BASE</body></html>")
+        g("add", ".")
+        g("commit", "-qm", "base ui")
+        g("checkout", "-qb", "feat/ui-preview-test")
+        (ui_repo / "bin" / "ui.html").write_text(
+            "<!DOCTYPE html><html><body>BRANCH_PREVIEW_MARKER<script>fetch('/api/jobs')</script></body></html>"
+        )
+        g("add", ".")
+        g("commit", "-qm", "branch ui change")
+        branch_sha = g("rev-parse", "HEAD").stdout.strip()
+        g("tag", "v1", branch_sha)
+        g("update-ref", "refs/remotes/origin/remote-only", branch_sha)
+        g("checkout", "-q", "-")
+
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
+        self.h.env["AGENT_UI_PORT"] = str(port)
+        self.h.env["AGENT_UI_REPO"] = str(ui_repo)
+        self.h.env["AGY_BIN"] = str(self.h.tmp / "no-agy")  # keep background quota refresh out of hub snapshot
+        self.h.start()
+        i = self.h.delegate()
+        self.h.wait(i)
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base + "/api/jobs", timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+
+        def snap(root):
+            return {
+                str(p.relative_to(root)): ("l", str(p.readlink())) if p.is_symlink()
+                else ("d", 0) if p.is_dir() else ("f", hashlib.sha256(p.read_bytes()).hexdigest())
+                for p in sorted(Path(root).rglob("*"))
+            }
+
+        repo_before, hub_before, refs_before = snap(ui_repo), snap(self.h.hub), g("for-each-ref").stdout
+        get = lambda path, **h: urllib.request.urlopen(urllib.request.Request(base + path, headers=h), timeout=5)
+
+        with get("/") as resp:
+            live_html = resp.read().decode()
+        self.assertIn("agent-hub", live_html)
+        self.assertNotIn("BRANCH_PREVIEW_MARKER", live_html)
+        self.assertNotIn("preview-banner", live_html)
+
+        with get("/preview/feat/ui-preview-test/") as resp:
+            pv_html = resp.read().decode()
+        self.assertIn("BRANCH_PREVIEW_MARKER", pv_html)
+        self.assertIn(f"preview feat/ui-preview-test@{branch_sha[:7]}", pv_html)
+        self.assertIn("fetch('/api/jobs')", pv_html)
+        with get("/api/jobs") as resp:
+            self.assertIn(i, [j["id"] for j in json.loads(resp.read())["jobs"]])
+
+        r_ok = self.h.agent("ui", "--port", port, "--preview", "feat/ui-preview-test", "--no-open")
+        self.assertEqual(r_ok.stdout.strip(), f"{base}/preview/feat/ui-preview-test/")
+        self.assertNotEqual(self.h.agent("ui", "--port", port, "--preview", "nope", "--no-open", check=False).returncode, 0)
+        self.assertNotEqual(self.h.agent("ui", "--port", port, "--preview=../x", "--no-open", check=False).returncode, 0)
+
+        for bad in ("/preview/..", "/preview/-x/", "/preview/refs/tags/v1/", "/preview/v1/",
+                    "/preview/origin/remote-only/", "/preview/HEAD/", "/preview/no-such-branch/"):
+            with self.subTest(bad=bad), self.assertRaises(urllib.error.HTTPError) as e:
+                get(bad)
+            e.exception.close()
+            self.assertEqual(e.exception.code, 404)
+
+        self.assertEqual(snap(ui_repo), repo_before)
+        self.assertEqual(snap(self.h.hub), hub_before)
+        self.assertEqual(g("for-each-ref").stdout, refs_before)
+        kids = subprocess.run(["pgrep", "-P", str(self.h.server.pid)], capture_output=True, text=True)
+        self.assertEqual(kids.stdout.strip(), "")
+
     def test_reply_is_refused_while_running_or_without_session(self):
         self.h.start()
         slow = self.h.delegate(task="SLOWME")

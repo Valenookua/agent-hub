@@ -1,4 +1,6 @@
 """In-process tests of single functions, against a throw-away AGENT_HUB (set before agenthub is imported)."""
+import argparse
+import contextlib
 import hashlib
 import io
 import json
@@ -14,7 +16,7 @@ TMP = Path(tempfile.mkdtemp(prefix="agent-hub-units-")).resolve()
 os.environ["AGENT_HUB"] = str(TMP / "hub")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-from agenthub import config, jobs, live, pipeline, projects, quota, routing, server, stats, usage, web  # noqa: E402
+from agenthub import cli, config, jobs, live, pipeline, projects, quota, routing, server, stats, usage, web  # noqa: E402
 
 
 def tearDownModule():
@@ -481,6 +483,78 @@ class Units(unittest.TestCase):
         self.assertEqual(g("config", "--list", "--local").stdout, cfg_before)
         with self.assertRaises(ChildProcessError):
             os.waitpid(-1, os.WNOHANG)
+
+    def test_cmd_ui_preview_prints_opens_and_validates_branch(self):
+        import urllib.error
+        import urllib.request
+
+        opened, fetched = [], []
+        old_open, old_run = urllib.request.urlopen, cli.subprocess.run
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(url, timeout=2):
+            fetched.append(url)
+            if url.endswith("/preview/missing/"):
+                raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+            return _Resp()
+
+        urllib.request.urlopen = fake_urlopen
+        cli.subprocess.run = lambda cmd, *a, **kw: opened.append(cmd)
+        try:
+            # valid branch with --no-open: prints URL, does not call open
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli.cmd_ui(argparse.Namespace(port=8765, no_open=True, preview="feat/ui-change"))
+            self.assertEqual(buf.getvalue().strip(), "http://127.0.0.1:8765/preview/feat/ui-change/")
+            self.assertEqual(opened, [])
+            self.assertEqual(fetched, ["http://127.0.0.1:8765/api/jobs", "http://127.0.0.1:8765/preview/feat/ui-change/"])
+
+            # valid branch without --no-open: prints and calls open
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli.cmd_ui(argparse.Namespace(port=8765, no_open=False, preview="feat/ui-change"))
+            self.assertEqual(opened, [["open", "http://127.0.0.1:8765/preview/feat/ui-change/"]])
+
+            # unknown branch returns 404 from server -> SystemExit, does not call open
+            opened.clear()
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_ui(argparse.Namespace(port=8765, no_open=False, preview="missing"))
+            self.assertIn("HTTP 404", str(cm.exception))
+            self.assertEqual(opened, [])
+
+            # malformed branches exit immediately without network or open
+            fetched.clear()
+            for bad in ("", "..", "-x", "refs/tags/v1", "HEAD", "a/../b"):
+                with self.subTest(bad=bad), self.assertRaises(SystemExit) as cm:
+                    cli.cmd_ui(argparse.Namespace(port=8765, no_open=False, preview=bad))
+                self.assertIn("invalid branch name", str(cm.exception))
+            self.assertEqual(fetched, [])
+            self.assertEqual(opened, [])
+
+            # unreachable server with unavailable branch exits before starting fallback server
+            def offline_urlopen(url, timeout=2):
+                raise OSError("connection refused")
+
+            urllib.request.urlopen = offline_urlopen
+            old_pv, old_start = cli.preview_ui, cli.start_ui
+            started = []
+            cli.preview_ui = lambda b: None
+            cli.start_ui = lambda p: started.append(p)
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    cli.cmd_ui(argparse.Namespace(port=8765, no_open=True, preview="missing"))
+                self.assertIn("preview unavailable", str(cm.exception))
+                self.assertEqual(started, [])
+            finally:
+                cli.preview_ui, cli.start_ui = old_pv, old_start
+        finally:
+            urllib.request.urlopen, cli.subprocess.run = old_open, old_run
 
 
 if __name__ == "__main__":
