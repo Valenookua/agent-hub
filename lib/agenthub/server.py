@@ -176,12 +176,13 @@ def pipeline_problems(project, root):
             out.append(f"{w['role']} {w['id']} on {w['branch']} has no successful review after its last turn")
             continue
         size = change_size(w)
-        models = {r.get("model") for r in later}
+        # distinct models, not harness runs: Neon through agy and through opencode is one reviewer
+        models = {canonical_model(r.get("model")) for r in later}
         if size and (size[0] >= LARGE_CHANGE_FILES or size[1] >= LARGE_CHANGE_LINES) \
                 and len(models) < LARGE_CHANGE_REVIEWERS:
             out.append(f"{w['role']} {w['id']} on {w['branch']} is a large change ({size[0]} files, {size[1]} lines) "
                        f"reviewed by {len(models)} model(s); use review:triple (at least {LARGE_CHANGE_REVIEWERS})")
-        foreign = {r.get("model") for r in later if family(r.get("model")) != family(w.get("model"))}
+        foreign = {canonical_model(r.get("model")) for r in later if family(r.get("model")) != family(w.get("model"))}
         if len(foreign) < MIN_FOREIGN_REVIEWERS:
             out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed by {len(foreign)} model(s) of another family "
                        f"than its own ({family(w.get('model'))}); at least {MIN_FOREIGN_REVIEWERS} are required")

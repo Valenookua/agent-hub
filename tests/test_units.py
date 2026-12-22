@@ -201,6 +201,76 @@ class Units(unittest.TestCase):
            started="2026-12-22T10:09:30", finished="2026-12-22T10:12:00")  # the helper committed after the review
         self.assertIn("has no successful review after its last turn", " ".join(server.pipeline_problems(P, "o")))
 
+    def test_one_model_through_two_harnesses_is_one_model(self):
+        c = routing.canonical_model
+        self.assertEqual({c("gemini-4-neon-high"), c("github-copilot/gemini-4-neon"), c("gemini-4-neon#high"),
+                          c("gemini-4-neon:xhigh"), c(" Gemini-4-Neon ")}, {"gemini-4-neon"})
+        self.assertEqual(c("gpt-6.2-sol"), c("github-copilot/gpt-6.2-sol#high"))
+        self.assertEqual(c("claude-opus-5-5"), c("github-copilot/claude-opus-5.5"))
+        self.assertEqual((c("claude-haiku-4-5-20251001"), c("gpt-5-2025-08-07"), c("m-thinking-high")),
+                         ("claude-haiku-4.5", "gpt-5", "m"))
+        self.assertNotEqual(c("gpt-6.2-codex-max"), c("gpt-6.2-codex"))  # -max names a model, #max is an effort
+        self.assertEqual(c("gpt-6.2-codex#max"), "gpt-6.2-codex")
+        self.assertNotEqual(c("gemini-4-neon"), c("gemini-4-hydrogen"))
+        self.assertEqual((c("qwen3:8b"), c(None), c("")), ("qwen3:8b", "", ""))
+        self.assertEqual(routing.family("github-copilot/gemini-4-neon#high"), "google")
+
+    def test_reviewer_slots_never_get_the_same_model_through_another_harness(self):
+        P = "canon"
+        rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"},
+                                 "reviewer.third": {"not_same_model_as": ["reviewer.main", "reviewer.second"]}},
+                 "roles": {"reviewer": {"third": [{"harness": "opencode", "model": "gpt-6.2-sol"},
+                                                  {"harness": "opencode", "model": "gemini-4-neon"},
+                                                  {"harness": "opencode", "model": "grok-4.7"}],
+                                        "second": [{"harness": "opencode", "model": "github-copilot/gpt-6.2-sol"},
+                                                   {"harness": "agy", "model": "gemini-4-neon-high"}]}}}
+        base = {"project": P, "role": "reviewer", "parent": "o", "branch": "feat/x"}
+        self._job_dir(P, "r1", {**base, "id": "r1", "harness": "codex", "model": "gpt-6.2-sol",
+                                "route": {"slot": "main"}}, "running")
+        second = {**base, "id": "r2", "harness": "auto", "model": "reviewer.second", "route": {"slot": "second"}}
+        third = {**base, "id": "r3", "harness": "auto", "model": "reviewer.third", "route": {"slot": "third"}}
+        cfg = {"name": P, "repo": str(TMP / "canon-repo")}
+        old = routing.routing
+        routing.routing = lambda: rules
+        try:
+            c, _ = routing.pick_route(second, cfg, [])  # codex Sol is bound: opencode Sol is the same model
+            self.assertEqual((c["harness"], c["model"]), ("agy", "gemini-4-neon-high"))
+            self._job_dir(P, "r2", {**second, "harness": "agy", "model": "gemini-4-neon-high"}, "running")
+            self.assertEqual(routing.route_problems(third, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            self.assertEqual(routing.route_problems(third, {"model": "github-copilot/gemini-4-neon#high"}),
+                             "same model as reviewer.second")
+            c, _ = routing.pick_route(third, cfg, [])
+            self.assertEqual((c["harness"], c["model"]), ("opencode", "grok-4.7"))
+            # the other way round: main falls back after both others are bound
+            main = {**base, "id": "r0", "harness": "auto", "model": "reviewer.main", "route": {"slot": "main"}}
+            self.assertEqual(routing.route_problems(main, {"model": "github-copilot/gemini-4-neon"}),
+                             "same model as reviewer.second")
+        finally:
+            routing.routing = old
+
+    def test_reviewer_rules_count_a_model_once_whatever_harness_ran_it(self):
+        P = "canon2"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00")
+        mk("w", role="implementer", parent="o", harness="claude-code", model="claude-opus-5-5",
+           started="2026-12-22T10:01:00", finished="2026-12-22T10:05:00")
+        rv = lambda i, h, m: mk(i, role="reviewer", parent="o", harness=h, model=m, started="2026-12-22T10:06:00",
+                                finished="2026-12-22T10:09:00")
+        rv("r1", "agy", "gemini-4-hydrogen-xhigh")
+        rv("r2", "opencode", "github-copilot/gemini-4-hydrogen")
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        rv("r3", "codex", "gpt-6.2-sol")
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
+        rv("r4", "opencode", "gpt-6.2-sol")
+        old = server.change_size
+        server.change_size = lambda w: (16, 500)
+        try:  # a large change: four reviewer jobs, but only two models
+            self.assertIn("reviewed by 2 model(s); use review:triple", " ".join(server.pipeline_problems(P, "o")))
+            rv("r5", "opencode", "mai-code-2")
+            self.assertEqual(server.pipeline_problems(P, "o"), [])
+        finally:
+            server.change_size = old
+
     def test_a_clean_stop_records_the_run_when_it_stops(self):
         job = {"id": "s1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,
                "started": "2026-12-22T10:00:00"}

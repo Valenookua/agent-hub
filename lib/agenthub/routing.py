@@ -1,5 +1,6 @@
 """config/routing.json: candidates per role and slot, harnesses marked down, failure classification."""
 import json
+import re
 import time
 
 from .config import *  # noqa: F401,F403
@@ -8,9 +9,25 @@ from .projects import *  # noqa: F401,F403
 from .quota import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
 
+# effort / thinking variants of one model: agy names them in the id (-high), opencode as a variant (#high)
+_EFFORT_TAIL = re.compile(r"(?:[#:@](?:minimal|low|medium|high|xhigh|max|thinking)|-(?:minimal|low|medium|high|xhigh|thinking))$")
+_SNAPSHOT_TAIL = re.compile(r"[-@](?:\d{8}|\d{4}-\d{2}-\d{2})$")  # dated snapshots: -20251001, -2024-08-06, @20240620
+
+
+def canonical_model(model):
+    """One id per model, whichever harness runs it: the key of every rule that counts distinct models (routing's
+    not_same_model_as, the server's reviewer rules) and the model of usage rows. Drops a provider prefix
+    (`github-copilot/gemini-4-neon`), effort / thinking suffixes (`-high`, `-xhigh`, `#high`, `:high`, `-thinking`)
+    and dated snapshots, and writes version numbers with dots (`claude-opus-5-5` and `claude-opus-5.5` are one
+    model). `-max` stays: it is part of model names (`…-codex-max`); as `#max` or `:max` it is an effort."""
+    m, prev = (model or "").strip().lower().rsplit("/", 1)[-1], None
+    while m != prev:
+        prev, m = m, _SNAPSHOT_TAIL.sub("", _EFFORT_TAIL.sub("", m))
+    return re.sub(r"(?<=\d)-(?=\d)", ".", m)
+
 
 def family(model):
-    m = (model or "").lower().split("/")[-1]
+    m = canonical_model(model)
     return next((f for p, f in FAMILIES if m.startswith(p)), "other")
 
 
@@ -60,7 +77,8 @@ def ckey(c):
 
 
 def sibling_models(job, role, slot):
-    """Models already bound to other jobs of the same parent and branch in role.slot (or the latest implementer)."""
+    """Models (canonical ids) already bound to other jobs of the same parent and branch in role.slot (or the latest
+    implementer)."""
     out = set()
     pdir = JOBS / job["project"]
     for c in sorted(pdir.glob("*/job.json")):
@@ -74,16 +92,17 @@ def sibling_models(job, role, slot):
             continue
         if role in ("implementer", "researcher"):  # the latest one of that slot on this branch (explicit jobs count as main)
             if job.get("branch") and o.get("branch") == job["branch"]:
-                out = {o.get("model")}
+                out = {canonical_model(o.get("model"))}
             continue
         if o.get("parent") == job.get("parent") and o.get("branch") == job.get("branch"):
-            out.add(o.get("model"))
+            out.add(canonical_model(o.get("model")))
     return out
 
 
 def route_problems(job, c):
     """Why candidate c may not run this routed job (constraints from routing.json), or None."""
     role, slot = job["role"], (job.get("route") or {}).get("slot", "main")
+    model = canonical_model(c["model"])  # the same model through another harness is still the same model
     rule = (routing().get("constraints") or {}).get(f"{role}.{slot}") or {}
     others = rule.get("other_family_than") or []
     for ref in [others] if isinstance(others, str) else others:  # one "role.slot" or a list of them
@@ -93,14 +112,15 @@ def route_problems(job, c):
     as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
     for ref in as_list(rule.get("not_same_model_as")):  # one "role.slot" or a list of them
         r2, s2 = (ref.split(".") + ["main"])[:2]
-        if c["model"] in sibling_models(job, r2, s2):
+        if model in {canonical_model(m) for m in sibling_models(job, r2, s2)}:
             return f"same model as {ref}"
     # the other way round: a slot that must differ from this one may already be bound (a helper or second reviewer
     # can start first, or main falls back after it)
     me = f"{role}.{slot}"
     for other, r in (routing().get("constraints") or {}).items():
         r2, s2 = (other.split(".") + ["main"])[:2]
-        if me in as_list((r or {}).get("not_same_model_as")) and c["model"] in sibling_models(job, r2, s2):
+        if me in as_list((r or {}).get("not_same_model_as")) and \
+                model in {canonical_model(m) for m in sibling_models(job, r2, s2)}:
             return f"same model as {other}"
         # family only within one role (main vs helper): a writer must not dodge the families of its reviewers
         if r2 == role and me in as_list((r or {}).get("other_family_than")) and \
