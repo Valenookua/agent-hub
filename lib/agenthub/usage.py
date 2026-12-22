@@ -30,7 +30,7 @@ def _events(raw):
 def run_usage(harness, raw):
     """Tokens of one harness run from its stdout. input = not cached, cached = cache reads, output incl. reasoning.
     cost_usd: what the harness reports (opencode: billed credits; claude-code: notional, the plan pays).
-    models: the same numbers per model id as the harness reported it (agy's init event, claude-code's modelUsage,
+    models: the same numbers per model id as the harness reported it (agy's init event, Claude's per-result usage,
     opencode steps that name their model; None = a step that named none); absent when it names no model (codex):
     the run then counts to its routed model."""
     u = {"input": 0, "cached": 0, "output": 0, "cost_usd": 0.0}
@@ -85,14 +85,17 @@ def run_usage(harness, raw):
                 u["input"] += (x.get("input_tokens") or 0) + (x.get("cache_creation_input_tokens") or 0)
                 u["cached"] += x.get("cache_read_input_tokens") or 0
                 u["output"] += x.get("output_tokens") or 0
-                u["cost_usd"] += e.get("total_cost_usd") or 0
-                for mid, m in (e.get("modelUsage") or {}).items():
+                u["cost_usd"] += claude_result_cost(e)
+                reported = e.get("model_usage_since_last_result")
+                if not isinstance(reported, dict):
+                    reported = e.get("modelUsage") or {}
+                for mid, m in reported.items():
                     if isinstance(m, dict):
                         per_model(mid, (m.get("inputTokens") or 0) + (m.get("cacheCreationInputTokens") or 0),
                                   m.get("cacheReadInputTokens") or 0, m.get("outputTokens") or 0, m.get("costUSD") or 0)
     u["cost_usd"] = round(u["cost_usd"], 4)
     if any(models):  # at least one model id reported
-        u["models"] = [dict(m, cost_usd=round(m["cost_usd"], 4)) for m in models.values()]
+        u["models"] = list(models.values())
     return u
 
 
@@ -106,7 +109,8 @@ def _secs(a, b):
 def run_record(d, job, status):
     """One entry for job.json `runs`: who ran, how long, what it used."""
     t1 = now().isoformat(timespec="seconds")
-    return {"turn": job.get("turn"), "harness": job.get("harness"), "model": job.get("model"),
+    h, model = job.get("harness"), job.get("model")
+    return {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model)[1],
             "effort": job.get("effort"), "started": job.get("started"), "finished": t1,
             "seconds": _secs(job.get("started"), t1), "status": status,
             **run_usage(job.get("harness"), read(d / "stdout.log"))}
@@ -162,12 +166,12 @@ def default_provider(harness):
     return HARNESS_PROVIDER.get(harness, harness or "?")
 
 
-def model_key(harness, model):
+def model_key(harness, model, provider=None):
     """(harness, provider, canonical model): the row a run's usage goes to. The same model through two harnesses
     stays two rows; effort variants and provider-prefixed ids of one model on one harness are one row."""
     m = (model or "").strip()
-    return (harness or "?", m.split("/", 1)[0].lower() if "/" in m else default_provider(harness),
-            canonical_model(m) or "?")
+    provider = m.split("/", 1)[0] if "/" in m else provider or default_provider(harness)
+    return (harness or "?", provider.lower(), canonical_model(m) or "?")
 
 
 def model_label(key):
@@ -175,16 +179,10 @@ def model_label(key):
     return f"{h}/{m}" if p == default_provider(h) else f"{h}/{p}/{m}"
 
 
-def _split(total, weights, digits=None):
-    """total shared by weights (equal shares if all are 0) so that the shares add up to it exactly: whole numbers
-    by largest remainder, money rounded to `digits` with the rounding rest on the largest share."""
+def _split(total, weights):
+    """Divide whole units by largest remainder, using equal shares when all weights are zero."""
     w = weights if sum(weights) > 0 else [1] * len(weights)
     raw = [total * x / sum(w) for x in w]
-    if digits is not None:
-        out = [round(x, digits) for x in raw]
-        big = max(range(len(w)), key=lambda i: w[i])
-        out[big] = round(total - sum(out) + out[big], digits)
-        return out
     out = [int(x) for x in raw]
     for i in sorted(range(len(w)), key=lambda i: out[i] - raw[i])[:int(total - sum(out))]:
         out[i] += 1
@@ -202,14 +200,15 @@ def run_parts(r, job=None):
     run's totals (the same numbers whenever the harness reports both)."""
     job = job or {}
     h, routed = r.get("harness") or job.get("harness"), r.get("model") or job.get("model")
+    routed_key = model_key(h, routed, r.get("provider"))
     whole = {"seconds": r.get("seconds") or 0, **{k: r.get(k) or 0 for k in TOKENS}, "cost_usd": r.get("cost_usd") or 0.0}
     reported = [m for m in r.get("models") or [] if isinstance(m, dict)]
     if not reported:
-        return [(model_key(h, routed), dict(whole, ids=[routed] if routed else []))]
+        return [(routed_key, dict(whole, ids=[routed] if routed else []))]
     groups = {}  # reported ids of one model (effort variants, provider prefixes) are one part
     for m in reported:
         mid = m.get("model") or routed
-        g = groups.setdefault(model_key(h, mid), {"ids": [], **{k: 0 for k in (*TOKENS, "cost_usd")}})
+        g = groups.setdefault(model_key(h, mid, routed_key[1]), {"ids": [], **{k: 0 for k in (*TOKENS, "cost_usd")}})
         g["ids"] += [mid] if mid and mid not in g["ids"] else []
         for k in (*TOKENS, "cost_usd"):
             g[k] += m.get(k) or 0
@@ -219,7 +218,7 @@ def run_parts(r, job=None):
     pick = lambda *ws: next((x for x in ws if sum(x) > 0), ws[-1])
     shares = {"seconds": _split(whole["seconds"], pick(w("output"), tok)),
               **{k: _split(whole[k], pick(w(k), tok)) for k in TOKENS},
-              "cost_usd": _split(whole["cost_usd"], pick(w("cost_usd"), tok), 4)}
+              "cost_usd": [units / 10000 for units in _split(round(whole["cost_usd"] * 10000), pick(w("cost_usd"), tok))]}
     return [(key, {"ids": g["ids"], **{k: v[i] for k, v in shares.items()}}) for i, (key, g) in enumerate(groups.items())]
 
 

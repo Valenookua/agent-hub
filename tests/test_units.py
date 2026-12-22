@@ -203,6 +203,58 @@ class Units(unittest.TestCase):
         self.assertEqual([k for k, _ in usage.run_parts({"harness": "codex", "seconds": 3}, {"model": "gpt-6-luna"})],
                          [("codex", "openai", "gpt-6-luna")])
 
+    def test_resumed_claude_run_counts_current_usage_and_cost(self):
+        current = {"claude-sonnet-5-5": {"inputTokens": 2, "outputTokens": 10, "costUSD": 0.03}}
+        event = {"type": "result", "subtype": "success", "result": "done", "total_cost_usd": 0.23,
+                 "usage": {"input_tokens": 2, "output_tokens": 10},
+                 "modelUsage": {**current, "claude-opus-5-5": {"inputTokens": 3, "outputTokens": 100, "costUSD": 0.2}},
+                 "model_usage_since_last_result": current}
+        raw = json.dumps(event)
+        measured = usage.run_usage("claude-code", raw)
+        self.assertEqual((measured["input"], measured["output"], measured["cost_usd"]), (2, 10, 0.03))
+        self.assertEqual([(m["model"], m["cost_usd"]) for m in measured["models"]], [("claude-sonnet-5-5", 0.03)])
+        self.assertEqual(live.readable(event), [("info", "result: success, $0.0300")])
+        (self.d / "stdout.log").write_text(raw)
+        (self.d / "cost").write_text("0.2000")
+        self.assertIsNone(server.collect_result({"d": self.d, "job": {"harness": "claude-code"}}))
+        self.assertEqual((self.d / "cost").read_text(), "0.2300")
+        self.assertEqual(usage.run_usage("claude-code", json.dumps({**event, "model_usage_since_last_result": {}}))["cost_usd"], 0)
+
+    def test_subcent_model_costs_preserve_the_total_without_negative_rows(self):
+        raw = "\n".join(json.dumps({"type": "step_finish",
+                                   "part": {"type": "step-finish", "modelID": f"m-{i}", "cost": 0.000052}})
+                        for i in range(4))
+        r = usage.run_usage("opencode", raw)
+        parts = [p["cost_usd"] for _, p in usage.run_parts({**r, "harness": "opencode"})]
+        self.assertEqual(r["cost_usd"], 0.0002)
+        self.assertEqual(sorted(parts), [0, 0, 0.0001, 0.0001])
+
+    def test_opencode_fallback_keeps_the_run_provider_and_preserves_each_step_cost(self):
+        from unittest import mock
+
+        def event(i, cost, **model):
+            return json.dumps({"type": "step_finish", "timestamp": 1766435400000 + i, "sessionID": "ses_test",
+                               "part": {"id": f"prt_{i}", "messageID": f"msg_{i}", "sessionID": "ses_test",
+                                        "type": "step-finish", "reason": "stop", "cost": cost,
+                                        "tokens": {"input": 100, "output": 8, "reasoning": 2,
+                                                   "cache": {"read": 500, "write": 0}}, **model}})
+
+        job = {"harness": "opencode", "model": "grok-4.7"}
+        (self.d / "stdout.log").write_text(event(1, 0.12))
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "github-copilot"}):
+            recorded = usage.run_record(self.d, job, "done")
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "openrouter"}):
+            [(key, part)] = usage.run_parts(recorded)
+            self.assertEqual((key, part["cost_usd"], part["output"]), (("opencode", "github-copilot", "grok-4.7"), 0.12, 10))
+
+            (self.d / "stdout.log").write_text("\n".join([event(1, 0.12), event(2, 0.18, modelID="mai-code-2"),
+                                                          event(3, 0.24, modelID="grok-4.7", providerID="openrouter")]))
+            recorded = usage.run_record(self.d, {**job, "model": "github-copilot/grok-4.7"}, "done")
+            parts = {key[1:]: p["cost_usd"] for key, p in usage.run_parts(recorded)}
+            self.assertEqual(parts, {("github-copilot", "grok-4.7"): 0.12, ("github-copilot", "mai-code-2"): 0.18,
+                                     ("openrouter", "grok-4.7"): 0.24})
+            self.assertEqual(round(sum(parts.values()), 4), recorded["cost_usd"])
+
     def _per_model_task(self, P):
         """One task: two models through opencode, Neon through agy and through opencode, a claude-code run that used
         two models, a run record without its model and a job from before accounting."""

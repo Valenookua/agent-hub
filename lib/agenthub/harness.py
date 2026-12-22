@@ -85,6 +85,14 @@ def harness_cmd(job, prompt, workdir, d, session=None):
     raise RuntimeError(f"unknown harness {h}")
 
 
+def claude_result_cost(event):
+    """The current turn's plan estimate. On resume total_cost_usd can include earlier turns."""
+    current = event.get("model_usage_since_last_result")
+    if isinstance(current, dict):
+        return sum(m.get("costUSD") or 0 for m in current.values() if isinstance(m, dict))
+    return event.get("total_cost_usd") or 0
+
+
 def collect_result(r):
     """Write result.md, remember the agent session id, add up cost. Returns an error text or None."""
     d, job = r["d"], r["job"]
@@ -154,6 +162,7 @@ def collect_result(r):
         (d / "cost").write_text(f"{prev + cost:.4f}")
     elif job["harness"] == "claude-code":
         data = {}
+        cost = 0.0
         for l in raw.splitlines():  # stream-json: one event per line, the last `result` event holds the answer
             try:
                 e = json.loads(l)
@@ -163,6 +172,7 @@ def collect_result(r):
                 session = session or e.get("session_id")
                 if e.get("type") == "result":
                     data = e
+                cost += claude_result_cost(e)
         text = (data.get("result") or "").strip()
         (d / "result.md").write_text(text + "\n")
         if data.get("is_error") or not text:
@@ -170,7 +180,7 @@ def collect_result(r):
             if not text:
                 (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")
         prev = float(read(d / "cost", "0") or 0)
-        (d / "cost").write_text(f"{prev + float(data.get('total_cost_usd') or 0):.4f}")
+        (d / "cost").write_text(f"{prev + cost:.4f}")
     if not error and not read(d / "result.md").strip():  # every harness: an empty answer is not a result
         error = f"{job['harness']} produced no output"
         (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")

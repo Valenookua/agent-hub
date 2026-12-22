@@ -147,7 +147,8 @@ def readable(e, state=None):
     if t == "system" and e.get("subtype") == "init":
         return [("info", f"session {e.get('session_id')} · {e.get('model', '')}")]
     if t == "result":
-        return [("info", f"result: {e.get('subtype')}" + (f", ${e['total_cost_usd']:.4f}" if e.get("total_cost_usd") else ""))]
+        cost = claude_result_cost(e)
+        return [("info", f"result: {e.get('subtype')}" + (f", ${cost:.4f}" if cost else ""))]
     if "conversation_id" in e and "response" in e:  # agy (json, printed once at the end)
         out.append(("msg", e.get("response") or ""))
         for x in e.get("denied_actions") or []:
