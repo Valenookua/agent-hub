@@ -105,7 +105,7 @@ def writer_overlapped(d, job, workdir):
     for c in d.parent.iterdir():
         if c == d or not (c / "job.json").exists():
             continue
-        o = json.loads(read(c / "job.json", "{}"))
+        o = load_job(c) or {}
         if not ROLES.get(o.get("role"), ("", False))[1] or not o.get("workdir"):
             continue
         if Path(o["workdir"]).resolve() != Path(workdir).resolve():
@@ -195,7 +195,7 @@ def reap(r, forced=None):
     if not job.get("branch") and "checkout_branch" not in job:  # jobs started before the server recorded it
         job["checkout_branch"] = git(r["workdir"], "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or None
     res = read(d / "result.md")
-    changed = (r["before"] is not None and git_state(r["workdir"]) != r["before"]
+    changed = (r["before"] is not None and state_changed(r["before"], git_state(r["workdir"]))
                and job.get("role") != "orchestrator"  # its child jobs change the repo, by design
                and not writer_overlapped(d, job, r["workdir"]))
     note = commit_message_problems(r["workdir"], job.get("head_before")) if ROLES[job["role"]][1] else None
@@ -261,18 +261,30 @@ def fallback(d, job, kind, why):
 KILL_GRACE = 20  # seconds a harness gets to exit after SIGTERM before SIGKILL
 
 
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def kill(r):
-    """Stop a harness and its children; never waits longer than KILL_GRACE (also for adopted processes)."""
+    """Stop a harness and every process of its group (children may outlive the leader); never waits longer than
+    KILL_GRACE per signal, also for adopted processes."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(r["p"].pid, sig)
         except (ProcessLookupError, PermissionError):
             pass
         end = time.time() + KILL_GRACE
-        while r["p"].poll() is None and time.time() < end:
+        while time.time() < end:
+            r["p"].poll()  # reaps our own child, so its zombie does not keep the group alive
+            if not group_alive(r["p"].pid):
+                return
             time.sleep(0.2)
-        if r["p"].poll() is not None:
-            return
     log(f"kill: pid {r['p'].pid} still alive after SIGKILL")
 
 
@@ -357,6 +369,11 @@ def requeue(d, job, why):
         finish(d, job, "failed")
         return
     job["recoveries"] = n + 1
+    if not job.get("session") and (d / "stdout.log").exists():  # printed before the crash, not yet saved
+        peek_session({"job": job, "d": d})
+    if job.get("started") and job.get("harness") not in (None, "auto") and not any(
+            x.get("turn") == job.get("turn") and x.get("started") == job.get("started") for x in job.get("runs") or []):
+        job.setdefault("runs", []).append(run_record(d, job, "interrupted"))  # before the next turn replaces stdout.log
     if job.get("session"):
         text = (f"The agent server restarted at {now():%H:%M} ({why}) and interrupted your previous turn. "
                 "Continue the same job from where you stopped; do not redo work that is already finished. "
@@ -394,7 +411,12 @@ def recover(running):
         if status not in ("running", "interrupted"):
             continue
         d = st.parent
-        job = json.loads(read(d / "job.json", "{}"))
+        job = load_job(d)
+        if job is None:
+            (d / "result.md").write_text("SERVER: job.json is unreadable.\n\nSTATUS: blocked — job.json unreadable\n")
+            (d / "status").write_text("failed")
+            log(f"recover {d.name}: job.json unreadable, failed")
+            continue
         cfg = load_project(d.parent.name)
         pid = job.get("pid")
         if status == "running" and cfg and pid and job.get("pid_start") and proc_start(pid) == job["pid_start"]:
@@ -445,10 +467,16 @@ def schedule(running, rr):
                 if queued.get(name) and not cfg_now:
                     for d in queued.pop(name):
                         (d / "result.md").write_text("Project is not registered.\n\nSTATUS: blocked — register it")
-                        finish(d, json.loads(read(d / "job.json", "{}")), "rejected")
+                        finish(d, load_job(d) or {}, "rejected")
                 continue
             for d in list(queued[name]):  # oldest first; skip jobs whose slot is full
-                job = json.loads(read(d / "job.json", "{}"))
+                job = load_job(d)
+                if job is None:  # a broken record fails alone; the rest of the queue goes on
+                    queued[name].remove(d)
+                    (d / "result.md").write_text("Rejected by the server: job.json is unreadable\n\n"
+                                                 "STATUS: blocked — job.json unreadable")
+                    finish(d, {}, "rejected")
+                    continue
                 cfg, why = validate(job, d)
                 if why:
                     queued[name].remove(d)
@@ -469,9 +497,9 @@ def schedule(running, rr):
                         continue
                     if not c:
                         continue  # its harness is busy: wait for it
+                    # in memory only: start_job saves it; a job held by the limits below is routed again next pass
                     job.update(harness=c["harness"], model=c["model"], effort=c.get("effort"))
                     job["route"]["bound"] = ckey(c)
-                    save_job(d, job)
                 mine = [x for x in running if x["job"]["project"] == name and (x["job"]["role"] == "orchestrator") == orch]
                 if len(mine) >= (cfg["orchestrators"] if orch else cfg["parallel"]):
                     continue
@@ -482,7 +510,10 @@ def schedule(running, rr):
                          for x in running) >= harness_limit(job["harness"]):
                     continue
                 queued[name].remove(d)
-                r = start_job(d, job, cfg)
+                with job_lock(d):  # `agent cancel` may have run since the queue was read
+                    if read(d / "status").strip() != "queued":
+                        continue
+                    r = start_job(d, job, cfg)
                 if r:
                     running.append(r)
                 rr[0] = name

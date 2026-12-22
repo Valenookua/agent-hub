@@ -1,5 +1,6 @@
 """Small helpers: time, files, git, text."""
 import datetime as dt
+import hashlib
 import os
 import re
 import subprocess
@@ -59,10 +60,30 @@ def fmt_secs(n):
 
 
 def git_state(workdir):
-    """HEAD + porcelain status; used to catch read-only roles that changed the repo."""
+    """HEAD, porcelain status and a digest of the content of every change (tracked diff and untracked files): used
+    to catch read-only roles that changed the repo, also inside files that were already modified."""
     r = git(workdir, "status", "--porcelain")
+    if r.returncode != 0:
+        return None
     h = git(workdir, "rev-parse", "HEAD")
-    return (h.stdout.strip(), r.stdout) if r.returncode == 0 else None
+    diff = subprocess.run(["git", "-C", str(workdir), "diff", "--binary", "HEAD"], capture_output=True).stdout  # bytes
+    dig = hashlib.sha1(diff)
+    untracked = git(workdir, "ls-files", "--others", "--exclude-standard", "-z").stdout.split("\0")
+    for name in sorted(x for x in untracked if x):
+        dig.update(name.encode())
+        try:
+            dig.update(hashlib.sha1((Path(workdir) / name).read_bytes()).digest())
+        except OSError:
+            dig.update(b"?")
+    return (h.stdout.strip(), r.stdout, dig.hexdigest())
+
+
+def state_changed(before, after):
+    """Compare git_state results; states saved by an older server have no digest."""
+    if before is None or after is None:
+        return before != after
+    n = min(len(before), len(after))
+    return tuple(before)[:n] != tuple(after)[:n]
 
 
 def git_dirs(workdir):

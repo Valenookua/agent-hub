@@ -3,7 +3,7 @@
 Which harness and model each role runs on. The orchestrator picks from this table when it delegates.
 The project-owner is not listed: it is whatever session the user starts.
 
-Harness ids: `codex` (ChatGPT subscription), `agy` (Antigravity, subscription), `opencode` (any provider configured in OpenCode; in this routing the GitHub Copilot provider, **metered per token**: `opencode` in `local.json`), `claude-code` (Claude subscription; **standing user approval in every role of personal projects** except orchestrator). Harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server. **Codex** in this routing: in personal projects it ranks below Claude and agy in main slots but leads where an independent opinion from another family is wanted (`reviewer.main`, `researcher.main` after Claude, helpers when main is Claude); in work projects it takes the place of a forbidden harness, and agy keeps the slots it leads.
+Harness ids: `codex` (ChatGPT subscription), `agy` (Antigravity, subscription), `opencode` (any provider configured in OpenCode; in this routing the GitHub Copilot provider, **metered per token**: `opencode` in `local.json`), `claude-code` (Claude subscription; **standing user approval in every role of personal projects** except orchestrator). Harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server. The orchestrator runs only on `codex`: it writes job files and logs outside the repository, which only the codex sandbox allows (agy and opencode are refused for it, claude-code too). **Codex** in this routing: in personal projects it ranks below Claude and agy in main slots but leads where an independent opinion from another family is wanted (`reviewer.main`, `researcher.main` after Claude, helpers when main is Claude); in work projects it takes the place of a forbidden harness, and agy keeps the slots it leads.
 
 ## Table
 
@@ -12,7 +12,7 @@ Source of truth: **`config/routing.json`** — an ordered priority list per role
 <!-- routing:begin -->
 | Role | Slot | Priority (first = preferred) |
 |---|---|---|
-| orchestrator | main | codex `gpt-6.3-astra` low → opencode `gpt-6.3-astra` low |
+| orchestrator | main | codex `gpt-6.3-astra` low |
 | analyst | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6.2-sol` medium → opencode `gemini-4-hydrogen` high |
 | explorer | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6-luna` medium → opencode `gemini-4-hydrogen` high |
 | architect | main | agy `gemini-4-neon-high` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |

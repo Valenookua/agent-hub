@@ -40,6 +40,9 @@ def answer(harness, prompt, session, resumed):
         return ""
     if "SLOWME" in prompt:
         time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
+    if "EDITCALC" in prompt:  # change a tracked file that may already be modified
+        with open("calc.py", "a") as f:
+            f.write("# edited by a read-only role\n")
     if "WRITEME" in prompt:
         Path("touched.txt").write_text("x")
     if "BIGCOMMIT" in prompt:  # a large change: 16 new files in one commit

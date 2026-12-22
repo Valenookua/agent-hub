@@ -6,8 +6,7 @@
   "roles": {
     "orchestrator": {
       "main": [
-        {"harness": "codex", "model": "gpt-6.3-astra", "effort": "low"},
-        {"harness": "opencode", "model": "gpt-6.3-astra", "effort": "low"}
+        {"harness": "codex", "model": "gpt-6.3-astra", "effort": "low"}
       ]
     },
     "analyst": {

@@ -101,6 +101,10 @@ def _load_local(path):
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or not isinstance(data.get("work", {}), dict):
             raise ValueError("expected a JSON object with an optional \"work\" object")
+        for k in ("github_orgs", "paths", "forbidden_harnesses"):  # a string here would be read letter by letter
+            v = data.get("work", {}).get(k, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ValueError(f"work.{k} must be a list of strings")
         return data
     except (OSError, ValueError) as e:
         raise SystemExit(f"agent-hub: cannot use {path}: {e}") from e

@@ -46,6 +46,22 @@ from .util import *  # noqa: F401,F403
 from .web import *  # noqa: F401,F403
 
 
+def apply_settings(cfg, a):
+    """Settings given on the command line, the same for `project add` and `project set`."""
+    for k, v in (("parallel", a.parallel), ("orchestrators", a.orchestrators), ("timeout_min", a.timeout),
+                 ("orchestrator_timeout_min", a.orchestrator_timeout), ("design_approval", a.design_approval),
+                 ("git_email", a.git_email), ("git_name", a.git_name)):
+        if v is not None:
+            cfg[k] = v
+    if a.local_services:
+        cfg["local_services"] = a.local_services == "on"
+    if a.allow_signing:
+        cfg["signing"] = "agent" if a.allow_signing == "yes" else "block"
+    if a.signing:
+        cfg["signing"] = a.signing
+    cfg.pop("allow_signing", None)
+
+
 def cmd_project(a):
     if a.action == "add":
         repo = git_root(a.target or ".")
@@ -59,18 +75,12 @@ def cmd_project(a):
                 return
             sys.exit(f"project name {name} is taken by {old['repo']}; pass --name")
         cfg = {"name": name, "repo": str(repo), "work": is_work_repo(repo), **PROJECT_DEFAULTS}
-        for k in ("parallel", "orchestrators"):
-            if getattr(a, k) is not None:
-                cfg[k] = getattr(a, k)
-        if a.timeout is not None:
-            cfg["timeout_min"] = a.timeout
-        if a.orchestrator_timeout is not None:
-            cfg["orchestrator_timeout_min"] = a.orchestrator_timeout
-        if a.git_email:
-            cfg["git_email"] = a.git_email
+        apply_settings(cfg, a)
         cfg["git_name"] = a.git_name or git(repo, "config", "user.name").stdout.strip() or None
         save_project(cfg)
-        print(f"registered {name} → {repo}" + ("  (work repo: no claude-code)" if cfg["work"] else ""))
+        print(f"registered {name} → {repo}" + (
+            f"  (work repo: no {', '.join(WORK_FORBIDDEN)})" if cfg["work"] and WORK_FORBIDDEN else
+            "  (work repo)" if cfg["work"] else ""))
         if not a.git_email:
             cur = git(repo, "config", "user.email").stdout.strip() or "(none)"
             print(f"no --git-email: implementers will be held until it is set. Current identity here: {cur}. "
@@ -87,18 +97,7 @@ def cmd_project(a):
         if not cfg:
             sys.exit(f"no such project: {a.target}")
         if a.action == "set":
-            for k, v in (("parallel", a.parallel), ("orchestrators", a.orchestrators), ("timeout_min", a.timeout),
-                         ("orchestrator_timeout_min", a.orchestrator_timeout), ("design_approval", a.design_approval),
-                         ("git_email", a.git_email), ("git_name", a.git_name)):
-                if v is not None:
-                    cfg[k] = v
-            if a.local_services:
-                cfg["local_services"] = a.local_services == "on"
-            if a.allow_signing:
-                cfg["signing"] = "agent" if a.allow_signing == "yes" else "block"
-            if a.signing:
-                cfg["signing"] = a.signing
-            cfg.pop("allow_signing", None)
+            apply_settings(cfg, a)
             save_project(cfg)
             print(json.dumps(cfg, indent=2))
             return
@@ -227,16 +226,17 @@ def cmd_cancel(a):
     d = find_job(a.id)
     if not d:
         sys.exit(f"no such job: {a.id}")
-    st = read(d / "status").strip()
-    if st in ("queued", "interrupted"):
-        (d / "pending_reply.json").unlink(missing_ok=True)
-        (d / "status").write_text("cancelled")
-        print("cancelled")
-    elif st == "running":
-        (d / "cancel").write_text(now().isoformat())
-        print("cancel requested; the server stops it within a few seconds")
-    else:
-        print(f"job already {st}")
+    with job_lock(d):  # the server re-checks the status under the same lock before it starts a job
+        st = read(d / "status").strip()
+        if st in ("queued", "interrupted"):
+            (d / "pending_reply.json").unlink(missing_ok=True)
+            (d / "status").write_text("cancelled")
+            print("cancelled")
+        elif st == "running":
+            (d / "cancel").write_text(now().isoformat())
+            print("cancel requested; the server stops it within a few seconds")
+        else:
+            print(f"job already {st}")
 
 
 def cmd_resign(a):
@@ -464,7 +464,8 @@ def cmd_server(a):
             "RunAtLoad": True,
             "KeepAlive": {"SuccessfulExit": False},  # restart after a crash, not after a clean stop
             "WorkingDirectory": str(HOME),
-            "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(Path.home())},
+            "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(Path.home()),
+                                     "AGENT_HUB": str(HOME)},  # the hub this service runs, also a non-default one
             "StandardOutPath": str(SERVER_LOG), "StandardErrorPath": str(SERVER_LOG),
         }
         if pid and not launchctl("print", f"{domain}/{LABEL}").returncode == 0:

@@ -35,6 +35,9 @@ def harness_refusal(harness, cfg, role):
     claude-code in a role it cannot play (CLAUDE_ROLES; an orchestrator needs a job-file sandbox it lacks)."""
     if harness in WORK_FORBIDDEN and (cfg.get("work") or is_work_repo(cfg["repo"])):
         return f"{harness} may not work in work repositories (forbidden_harnesses in local.json)"
+    if role == "orchestrator" and harness in ("agy", "opencode"):
+        return (f"{harness} cannot run an orchestrator: it must write job files and logs outside the repository, "
+                "which only the codex sandbox allows")
     if harness == "claude-code" and role not in CLAUDE_ROLES:
         return f"claude-code is approved only for {', '.join(sorted(CLAUDE_ROLES))}"
     return None

@@ -1,5 +1,7 @@
 """Job files: summaries, logs written when a job finishes, server pid."""
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -185,6 +187,28 @@ def finish(d, job, status):
            f"- {stamp:%Y-%m-%d %H:%M} — {role}: {summ[:200]}{' — PROBLEM: ' + problem[:150] if problem else ''} "
            f"[{facts}] — {role}/{harness}/{model} ({d.name})\n")
     log(f"end {d.name} {status}")
+
+
+@contextlib.contextmanager
+def job_lock(d):
+    """Serialises status changes of one job between the server (queued → running) and `agent cancel`."""
+    try:
+        f = open(d / ".lock", "w")
+    except OSError:  # a sandbox that cannot write here: no lock, as before
+        yield
+        return
+    with f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def load_job(d):
+    """job.json as a dict, or None if it is missing or not a JSON object (job folders are writable by agents)."""
+    try:
+        job = json.loads(read(d / "job.json", "{}") or "{}")
+    except ValueError:
+        return None
+    return job if isinstance(job, dict) and job else None
 
 
 def save_job(d, job):

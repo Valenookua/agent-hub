@@ -52,7 +52,11 @@ def save_quota(harness, windows, source):
     with open(RUN / "quota.lock", "w") as lock:  # server thread, reaper and CLI may write at once
         fcntl.flock(lock, fcntl.LOCK_EX)
         q = load_quota()
-        q[harness] = {"as_of": now().isoformat(timespec="seconds"), "source": source, "windows": windows}
+        # a report may name only one window (claude's rate_limit_event): keep the others until they reset
+        t = now().isoformat(timespec="seconds")
+        old = {k: w for k, w in ((q.get(harness) or {}).get("windows") or {}).items()
+               if k not in windows and isinstance(w, dict) and (w.get("resets") or "") > t}
+        q[harness] = {"as_of": t, "source": source, "windows": {**old, **windows}}
         tmp = QUOTA_FILE.with_suffix(f".tmp{os.getpid()}")
         tmp.write_text(json.dumps(q, indent=2))
         tmp.replace(QUOTA_FILE)
@@ -162,7 +166,8 @@ def probe(workdir):
     try:
         p = subprocess.run([CLAUDE, "-p", "reply ok", "--model", "haiku", "--output-format", "stream-json",
                             "--verbose", "--max-turns", "1"], capture_output=True, text=True, timeout=120,
-                           cwd=workdir, stdin=subprocess.DEVNULL)
+                           cwd=workdir, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ, **({"CLAUDE_CONFIG_DIR": CLAUDE_CONFIG_DIR} if CLAUDE_CONFIG_DIR else {})))
         save_quota("claude-code", claude_windows(p.stdout), "probe")
     except (OSError, subprocess.TimeoutExpired):
         pass

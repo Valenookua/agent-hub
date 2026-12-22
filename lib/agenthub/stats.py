@@ -123,6 +123,14 @@ def since_ok(job, days):
         return False
 
 
+def new_row(rows, role, model):
+    return rows.setdefault((role, model), {
+        "role": role, "model": model, "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0,
+        "turns": 0, "fallbacks": 0, "seconds": 0, "tokens": 0, "cost_usd": 0.0,
+        "raised": {s: 0 for s in SEVERITIES}, "valid": 0, "rejected": 0, "deferred": 0, "unresolved": 0,
+        "confirmed": 0, "against": {s: 0 for s in SEVERITIES}, "against_valid": 0})
+
+
 def collect(projects, days=None):
     rows = {}
     for project in projects:
@@ -140,21 +148,18 @@ def collect(projects, days=None):
             slot = (j.get("route") or {}).get("slot", "main")
             role = j.get("role") + ("" if slot == "main" else f".{slot}")
             model = f"{j.get('harness')}/{j.get('model')}"
-            row = rows.setdefault((role, model), {
-                "role": role, "model": model, "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0,
-                "turns": 0, "fallbacks": 0, "seconds": 0, "tokens": 0, "cost_usd": 0.0,
-                "raised": {s: 0 for s in SEVERITIES}, "valid": 0, "rejected": 0, "deferred": 0, "unresolved": 0,
-                "confirmed": 0, "against": {s: 0 for s in SEVERITIES}, "against_valid": 0})
+            row = new_row(rows, role, model)
             row["jobs"] += 1
             key = {"done": "done", "blocked": "blocked", "running": "running", "queued": "running",
                    "interrupted": "running"}.get(status, "failed")
             row[key] += 1
             row["turns"] += j.get("turn") or 0
             row["fallbacks"] += len((j.get("route") or {}).get("fallbacks") or [])
-            for r in job_runs(d, j, status):
-                row["seconds"] += r.get("seconds") or 0
-                row["tokens"] += sum(r.get(k) or 0 for k in TOKENS)
-                row["cost_usd"] = round(row["cost_usd"] + (r.get("cost_usd") or 0), 4)
+            for r in job_runs(d, j, status):  # each run on the harness/model it ran on (fallbacks ran elsewhere)
+                rr = new_row(rows, role, f"{r.get('harness')}/{r.get('model')}") if r.get("harness") else row
+                rr["seconds"] += r.get("seconds") or 0
+                rr["tokens"] += sum(r.get(k) or 0 for k in TOKENS)
+                rr["cost_usd"] = round(rr["cost_usd"] + (r.get("cost_usd") or 0), 4)
             items = job_items(d) if j.get("role") in ("reviewer", "architect", "implementer", "researcher") else {}
             target = None
             if j.get("role") == "reviewer" and j.get("branch"):  # findings count against the branch's main implementer
@@ -199,7 +204,7 @@ def stats_text(rows, title):
     for r in rows:
         fin = r["jobs"] - r["running"]
         out.append(f"| {r['role']} | {r['model']} | {r['jobs']} | {pct(r['done'], fin)} | {pct(r['blocked'], fin)} "
-                   f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {r['turns'] / r['jobs']:.1f} | {fmt_secs(r['seconds'])} "
+                   f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
                    f"| {fmt_tokens(r['tokens'])} | {'$%.2f' % r['cost_usd'] if r['cost_usd'] else '—'} |")
     finders = [r for r in rows if sum(r["raised"].values())]
     if finders:

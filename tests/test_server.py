@@ -393,6 +393,66 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.h.status(i), "failed")
         self.assertIn("read-only role changed", self.h.result(i))
 
+    def test_read_only_role_that_edits_an_already_modified_file_fails(self):
+        with open(self.h.repo / "calc.py", "a") as f:
+            f.write("# the user's own unsaved work\n")
+        self.h.start()
+        i = self.h.delegate(role="reviewer", harness="agy", task="EDITCALC")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "failed")
+        self.assertIn("read-only role changed", self.h.result(i))
+
+    def test_a_broken_job_record_does_not_stop_the_queue(self):
+        bad = self.h.delegate(task="a")
+        (self.h.job_dir(bad) / "job.json").write_text("{")
+        good = self.h.delegate(task="b")
+        self.h.start()
+        self.h.wait(good)
+        self.assertEqual(self.h.status(good), "done")
+        self.assertEqual(self.h.status(bad), "rejected")
+        self.assertIsNone(self.h.server.poll())
+
+    def test_a_job_waiting_for_a_slot_stays_unrouted(self):
+        self.h.agent("project", "set", "repo", "--parallel", "1")
+        self.h.env["FAKE_SLOW"] = "5"
+        self.h.start()
+        busy = self.h.delegate(task="SLOWME")
+        self.h.wait_status(busy, "running")
+        waiting = self.h.route("explorer", "x")
+        time.sleep(1.5)  # several scheduling passes while the slot is taken
+        self.assertEqual(self.h.status(waiting), "queued")
+        self.assertEqual(self.h.job(waiting)["harness"], "auto")
+        self.assertNotIn("bound", self.h.job(waiting)["route"])
+        self.h.wait(busy, waiting)
+        self.assertEqual(self.h.status(waiting), "done")
+
+    def test_orchestrators_run_only_on_codex(self):
+        for h in ("agy", "opencode"):
+            r = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", h, "--model", "m",
+                             "--task", "t", check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"{h} cannot run an orchestrator", r.stderr)
+
+    def test_project_add_keeps_the_settings_it_is_given(self):
+        repo = self.h.make_repo("s")
+        self.h.agent("project", "add", repo, "--signing", "later", "--design-approval", "user",
+                     "--local-services", "on", "--parallel", "3")
+        cfg = json.loads((self.h.hub / "config" / "projects" / "s.json").read_text())
+        self.assertEqual((cfg["signing"], cfg["design_approval"], cfg["local_services"], cfg["parallel"]),
+                         ("later", "user", True, 3))
+
+    def test_quota_probe_uses_the_configured_claude_folder(self):
+        local = json.loads((self.h.hub / "local.json").read_text())
+        (self.h.hub / "local.json").write_text(json.dumps({**local, "claude_config_dir": str(self.h.tmp / "cc")}))
+        self.h.agent("quota", "--probe", check=False)
+        self.assertEqual(self.h.calls("claude")[-1]["claude_config_dir"], str(self.h.tmp / "cc"))
+
+    def test_policy_lists_must_be_lists(self):
+        (self.h.hub / "local.json").write_text(json.dumps({"work": {"forbidden_harnesses": "claude-code"}}))
+        r = self.h.agent("project", "list", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("work.forbidden_harnesses must be a list of strings", r.stderr)
+
     def test_cancel_running_job(self):
         self.h.start()
         i = self.h.delegate(task="SLOWME")
