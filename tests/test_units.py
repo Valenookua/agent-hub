@@ -522,6 +522,24 @@ class Units(unittest.TestCase):
         self.assertTrue(usage.run_record(self.d, job, "done")["by_preference"])
         self.assertNotIn("by_preference", usage.run_record(self.d, {**job, "route": {}}, "done"))
 
+    def test_stats_count_the_preference_once_on_the_recorded_provider(self):
+        from unittest import mock
+
+        started = "2026-12-23T10:00:00"
+        job = {"id": "j", "role": "implementer", "harness": "opencode", "model": "grok-4.7",
+               "project": "pref-provider", "created": started, "started": started, "turn": 1,
+               "route": {"by_preference": True}}
+        job["runs"] = [{"harness": "opencode", "provider": "github-copilot", "model": job["model"],
+                        "started": started, "turn": 1, "seconds": 10, "output": 8, "cost_usd": 0.12,
+                        "by_preference": True, "models": [{"model": "openrouter/mai-code-2", "output": 8, "cost_usd": 0.12}]}]
+        self._job_dir(job["project"], "j", job, "done")
+
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "openrouter"}):
+            rows = {r["model"]: r for r in stats.collect([job["project"]])}
+        self.assertEqual({m: (r["jobs"], r["by_preference"], r["seconds"], r["cost_usd"]) for m, r in rows.items()},
+                         {"opencode/github-copilot/grok-4.7": (1, 1, 0, 0.0),
+                          "opencode/mai-code-2": (0, 0, 10, 0.12)})
+
     def test_by_preference_tracks_changes_to_busy_routing(self):
         claude = {"harness": "claude-code", "model": "claude-opus-5-5"}
         gemini = {"harness": "agy", "model": "gemini-4-neon-high"}

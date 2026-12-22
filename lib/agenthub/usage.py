@@ -33,10 +33,9 @@ def run_usage(harness, raw):
     models: the same numbers per model id as the harness reported it (agy's init event, Claude's per-result usage,
     opencode steps that name their model; None = a step that named none); absent when it names no model (codex):
     the run then counts to its routed model.
-    Limitation: `opencode run --format json` names no model in its events (checked 2026-12-23), so an opencode run
-    counts to the model and provider it was started with (`-m`, recorded in the run); a model switch inside one run
-    is not visible. Model ids in the events are used whenever a version prints them; opencode's session storage and
-    exports are never read (they hold the conversation)."""
+    OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route.
+    A bare model uses the route's provider. A step without a model uses the full route passed via `-m`.
+    Model switches are visible only when the events report them."""
     u = {"input": 0, "cached": 0, "output": 0, "cost_usd": 0.0}
     models = {}
 

@@ -133,6 +133,17 @@ def new_row(rows, role, key):
         "confirmed": 0, "against": {s: 0 for s in SEVERITIES}, "against_valid": 0})
 
 
+def job_model_key(job):
+    """Key of the current job route, using its recorded provider when the run has finished."""
+    h, model = job.get("harness"), job.get("model")
+    started = job.get("started")
+    for r in reversed(job.get("runs") or []):
+        if started and r.get("started") == started and r.get("turn") == job.get("turn") \
+                and (r.get("harness"), r.get("model")) == (h, model):
+            return model_key(h, model, r.get("provider"))
+    return model_key(h, model)
+
+
 def per_model(rows):
     """Role rows summed per model (harness, provider, model): agent stats' per-model table."""
     out = {}
@@ -158,7 +169,7 @@ def collect(projects, days=None):
             status = read(d / "status").strip()
             slot = (j.get("route") or {}).get("slot", "main")
             role = j.get("role") + ("" if slot == "main" else f".{slot}")
-            job_key = model_key(j.get("harness"), j.get("model"))
+            job_key = job_model_key(j)
             row = new_row(rows, role, job_key)
             row["jobs"] += 1
             key = {"done": "done", "blocked": "blocked", "running": "running", "queued": "running",
@@ -171,7 +182,7 @@ def collect(projects, days=None):
             picked = {job_key} if (j.get("route") or {}).get("by_preference") else set()
             for r in job_runs(d, j, status):  # each run on the model(s) it ran on (fallbacks ran elsewhere), as in usage
                 if r.get("by_preference") and r.get("harness"):
-                    picked.add(model_key(r["harness"], r.get("model"), r.get("provider")))  # the routed model
+                    picked.add(model_key(r["harness"], r.get("model") or j.get("model"), r.get("provider")))  # the routed model
                 for mk, p in run_parts(r, j):
                     add_part(new_row(rows, role, mk), p)
             for mk in picked:
@@ -179,7 +190,7 @@ def collect(projects, days=None):
             items = job_items(d) if j.get("role") in ("reviewer", "architect", "implementer", "researcher") else {}
             target = None
             if j.get("role") == "reviewer" and j.get("branch"):  # findings count against the branch's main implementer
-                target = next(((o["role"], model_key(o.get("harness"), o.get("model"))) for _, (od, o) in sorted(jobs.items(), reverse=True)
+                target = next(((o["role"], job_model_key(o)) for _, (od, o) in sorted(jobs.items(), reverse=True)
                                if o.get("role") in ("implementer", "researcher") and o.get("branch") == j["branch"]
                                and (o.get("route") or {}).get("slot", "main") == "main"
                                and (o.get("created") or "") <= (j.get("created") or "")), None)
