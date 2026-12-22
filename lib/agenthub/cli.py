@@ -141,6 +141,15 @@ def cmd_delegate(a):
     why = harness_refusal(a.harness, cfg, a.role) or role_refusal(a.role, cfg, os.environ.get("AGENT_JOB_ID"))
     if why:
         sys.exit(f"refused: {why}")
+    try:
+        families = parse_families(a.prefer, a.avoid)
+    except ValueError as e:
+        sys.exit(f"--prefer/--avoid: {e}")
+    parent = os.environ.get("AGENT_JOB_ID")
+    pd = find_job(parent) if parent else None
+    inherited = (load_job(pd) or {}).get("families") if pd else None
+    if isinstance(inherited, dict):  # the task's setting reaches every child; a kind given here replaces it
+        families = {**inherited, **families}
     job_id = f"{now():%Y%m%d-%H%M%S}-{a.role}-{secrets.token_hex(2)}"
     d = JOBS / cfg["name"] / job_id
     d.mkdir(parents=True)
@@ -150,11 +159,19 @@ def cmd_delegate(a):
         "route": None if a.harness else {"slot": slot, "tried": [], "fallbacks": []}, "repo": cfg["repo"],
         "track": preset if pipeline else None, "pipeline": pipeline, "design_approval": a.design_approval, "branch": a.branch, "task": a.task,
         "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs],
-        "parent": os.environ.get("AGENT_JOB_ID"), "created": now().isoformat(timespec="seconds"),
-        "turn": 0, "session": None, "workdir": None,
+        "parent": parent, "created": now().isoformat(timespec="seconds"),
+        "turn": 0, "session": None, "workdir": None, "families": families or None,
     }
     (d / "job.json").write_text(json.dumps(job, indent=2))
     (d / "status").write_text("queued")
+    tasks_dir = LOGS / cfg["name"] / "tasks"
+    if families and not parent:  # the task file records the task's setting next to its pipeline
+        for t in (Path(i) for i in job["inputs"] if Path(i).parent == tasks_dir):
+            try:
+                append(t, f"\n### Family preference\nFamilies: {families_text(families)} — {a.role} {job_id}, "
+                          f"{now():%Y-%m-%d %H:%M}\n")
+            except OSError as e:
+                print(f"warning: could not note the family preference in {t}: {e}", file=sys.stderr)
     if cfg["paused"]:
         print(f"warning: project {cfg['name']} is paused; the job waits until it is resumed", file=sys.stderr)
     if not server_pid():
@@ -179,6 +196,9 @@ def cmd_wait(a):
     for i, d in dirs.items():
         sm = job_summary(d)
         print(f"=== {i}: {st[i]} (turn {sm['turn']}, {sm['role']} {sm['harness']}/{sm['model']}, {fmt_secs(sm['seconds'])})")
+        if sm["families"]:
+            print(f"families: {sm['families']}" + (" — this pick came from it" if sm["by_preference"] else "")
+                  + (f"\n  not honoured: {sm['preference_note']}" if sm["preference_note"] else ""))
         if sm["role"] == "orchestrator":
             prog = [l for l in read(d / "progress.md").splitlines() if l.strip()]
             if prog:
@@ -633,6 +653,11 @@ def main():
     s.add_argument("--track", choices=list(PRESETS), help="orchestrator only: a preset pipeline (same as --pipeline <preset>)")
     s.add_argument("--design-approval", choices=["auto", "owner", "user"],
                    help="orchestrator only: who picks the design option — auto (orchestrator), owner (project-owner), user")
+    s.add_argument("--prefer", action="append", metavar="FAMILIES",
+                   help="routed jobs try candidates of these model families first (routing.json order inside), e.g. "
+                        "'claude' or 'implementer=claude,architect=gemini'; child jobs inherit it; rules still hold")
+    s.add_argument("--avoid", action="append", metavar="FAMILIES",
+                   help="routed jobs try candidates of these families last (fallback only, not forbidden); same form")
     s.add_argument("--task", required=True); s.add_argument("--inputs", nargs="*", default=[])
     s.set_defaults(fn=cmd_delegate)
     s = sub.add_parser("reply"); s.add_argument("id"); s.add_argument("message")

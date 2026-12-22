@@ -179,6 +179,89 @@ class Units(unittest.TestCase):
         finally:
             routing.routing, routing.sibling_models = old
 
+    def test_family_flags_parse_to_families_and_reject_contradictions(self):
+        self.assertEqual(routing.parse_families(["claude", "implementer=gpt,architect=gemini"], ["gemini"]),
+                         {"prefer": {"*": ["anthropic"], "implementer": ["openai"], "architect": ["google"]},
+                          "avoid": {"*": ["google"]}})
+        self.assertEqual(routing.parse_families(None, None), {})
+        for prefer, avoid, why in ((["llama"], None, "unknown model family"), (["coder=claude"], None, "unknown role"),
+                                   (["claude"], ["anthropic"], "both preferred and avoided"),
+                                   (["reviewer=gpt"], ["reviewer=openai"], "for reviewer")):
+            with self.assertRaisesRegex(ValueError, why):
+                routing.parse_families(prefer, avoid)
+        self.assertEqual(routing.families_text({"prefer": {"*": ["anthropic"], "implementer": ["openai"]},
+                                                "avoid": {"*": ["google"]}}),
+                         "prefer anthropic, avoid google; implementer: prefer openai")
+
+    def test_a_roles_own_family_entry_overrides_the_task_wide_one(self):
+        f = {"prefer": {"*": ["anthropic"], "implementer": ["google"]}, "avoid": {"*": ["google"]}}
+        self.assertEqual(routing.family_pref({"role": "implementer", "families": f}), ({"google"}, set()))
+        self.assertEqual(routing.family_pref({"role": "explorer", "families": f}), ({"anthropic"}, {"google"}))
+        self.assertEqual(routing.family_pref({"role": "explorer", "families": {"prefer": "x", "avoid": {"*": 3}}}),
+                         (set(), set()))  # job.json is writable by agents: malformed means no preference
+
+    def _route_with(self, rules, job, running=()):
+        old = routing.routing, routing.sibling_models, routing.down_marks, routing.quota_low
+        bound = rules.pop("_bound", {})
+        routing.routing, routing.sibling_models = (lambda: rules), (lambda j, r, s: bound.get((r, s), set()))
+        routing.down_marks, routing.quota_low = dict, (lambda c: None)  # other tests leave marks and quota behind
+        try:
+            return routing.pick_route(job, {"name": "u", "repo": str(TMP)}, list(running))
+        finally:
+            routing.routing, routing.sibling_models, routing.down_marks, routing.quota_low = old
+
+    def test_preference_reorders_only_usable_candidates_and_keeps_the_rules(self):
+        c = lambda h, m: {"harness": h, "model": m}
+        impl = [c("agy", "gemini-4-neon-high"), c("claude-code", "claude-opus-5-5"), c("codex", "gpt-6.2-sol"),
+                c("opencode", "gemini-4-neon")]
+        rules = lambda **k: {"roles": {"implementer": {"main": impl}, "reviewer": {"second": [
+            c("agy", "gemini-4-hydrogen-xhigh"), c("claude-code", "claude-opus-5-5"), c("codex", "gpt-6.2-sol")]}},
+            "constraints": {"reviewer.second": {"other_family_than": "implementer.main"}}, **k}
+        job = lambda role, fam, slot="main", tried=(): {"id": "j", "project": "u", "role": role, "families": fam,
+                                                        "route": {"slot": slot, "tried": list(tried)}}
+        # prefer: Claude listed second runs first
+        j = job("implementer", {"prefer": {"*": ["anthropic"]}})
+        self.assertEqual(self._route_with(rules(), j), (impl[1], None))
+        self.assertEqual((j["route"]["by_preference"], j["route"]["preference_note"]), (True, None))
+        # stable partition: both Gemini candidates first, in routing.json order
+        j = job("implementer", {"prefer": {"*": ["google"]}}, tried=["agy/gemini-4-neon-high"])
+        self.assertEqual(self._route_with(rules(), j)[0], impl[3])
+        # avoid: last, still the fallback when nothing else is usable, and the result says so
+        j = job("implementer", {"avoid": {"*": ["google"]}})
+        self.assertEqual(self._route_with(rules(), j)[0], impl[1])
+        j = job("implementer", {"avoid": {"*": ["google"]}}, tried=["claude-code/claude-opus-5-5", "codex/gpt-6.2-sol"])
+        self.assertEqual(self._route_with(rules(), j)[0], impl[0])
+        self.assertIn("avoid google not honoured for implementer.main: claude-code/claude-opus-5-5 (tried)",
+                      j["route"]["preference_note"])
+        # per role: implementer=gpt overrides the task-wide claude
+        j = job("implementer", {"prefer": {"*": ["anthropic"], "implementer": ["openai"]}})
+        self.assertEqual(self._route_with(rules(), j)[0], impl[2])
+        # a constraint wins over the preference: no Claude reviewer for a Claude implementer, and it is named
+        j = job("reviewer", {"prefer": {"*": ["anthropic"]}}, "second")
+        r = rules(_bound={("implementer", "main"): {"claude-opus-5-5"}})
+        self.assertEqual(self._route_with(r, j)[0]["model"], "gemini-4-hydrogen-xhigh")
+        self.assertFalse(j["route"]["by_preference"])
+        self.assertEqual(j["route"]["preference_note"], "prefer anthropic not honoured for reviewer.second: "
+                         "claude-code/claude-opus-5-5 (same model family as implementer.main)")
+        # no preference: nothing recorded, the routing.json order holds
+        j = job("implementer", None)
+        self.assertEqual((self._route_with(rules(), j)[0], "by_preference" in j["route"]), (impl[0], False))
+        # after fallbacks used every candidate, no note of the earlier pick is left for the blocked result
+        j = job("implementer", {"prefer": {"*": ["anthropic"]}}, tried=[routing.ckey(x) for x in impl])
+        j["route"].update(by_preference=True, preference_note="old")
+        self.assertIn("no usable candidate", self._route_with(rules(), j)[1])
+        self.assertEqual(set(j["route"]), {"slot", "tried"})
+
+    def test_a_busy_harness_never_hands_the_job_to_an_avoided_family(self):
+        c = lambda h, m: {"harness": h, "model": m}
+        rules = {"when_busy": "next_subscription", "roles": {"implementer": {"main": [
+            c("claude-code", "claude-opus-5-5"), c("agy", "gemini-4-neon-high"), c("codex", "gpt-6.2-sol")]}}}
+        busy = [{"job": {"harness": "claude-code", "role": "implementer"}}]
+        job = lambda fam: {"id": "j", "project": "u", "role": "implementer", "families": fam, "route": {"slot": "main"}}
+        self.assertEqual(self._route_with(dict(rules), job(None), busy)[0]["harness"], "agy")
+        self.assertEqual(self._route_with(dict(rules), job({"avoid": {"*": ["google"]}}), busy)[0]["harness"], "codex")
+        self.assertEqual(self._route_with(dict(rules), job({"avoid": {"*": ["google", "openai"]}}), busy), (None, None))
+
     def test_allowed_quota_telemetry_is_not_a_quota_error(self):
         (self.d / "stdout.log").write_text(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
             "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.2}}) + "\n")

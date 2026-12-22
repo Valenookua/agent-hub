@@ -126,7 +126,7 @@ def since_ok(job, days):
 def new_row(rows, role, model):
     return rows.setdefault((role, model), {
         "role": role, "model": model, "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0,
-        "turns": 0, "fallbacks": 0, "seconds": 0, "tokens": 0, "cost_usd": 0.0,
+        "turns": 0, "fallbacks": 0, "by_preference": 0, "seconds": 0, "tokens": 0, "cost_usd": 0.0,
         "raised": {s: 0 for s in SEVERITIES}, "valid": 0, "rejected": 0, "deferred": 0, "unresolved": 0,
         "confirmed": 0, "against": {s: 0 for s in SEVERITIES}, "against_valid": 0})
 
@@ -155,6 +155,8 @@ def collect(projects, days=None):
             row[key] += 1
             row["turns"] += j.get("turn") or 0
             row["fallbacks"] += len((j.get("route") or {}).get("fallbacks") or [])
+            # the task's family preference picked this model over the one routing.json ranks first
+            row["by_preference"] += bool((j.get("route") or {}).get("by_preference"))
             for r in job_runs(d, j, status):  # each run on the harness/model it ran on (fallbacks ran elsewhere)
                 rr = new_row(rows, role, f"{r.get('harness')}/{r.get('model')}") if r.get("harness") else row
                 rr["seconds"] += r.get("seconds") or 0
@@ -199,12 +201,15 @@ def stats_text(rows, title):
     if not rows:
         return "no jobs"
     out = [f"# Role statistics — {title}", "",
-           "## Reliability and cost", "| Role | Harness/model | Jobs | Done | Blocked | Failed | Fallbacks | Avg turns | Agent time | Tokens | Cost |",
-           "|---|---|---|---|---|---|---|---|---|---|---|"]
+           "## Reliability and cost", "By preference = jobs routed here by the task's family preference (`--prefer` / "
+           "`--avoid`) instead of the first candidate in routing.json.", "",
+           "| Role | Harness/model | Jobs | Done | Blocked | Failed | Fallbacks | By preference | Avg turns | Agent time | Tokens | Cost |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         fin = r["jobs"] - r["running"]
         out.append(f"| {r['role']} | {r['model']} | {r['jobs']} | {pct(r['done'], fin)} | {pct(r['blocked'], fin)} "
-                   f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
+                   f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {r['by_preference'] or '—'} "
+                   f"| {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
                    f"| {fmt_tokens(r['tokens'])} | {'$%.2f' % r['cost_usd'] if r['cost_usd'] else '—'} |")
     finders = [r for r in rows if sum(r["raised"].values())]
     if finders:
