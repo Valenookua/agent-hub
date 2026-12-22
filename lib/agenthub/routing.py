@@ -219,11 +219,14 @@ def pick_route(job, cfg, running):
 
     if not (prefer or avoid):
         return choose(normal), None
-    chosen = choose(sorted(normal, key=rank), avoid)
+    ordered = sorted(normal, key=rank)
+    chosen = choose(ordered, avoid)
     if chosen:
+        why = {ckey(c): w for c, w in skipped}
+        if chosen != ordered[0]:
+            why.update((ckey(c), "metered fallback disabled") for c in ordered[1:] if c["harness"] in METERED)
         route.update(by_preference=chosen != choose(normal),
-                     preference_note=preference_note(job, chosen, listed, {ckey(c): w for c, w in skipped},
-                                                     prefer, avoid, rank))
+                     preference_note=preference_note(job, chosen, listed, why, prefer, avoid, rank))
     return chosen, None
 
 

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TMP = Path(tempfile.mkdtemp(prefix="agent-hub-units-")).resolve()
 os.environ["AGENT_HUB"] = str(TMP / "hub")
@@ -280,6 +281,19 @@ class Units(unittest.TestCase):
                        "route": {"slot": "main"}}
                 self.assertEqual(self._route_with(rules, job, running), (expected, None))
                 self.assertIs(job["route"]["by_preference"], changed)
+
+    def test_preference_note_identifies_metered_busy_fallback_exclusion(self):
+        claude = {"harness": "claude-code", "model": "claude-opus-5-5"}
+        metered = {"harness": "opencode", "model": "claude-sonnet-5-5"}
+        gpt = {"harness": "codex", "model": "gpt-6.2-sol"}
+        rules = {"when_busy": "next_subscription", "roles": {"implementer": {"main": [claude, metered, gpt]}}}
+        job = {"id": "j", "project": "u", "role": "implementer", "families": {"prefer": {"*": ["anthropic"]}},
+               "route": {"slot": "main"}}
+        running = [{"job": {"harness": "claude-code", "role": "implementer"}}]
+        with patch.object(routing, "METERED", {"opencode"}):
+            self.assertEqual(self._route_with(rules, job, running), (gpt, None))
+        self.assertIn("claude-code/claude-opus-5-5 (busy)", job["route"]["preference_note"])
+        self.assertIn("opencode/claude-sonnet-5-5 (metered fallback disabled)", job["route"]["preference_note"])
 
     def test_allowed_quota_telemetry_is_not_a_quota_error(self):
         (self.d / "stdout.log").write_text(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
