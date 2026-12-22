@@ -89,6 +89,8 @@ def run_record(d, job, status):
     return {"turn": job.get("turn"), "harness": job.get("harness"), "model": job.get("model"),
             "effort": job.get("effort"), "started": job.get("started"), "finished": t1,
             "seconds": _secs(job.get("started"), t1), "status": status,
+            # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
+            **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
             **run_usage(job.get("harness"), read(d / "stdout.log"))}
 
 

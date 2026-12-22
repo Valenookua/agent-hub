@@ -1038,6 +1038,9 @@ class ServerTest(unittest.TestCase):
         self.assertIn("SERVER: routed after harness failures", self.h.result(imp2))
         self.assertIn("prefer anthropic not honoured for implementer.main: claude-code/claude-opus-5-5 (tried)",
                       self.h.result(imp2))
+        rows = {(x["role"], x["model"]): x for x in json.loads(self.h.agent("stats", "--json").stdout)}
+        self.assertEqual((rows[("implementer", "claude-code/claude-opus-5-5")]["by_preference"],
+                          rows[("implementer", "codex/gpt-6.2-sol")]["by_preference"]), (2, 1))  # the failed try counts
 
     def test_orchestrator_pipeline_reaches_the_prompt(self):
         self.h.start()
