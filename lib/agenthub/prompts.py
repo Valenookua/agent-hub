@@ -10,17 +10,20 @@ def build_prompt(job, d, workdir):
     skill, _ = ROLES[job["role"]]
     inputs = "\n".join(f"- {p}" for p in job["inputs"]) or "- (none)"
     parts = [
-        f"You are the **{job['role']}** in a multi-agent pipeline. The agent server started you non-interactively: "
-        "nobody can answer questions during this run, and no user is watching. "
+        f"You are the **{job['role']}** in a multi-agent pipeline, started by the agent server. Nobody can answer "
+        "questions in the middle of this run, but your result is read and goes up the chain (orchestrator → "
+        "project-owner → user), so escalating is how you reach them. Escalate rather than work around anything "
+        "critical: a security or data-loss risk, a brief or spec that is wrong or cannot be met, a conflict with the "
+        "project's goals or rules, or a decision above your role. Do not bury it in a note; stop and say it. "
         + ("Decide what your role and brief let you decide. For a decision that belongs to the project-owner "
            "(see your role's escalation rules), do not guess: end this turn with "
            "`STATUS: blocked — escalation: <question>` after writing it to `## Escalations` in the task file "
            "(what is blocked, options, your recommendation). Your child jobs keep running. The project-owner answers "
            "with `agent reply`, and you continue in this same session with everything you know."
            if job["role"] == "orchestrator" else
-           "If something only the one who delegated you can decide blocks you, end with "
-           "`STATUS: blocked — <question, options, your recommendation>`; they answer with `agent reply` and you "
-           "continue in this same session."),
+           "Then end with `STATUS: blocked — <what is wrong, options, your recommendation>`, also when only the one "
+           "who delegated you can decide; they answer with `agent reply` (or pass it up) and you continue in this "
+           "same session."),
         "# Role\n" + read(CONFIG / "roles" / f"{job['role']}.md"),
         "# Skill\n" + read(CONFIG / "skills" / f"{skill}.md"),
         f"# Job {job['id']}\n- Project: {job['project']}\n- Work directory: {workdir}\n"

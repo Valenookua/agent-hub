@@ -176,8 +176,11 @@ def pipeline_problems(project, root):
                 and len(models) < LARGE_CHANGE_REVIEWERS:
             out.append(f"{w['role']} {w['id']} on {w['branch']} is a large change ({size[0]} files, {size[1]} lines) "
                        f"reviewed by {len(models)} model(s); use review:triple (at least {LARGE_CHANGE_REVIEWERS})")
-        elif all(family(r.get("model")) == family(w.get("model")) for r in later):
-            out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed only by its own model family ({family(w.get('model'))})")
+        foreign = {r.get("model") for r in later if family(r.get("model")) != family(w.get("model"))}
+        if len(foreign) < MIN_FOREIGN_REVIEWERS:
+            out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed by {len(foreign)} model(s) of another family "
+                       f"than its own ({family(w.get('model'))}); at least {MIN_FOREIGN_REVIEWERS} are required")
+            continue
     return out
 
 

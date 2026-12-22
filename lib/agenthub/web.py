@@ -65,7 +65,7 @@ def task_pipeline(project, name, text):
     for m in re.finditer(r"^[*_\s-]*(Pipeline|Track)[*_]*:[*_]*\s*`?([^`\n]+?)`?\s*(?:[—-]\s.*)?$", text, re.M | re.I):
         try:
             lines.append(parse_pipeline(m.group(2).strip().strip("*_").split()[0] if m.group(1).lower() == "track"
-                                        else m.group(2).strip().strip("*_"))[0])
+                                        else m.group(2).strip().strip("*_"), legacy=True)[0])
         except ValueError:
             continue
     if not first and lines:

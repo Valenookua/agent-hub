@@ -30,6 +30,12 @@ class Units(unittest.TestCase):
         self.assertEqual(pipeline.parse_pipeline("implement > review > fix:2 > review > fix:1")[0],
                          "implement:pair > review:pair > fix:2 > review:pair > fix:1")
 
+    def test_a_single_reviewer_is_not_enough(self):
+        with self.assertRaisesRegex(ValueError, "review:single"):
+            pipeline.parse_pipeline("implement > review:single")
+        self.assertEqual(pipeline.parse_pipeline("implement > review:single", legacy=True)[0],
+                         "implement:pair > review:single")  # old task files still show
+
     def test_turns_are_read_in_numeric_order(self):
         h = self.d / "history"
         h.mkdir()

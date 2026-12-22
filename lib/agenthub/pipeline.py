@@ -2,7 +2,8 @@
 
 Syntax: blocks joined by `>`, each `name` or `name:arg`, e.g. `explore:2 > design:pair > implement:pair > review:pair > fix:2`.
 Presets (the former tracks) are names for common pipelines. Rules every pipeline keeps (also when forced):
-  - implement and research are each followed by a review block (the reviewer pair covers another model family);
+  - implement and research are each followed by a review block: at least two reviewers of another model family
+    than the writer (both reviewer.main and reviewer.second are routed that way);
   - at most MAX_FIX fix rounds, at most MAX_EXPLORE explorers; no empty pipeline;
   - a large change (LARGE_CHANGE_*) is reviewed by at least 3 different models (checked on the result).
 """
@@ -14,24 +15,26 @@ BLOCKS = {  # name: (allowed args, default arg, short meaning)
     "design": (("single", "pair"), "pair", "architect (pair: + helper)"),
     "research": (("single", "pair"), "pair", "researcher writes the document (pair: + helper)"),
     "implement": (("single", "pair"), "pair", "implementer on the branch (pair: + helper)"),
-    "review": (("single", "pair", "triple"), "pair", "reviewers (pair: main + second, triple: + third)"),
+    "review": (("pair", "triple"), "pair", "reviewers (pair: main + second, triple: + third); at least 2 of another family than the writer"),
     "fix": (tuple(range(0, 4)), 2, "at most N fix rounds after review"),
     "verify": ((None,), None, "run the project's checks / a manual checklist on the result"),
 }
 MAX_FIX, MAX_EXPLORE = 3, 4
+MIN_FOREIGN_REVIEWERS = 2  # reviewers of another model family than the writer, checked on the result
 # a large change gets at least 3 reviewers (different models find different problems); the server checks it
 LARGE_CHANGE_LINES, LARGE_CHANGE_FILES, LARGE_CHANGE_REVIEWERS = 400, 15, 3
 PRESETS = {
-    "light": "implement:single > review:single > fix:1",
+    "light": "implement:single > review:pair > fix:1",
     "standard": "explore:1 > design:single > implement:pair > review:pair > fix:2",
     "heavy": "spec > explore:2 > design:pair > implement:pair > review:triple > fix:2",
-    "research": "research:pair > review:single > fix:1",
+    "research": "research:pair > review:pair > fix:1",
 }
 ORDER_HINT = ["spec", "explore", "design", "research", "implement", "review", "fix", "verify"]
 
 
-def parse_pipeline(text):
-    """(normalized string, preset name or None) or raises ValueError with a readable reason."""
+def parse_pipeline(text, legacy=False):
+    """(normalized string, preset name or None) or raises ValueError with a readable reason.
+    legacy: also accept review:single, which older task files name (for showing them, never for new runs)."""
     t = (text or "").strip()
     if not t:
         raise ValueError("empty pipeline")
@@ -50,7 +53,7 @@ def parse_pipeline(text):
             blocks.append(name)
             continue
         val = default if not arg else (int(arg) if arg.isdigit() else arg.strip().lower())
-        if val not in allowed:
+        if val not in allowed and not (legacy and name == "review" and val == "single"):
             raise ValueError(f"{name}:{arg} — allowed: {', '.join(map(str, allowed))}")
         blocks.append(f"{name}:{val}")
     names = [b.split(":")[0] for b in blocks]

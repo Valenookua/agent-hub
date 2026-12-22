@@ -99,6 +99,7 @@
     }
   },
   "constraints": {
+    "reviewer.main": {"other_family_than": ["implementer.main", "researcher.main"]},
     "reviewer.second": {"other_family_than": ["implementer.main", "researcher.main"], "not_same_model_as": "reviewer.main"},
     "reviewer.third": {"not_same_model_as": ["reviewer.main", "reviewer.second"]},
     "architect.helper": {"other_family_than": "architect.main"},

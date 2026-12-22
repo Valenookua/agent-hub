@@ -780,7 +780,7 @@ class ServerTest(unittest.TestCase):
         o3 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--pipeline", "explore:2>design:pair > implement > review:triple > fix:3")
         self.h.wait(o, o2, o3)
         p1, p2, p3 = ((self.h.job_dir(i) / "prompt.md").read_text() for i in (o, o2, o3))
-        self.assertIn("`implement:single > review:single > fix:1` — forced by the project-owner", p1)
+        self.assertIn("`implement:single > review:pair > fix:1` — forced by the project-owner", p1)
         self.assertIn("compose one for this task from the blocks", p2)
         self.assertIn("`explore:2 > design:pair > implement:pair > review:triple > fix:3` — forced", p3)
         self.assertIn("## Pipelines", p1)
@@ -806,15 +806,23 @@ class ServerTest(unittest.TestCase):
         self.h.wait(imp, rs)
         rv = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "docs/b", "--harness", "agy",
                           "--model", "gemini-4-hydrogen-xhigh", "--task", "x", env=env).stdout.strip()
+        one = self.h.agent("delegate", "implementer", "--repo", self.h.repo, "--branch", "feat/c", "--harness", "agy",
+                           "--model", "gemini-4-neon-high", "--task", "x", env=env).stdout.strip()
+        self.h.wait(one)
+        solo = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "feat/c", "--harness", "codex",
+                            "--model", "gpt-6.2-sol", "--task", "x", env=env).stdout.strip()  # one foreign reviewer
+        self.h.wait(solo)
         bad = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "feat/a", "--harness", "codex",
                            "--model", "m", "--task", "FAILME", env=env).stdout.strip()  # a failed review does not count
         self.h.wait(rv, bad)
         self.h.wait(o, timeout=90)
         res = self.h.result(o)
         self.assertEqual(self.h.status(bad), "failed")
+        self.assertIn(f"implementer {one} on feat/c was reviewed by 1 model(s) of another family", res)
         self.assertIn(f"SERVER: pipeline rule: implementer {imp} on feat/a has no successful review after its last turn",
                       res)
-        self.assertIn(f"researcher {rs} on docs/b was reviewed only by its own model family (google)", res)
+        self.assertIn(f"researcher {rs} on docs/b was reviewed by 0 model(s) of another family than its own (google); "
+                      "at least 2 are required", res)
 
     def test_large_change_needs_three_reviewers(self):
         self.h.register()
@@ -983,7 +991,7 @@ class ServerTest(unittest.TestCase):
         (tasks / "2026-12-19-b.md").write_text("# B\n")
         (tasks / "2026-12-19-c.md").write_text("# C\n")
         (tasks / "2026-12-19-d.md").write_text("# D\n## Brief\nx\n### Pipeline\nPipeline: `research:single > review:single` — a"
-                                               " short calculation\nPipeline: research:pair > review:single > fix:1 — numbers disagree\n")
+                                               " short calculation\nPipeline: research:pair > review:pair > fix:1 — numbers disagree\n")
         self.h.start()
         o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--track", "heavy", "--inputs", tasks / "2026-12-19-c.md")
         self.h.wait(o)
