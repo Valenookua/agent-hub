@@ -204,17 +204,25 @@ def pick_route(job, cfg, running):
     # routing.json order inside each group): preferred first, avoided last
     prefer, avoid = family_pref(job)
     rank = lambda c: 0 if family(c["model"]) in prefer else 2 if family(c["model"]) in avoid else 1
-    normal = usable[0][0]
-    usable.sort(key=lambda x: rank(x[0]))
-    first, chosen = usable[0][0], None
-    if job["role"] == "orchestrator" or not busy(first["harness"]):
-        chosen = first
-    elif (routing().get("when_busy") or "wait") == "next_subscription":  # never onto an avoided family
-        chosen = next((c for c, _ in usable[1:] if c["harness"] not in METERED and not busy(c["harness"])
-                       and (rank(c) < 2 or rank(first) == 2)), None)
-    if chosen and (prefer or avoid):
-        route.update(by_preference=rank(chosen) != rank(normal),
-                     preference_note=preference_note(job, chosen, listed, dict((ckey(c), w) for c, w in skipped),
+    normal = [c for c, _ in usable]
+    when_busy = routing().get("when_busy")
+
+    def choose(ordered, avoided=()):
+        first = ordered[0]
+        if job["role"] == "orchestrator" or not busy(first["harness"]):
+            return first
+        if when_busy == "next_subscription":
+            may_use_avoided = family(first["model"]) in avoided
+            return next((c for c in ordered[1:] if c["harness"] not in METERED and not busy(c["harness"])
+                         and (may_use_avoided or family(c["model"]) not in avoided)), None)
+        return None
+
+    if not (prefer or avoid):
+        return choose(normal), None
+    chosen = choose(sorted(normal, key=rank), avoid)
+    if chosen:
+        route.update(by_preference=chosen != choose(normal),
+                     preference_note=preference_note(job, chosen, listed, {ckey(c): w for c, w in skipped},
                                                      prefer, avoid, rank))
     return chosen, None
 

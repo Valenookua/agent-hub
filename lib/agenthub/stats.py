@@ -155,7 +155,7 @@ def collect(projects, days=None):
             row[key] += 1
             row["turns"] += j.get("turn") or 0
             row["fallbacks"] += len((j.get("route") or {}).get("fallbacks") or [])
-            # the task's family preference picked this model over the one routing.json ranks first
+            # the task's family preference changed the candidate the scheduler would have started
             row["by_preference"] += bool((j.get("route") or {}).get("by_preference"))
             for r in job_runs(d, j, status):  # each run on the harness/model it ran on (fallbacks ran elsewhere)
                 rr = new_row(rows, role, f"{r.get('harness')}/{r.get('model')}") if r.get("harness") else row
@@ -201,8 +201,8 @@ def stats_text(rows, title):
     if not rows:
         return "no jobs"
     out = [f"# Role statistics — {title}", "",
-           "## Reliability and cost", "By preference = jobs routed here by the task's family preference (`--prefer` / "
-           "`--avoid`) instead of the first candidate in routing.json.", "",
+           "## Reliability and cost", "By preference counts jobs whose family preference changed which candidate "
+           "started under the same routing rules and runner availability.", "",
            "| Role | Harness/model | Jobs | Done | Blocked | Failed | Fallbacks | By preference | Avg turns | Agent time | Tokens | Cost |",
            "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:

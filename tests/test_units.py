@@ -262,6 +262,25 @@ class Units(unittest.TestCase):
         self.assertEqual(self._route_with(dict(rules), job({"avoid": {"*": ["google"]}}), busy)[0]["harness"], "codex")
         self.assertEqual(self._route_with(dict(rules), job({"avoid": {"*": ["google", "openai"]}}), busy), (None, None))
 
+    def test_by_preference_tracks_changes_to_busy_routing(self):
+        claude = {"harness": "claude-code", "model": "claude-opus-5-5"}
+        gemini = {"harness": "agy", "model": "gemini-4-neon-high"}
+        gpt = {"harness": "codex", "model": "gpt-6.2-sol"}
+        running = [{"job": {"harness": "claude-code", "role": "implementer"}}]
+        for when_busy, flags, expected, changed in (
+            ("next_subscription", {"prefer": ["gemini"]}, gemini, False),
+            ("next_subscription", {"avoid": ["gemini"]}, gpt, True),
+            ("next_subscription", {"prefer": ["claude"]}, gemini, False),
+            ("wait", {"prefer": ["gemini"]}, gemini, True),
+        ):
+            with self.subTest(when_busy=when_busy, flags=flags):
+                rules = {"when_busy": when_busy, "roles": {"implementer": {"main": [claude, gemini, gpt]}}}
+                families = routing.parse_families(flags.get("prefer"), flags.get("avoid"))
+                job = {"id": "j", "project": "u", "role": "implementer", "families": families,
+                       "route": {"slot": "main"}}
+                self.assertEqual(self._route_with(rules, job, running), (expected, None))
+                self.assertIs(job["route"]["by_preference"], changed)
+
     def test_allowed_quota_telemetry_is_not_a_quota_error(self):
         (self.d / "stdout.log").write_text(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
             "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.2}}) + "\n")
