@@ -161,6 +161,118 @@ class Units(unittest.TestCase):
         self.assertEqual((rows["claude-code/c"]["tokens"], rows["claude-code/c"]["jobs"]), (100, 0))
         self.assertEqual((rows["agy/g"]["tokens"], rows["agy/g"]["jobs"]), (7, 1))
 
+    def test_runs_record_the_models_the_harness_reported(self):
+        ev = lambda *es: "\n".join(json.dumps(e) for e in es)
+        agy = usage.run_usage("agy", ev({"event": "init", "init": {"model": "gemini-4-neon-high"}},
+                                        {"event": "result", "result": {"usage": {"input_tokens": 20, "output_tokens": 3,
+                                                                                 "cache_read_tokens": 500}}}))
+        self.assertEqual(agy["models"], [{"model": "gemini-4-neon-high", "input": 20, "cached": 500, "output": 3,
+                                          "cost_usd": 0.0}])
+        step = lambda cost, **k: {"type": "step_finish", "part": {"type": "step-finish", "cost": cost, **k, "tokens": {
+            "input": 10, "output": 2, "reasoning": 1, "cache": {"read": 100}}}}
+        oc = usage.run_usage("opencode", ev(step(0.1, modelID="grok-4.7", providerID="github-copilot"),
+                                            step(0.2, modelID="x-ai/grok-4.7", providerID="openrouter"), step(0.3)))
+        self.assertEqual(((oc["input"], oc["cost_usd"]), [(m["model"], m["output"], m["cost_usd"]) for m in oc["models"]]),
+                         ((30, 0.6), [("github-copilot/grok-4.7", 3, 0.1), ("openrouter/x-ai/grok-4.7", 3, 0.2),
+                                      (None, 3, 0.3)]))
+        cc = usage.run_usage("claude-code", ev({"type": "result", "total_cost_usd": 1.02, "usage": {
+            "input_tokens": 10, "cache_creation_input_tokens": 990, "cache_read_input_tokens": 9000, "output_tokens": 400},
+            "modelUsage": {"claude-opus-5-5": {"inputTokens": 9, "cacheCreationInputTokens": 891, "cacheReadInputTokens": 9000,
+                                               "outputTokens": 300, "costUSD": 1.0},
+                           "claude-haiku-4-5-20251001": {"inputTokens": 1, "cacheCreationInputTokens": 99,
+                                                         "outputTokens": 100, "costUSD": 0.02}}}))
+        self.assertEqual([(m["model"], m["input"], m["output"]) for m in cc["models"]],
+                         [("claude-opus-5-5", 900, 300), ("claude-haiku-4-5-20251001", 100, 100)])
+        self.assertNotIn("models", usage.run_usage("codex", ev({"type": "turn.completed", "usage": {"input_tokens": 5}})))
+        self.assertNotIn("models", usage.run_usage("opencode", ev(step(0.1))))  # no step named a model
+
+    def test_a_run_split_over_models_keeps_its_totals(self):
+        r = {"harness": "claude-code", "model": "claude-opus-5-5", "seconds": 101, "input": 1000, "cached": 9000,
+             "output": 400, "cost_usd": 1.0201, "models": [
+                 {"model": "claude-opus-5-5", "input": 900, "cached": 9000, "output": 300, "cost_usd": 1.0},
+                 {"model": "claude-haiku-4-5-20251001", "input": 100, "cached": 0, "output": 100, "cost_usd": 0.02},
+                 {"model": "claude-opus-5-5#high", "input": 0, "cached": 0, "output": 0, "cost_usd": 0.0}]}
+        parts = dict(usage.run_parts(r))
+        opus, haiku = parts[("claude-code", "anthropic", "claude-opus-5.5")], parts[("claude-code", "anthropic", "claude-haiku-4.5")]
+        self.assertEqual(len(parts), 2)  # effort variants of one model are one part
+        self.assertEqual((opus["seconds"], haiku["seconds"]), (76, 25))  # by output tokens, adding up to 101
+        self.assertEqual((opus["input"], opus["output"], haiku["cached"]), (900, 300, 0))
+        self.assertEqual(round(opus["cost_usd"] + haiku["cost_usd"], 4), 1.0201)
+        self.assertEqual(opus["ids"], ["claude-opus-5-5", "claude-opus-5-5#high"])
+        # older records: no models, or not even a model — the run's, else the job's routed model
+        self.assertEqual([k for k, _ in usage.run_parts({"harness": "codex", "seconds": 3}, {"model": "gpt-6-luna"})],
+                         [("codex", "openai", "gpt-6-luna")])
+
+    def _per_model_task(self, P):
+        """One task: two models through opencode, Neon through agy and through opencode, a claude-code run that used
+        two models, a run record without its model and a job from before accounting."""
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "t.md").write_text("# t\n")
+        run = lambda h, m, s, i, c, o, cost=0.0, **k: {
+            "turn": 1, "harness": h, "model": m, "started": "2026-12-22T10:00:00", "finished": "2026-12-22T10:10:00",
+            "seconds": s, "status": "done", "input": i, "cached": c, "output": o, "cost_usd": cost, **k}
+        job = lambda i, role, h, m, runs, **k: self._job_dir(P, i, {
+            "id": i, "project": P, "role": role, "harness": h, "model": m, "created": "2026-12-22T10:00:00",
+            "started": "2026-12-22T10:00:00", "turn": len(runs) or 1, "runs": runs, **k}, "done")
+        job("o", "orchestrator", "codex", "gpt-6.3-astra", [run("codex", "gpt-6.3-astra", 30, 100, 1000, 5)],
+            inputs=[str(tasks / "t.md")])
+        job("r1", "reviewer", "opencode", "grok-4.7", [run("opencode", "grok-4.7", 100, 1000, 5000, 200, 0.5)],
+            parent="o")
+        mai2 = run("opencode", None, 40, 200, 0, 20, 0.1, turn=2)
+        del mai2["model"]  # a record without its model
+        job("r2", "reviewer", "opencode", "mai-code-2", [run("opencode", "mai-code-2", 60, 500, 1000, 100, 0.25), mai2],
+            parent="o", route={"slot": "second"})
+        job("e1", "explorer", "agy", "gemini-4-neon-high", [run("agy", "gemini-4-neon-high", 50, 2000, 50000, 300, models=[
+            {"model": "gemini-4-neon-high", "input": 2000, "cached": 50000, "output": 300, "cost_usd": 0.0}])], parent="o")
+        job("e2", "explorer", "opencode", "gemini-4-neon", [run("opencode", "gemini-4-neon", 20, 300, 3000, 30, 0.05)],
+            parent="o")
+        job("i1", "implementer", "claude-code", "claude-opus-5-5", [run("claude-code", "claude-opus-5-5", 101, 1000, 9000,
+            400, 1.02, models=[{"model": "claude-opus-5-5", "input": 900, "cached": 9000, "output": 300, "cost_usd": 1.0},
+                               {"model": "claude-haiku-4-5-20251001", "input": 100, "cached": 0, "output": 100,
+                                "cost_usd": 0.02}])], parent="o", branch="feat/x")
+        job("old", "explorer", "codex", "gpt-6-luna", [], parent="o", finished="2026-12-22T10:01:40")
+        return tasks / "t.md"
+
+    def test_usage_per_model_adds_up_to_each_provider(self):
+        from unittest import mock
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            self._per_model_task("pm")
+            s = usage.summarize(usage.task_jobs("pm", root="o"))
+            text = usage.usage_text(s)
+        rows = {m["label"]: m for m in s["by_model"]}
+        prov = {p["harness"]: p for p in s["by_provider"]}
+        # two models through opencode: two rows with their own time and cost, adding up to the provider
+        grok, mai = rows["opencode/grok-4.7"], rows["opencode/mai-code-2"]
+        self.assertEqual((grok["seconds"], grok["billed_usd"], mai["seconds"], mai["billed_usd"], mai["runs"]),
+                         (100, 0.5, 100, 0.35, 2))
+        for h, p in prov.items():
+            mine = [m for m in s["by_model"] if m["harness"] == h]
+            self.assertEqual((sum(m["seconds"] for m in mine), round(sum(m["cost_usd"] for m in mine), 4),
+                              sum(m["tokens"] for m in mine)),
+                             (p["seconds"], p["cost_usd"], p["input"] + p["cached"] + p["output"]), h)
+        # the same model through two harnesses: two rows
+        self.assertEqual((rows["agy/gemini-4-neon"]["seconds"], rows["agy/gemini-4-neon"]["ids"],
+                          rows["opencode/gemini-4-neon"]["seconds"]), (50, ["gemini-4-neon-high"], 20))
+        self.assertEqual((rows["agy/gemini-4-neon"]["provider"], rows["opencode/gemini-4-neon"]["provider"]),
+                         ("google", "github-copilot"))
+        # a claude-code run that used two models; an old job counts to its routed model
+        self.assertEqual((rows["claude-code/claude-opus-5.5"]["seconds"], rows["claude-code/claude-haiku-4.5"]["plan_usd"]),
+                         (76, 0.02))
+        self.assertEqual(rows["codex/gpt-6-luna"]["seconds"], 100)
+        t = s["totals"]
+        self.assertEqual((sum(m["seconds"] for m in s["by_model"]), sum(m["tokens"] for m in s["by_model"]),
+                          round(sum(m["billed_usd"] for m in s["by_model"]), 4),
+                          round(sum(m["plan_usd"] for m in s["by_model"]), 4)),
+                         (t["agent_seconds"], t["tokens"], t["billed_usd"], t["plan_usd"]))
+        self.assertEqual((t["billed_usd"], t["plan_usd"]), (0.9, 1.02))
+        self.assertIn("| opencode | github-copilot | grok-4.7 | 1 | 1m40s | 6K | $0.50 | — |", text)
+        self.assertIn("| agy | google | gemini-4-neon (gemini-4-neon-high) | 1 |", text)
+        self.assertIn("| claude-code | anthropic | claude-haiku-4.5 (claude-haiku-4-5-20251001) | 1 | 25s |", text)
+        self.assertIn(usage.TIME_SPLIT_NOTE, text)
+        self.assertIn("| reviewer | opencode/mai-code-2 | 2 | 1m40s |", text)
+
     def test_pair_families_hold_whichever_half_is_routed_first(self):
         rules = {"constraints": {"architect.helper": {"other_family_than": "architect.main"},
                                  "reviewer.second": {"other_family_than": "implementer.main"}}}
