@@ -435,29 +435,37 @@ def cmd_ui(a):
     import urllib.parse
     import urllib.request
     base = f"http://127.0.0.1:{a.port}/"
-    url = base
     if a.preview is not None:
         if not valid_branch(a.preview):
             sys.exit(f"invalid branch name: {a.preview}")
         url = base + "preview/" + urllib.parse.quote(a.preview, safe="/") + "/"
+        try:
+            with urllib.request.urlopen(base + "api/jobs", timeout=2):
+                pass
+        except OSError as e:
+            sys.exit(f"live UI server not reachable at {base} ({e}); start it first")
+        try:
+            with urllib.request.urlopen(url, timeout=10):
+                pass
+        except urllib.error.HTTPError as e:
+            e.close()
+            sys.exit(f"preview unavailable for branch {a.preview} (HTTP {e.code})")
+        except OSError as e:
+            sys.exit(f"preview check failed for branch {a.preview}: {e}")
+        print(url)
+        if not a.no_open:
+            subprocess.run(["open", url])
+        return
+    url = base
     try:
-        with urllib.request.urlopen(base + "api/jobs", timeout=2):
+        with urllib.request.urlopen(url + "api/jobs", timeout=2):
             pass
-        if a.preview is not None:
-            try:
-                with urllib.request.urlopen(url, timeout=2):
-                    pass
-            except urllib.error.HTTPError as e:
-                e.close()
-                sys.exit(f"preview unavailable for branch {a.preview} (HTTP {e.code})")
         print(url)
         if not a.no_open:
             subprocess.run(["open", url])
         return
     except OSError:
         pass
-    if a.preview is not None and preview_ui(a.preview) is None:
-        sys.exit(f"preview unavailable for branch {a.preview}")
     print(f"{url}  (server UI not reachable; serving from this process, Ctrl-C to stop)")
     srv = start_ui(a.port)
     if not srv:

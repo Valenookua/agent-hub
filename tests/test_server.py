@@ -213,7 +213,11 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("BRANCH_PREVIEW_MARKER", live_html)
         self.assertNotIn("preview-banner", live_html)
 
+        want_csp = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
         with get("/preview/feat/ui-preview-test/") as resp:
+            self.assertEqual(resp.headers.get("Content-Security-Policy"), want_csp)
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
             pv_html = resp.read().decode()
         self.assertIn("BRANCH_PREVIEW_MARKER", pv_html)
         self.assertIn(f"preview feat/ui-preview-test@{branch_sha[:7]}", pv_html)
@@ -227,11 +231,21 @@ class ServerTest(unittest.TestCase):
         self.assertNotEqual(self.h.agent("ui", "--port", port, "--preview=../x", "--no-open", check=False).returncode, 0)
 
         for bad in ("/preview/..", "/preview/-x/", "/preview/refs/tags/v1/", "/preview/v1/",
-                    "/preview/origin/remote-only/", "/preview/HEAD/", "/preview/no-such-branch/"):
+                    "/preview/origin/remote-only/", "/preview/HEAD/", "/preview/no-such-branch/",
+                    "/preview/FEAT/UI-PREVIEW-TEST/", "/preview/feat/ui-preview-test;not-a-branch"):
             with self.subTest(bad=bad), self.assertRaises(urllib.error.HTTPError) as e:
                 get(bad)
+            self.assertEqual(e.exception.headers.get("Content-Security-Policy"), want_csp)
+            self.assertEqual(e.exception.headers.get("X-Content-Type-Options"), "nosniff")
             e.exception.close()
             self.assertEqual(e.exception.code, 404)
+
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            get("/preview/feat/ui-preview-test/", Host="evil.example")
+        self.assertEqual(e.exception.headers.get("Content-Security-Policy"), want_csp)
+        self.assertEqual(e.exception.headers.get("X-Content-Type-Options"), "nosniff")
+        e.exception.close()
+        self.assertEqual(e.exception.code, 403)
 
         self.assertEqual(snap(ui_repo), repo_before)
         self.assertEqual(snap(self.h.hub), hub_before)

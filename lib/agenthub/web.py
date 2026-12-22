@@ -116,20 +116,27 @@ def all_jobs():
                   key=lambda r: r["id"], reverse=True)
 
 
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+_BAD_BRANCH_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 _HEX_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _BODY_RE = re.compile(r"<body\b[^>]*>", re.I)
-_GIT_RO_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-_GIT_RO_FLAGS = ("--no-optional-locks", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false")
+_DEFAULT_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+_PREVIEW_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+)
+_GIT_RO_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
+               "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+_GIT_RO_FLAGS = ("--no-optional-locks", "--no-replace-objects", "-c", "protocol.allow=never",
+                 "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false")
 
 
 def valid_branch(name):
     """True only for local branch names — never options, traversals, or refs outside refs/heads."""
-    if not isinstance(name, str) or not (1 <= len(name) <= 255):
+    if not isinstance(name, str) or not (1 <= len(name.encode("utf-8")) <= 255):
         return False
     if name in ("HEAD", "@") or name.startswith(("refs/", "-")) or ".." in name or "@{" in name:
         return False
-    if not _BRANCH_RE.fullmatch(name):
+    if _BAD_BRANCH_RE.search(name) or any(c.isspace() or not c.isprintable() for c in name):
         return False
     return all(part and not part.startswith(".") and not part.endswith((".", ".lock")) for part in name.split("/"))
 
@@ -139,7 +146,7 @@ _GIT_STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"
 
 
 def _git_ro(repo, *args, text=True, timeout=5):
-    """Bounded read-only git plumbing call: no lazy fetch, no optional locks, no background daemons."""
+    """Bounded read-only git plumbing call: no network, no lazy fetch, no replace refs, no locks/daemons."""
     env = {k: v for k, v in os.environ.items() if k not in _GIT_STRIP_ENV}
     env.update(_GIT_RO_ENV)
     try:
@@ -151,12 +158,30 @@ def _git_ro(repo, *args, text=True, timeout=5):
         return None
 
 
+def _is_partial_clone(repo):
+    """True (fail closed) if repo uses a promisor remote / partial clone or config cannot be read."""
+    packs = repo / ".git" / "objects" / "pack"
+    if (repo / ".git").is_dir() and packs.is_dir() and any(packs.glob("*.promisor")):
+        return True
+    r = _git_ro(repo, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$")
+    if r is None or r.returncode not in (0, 1):
+        return True
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            k, _, v = line.partition(" ")
+            if not k.endswith(".promisor") or v.strip().lower() not in ("false", "no", "0", "off"):
+                return True
+    return False
+
+
 def inject_preview_banner(page, branch, short_sha):
     label = f"preview {html.escape(branch, quote=True)}@{html.escape(short_sha, quote=True)}"
     banner = (
-        '<div id="preview-banner" style="background:#b7791f;color:#fff;padding:4px 16px;'
+        '<div id="preview-banner" style="position:fixed;bottom:8px;right:8px;z-index:9999;'
+        'background:#b7791f;color:#fff;padding:4px 10px;border-radius:6px;'
+        'box-shadow:0 2px 8px rgba(0,0,0,.25);'
         'font:600 12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;'
-        'display:flex;align-items:center;justify-content:space-between;gap:12px">'
+        'display:flex;align-items:center;gap:10px">'
         f'<span>{label}</span><a href="/" style="color:#fff;text-decoration:underline">live UI</a></div>'
     )
     out, n = _BODY_RE.subn(lambda m: m.group(0) + banner, page, count=1)
@@ -164,23 +189,24 @@ def inject_preview_banner(page, branch, short_sha):
 
 
 def preview_ui(branch, repo=None):
-    """Read bin/ui.html straight from a local branch in git, with the preview banner, or None."""
+    """Read bin/ui.html straight from an exact local branch in git, with the preview banner, or None."""
     if not valid_branch(branch):
         return None
     repo = Path(repo) if repo is not None else UI_REPO
-    if not (repo / ".git").exists():
+    if not (repo / ".git").exists() or _is_partial_clone(repo):
         return None
     ref = f"refs/heads/{branch}"
-    r = _git_ro(repo, "show-ref", "--verify", "--end-of-options", ref)
+    r = _git_ro(repo, "for-each-ref", "--format=%(objectname) %(refname)", "--end-of-options", "refs/heads")
     if not r or r.returncode != 0:
         return None
-    lines = r.stdout.strip().splitlines()
-    if len(lines) != 1:
+    commit = None
+    for line in r.stdout.splitlines():
+        oid, sep, name = line.partition(" ")
+        if sep and name == ref and _HEX_RE.fullmatch(oid):
+            commit = oid
+            break
+    if not commit:
         return None
-    parts = lines[0].split(" ", 1)
-    if len(parts) != 2 or parts[1] != ref or not _HEX_RE.fullmatch(parts[0]):
-        return None
-    commit = parts[0]
     ls = _git_ro(repo, "ls-tree", "--end-of-options", commit, "--", "bin/ui.html")
     if not ls or ls.returncode != 0:
         return None
@@ -213,12 +239,14 @@ def make_ui_handler(port, repo=None):
 
         def send(self, code, body, ctype):
             data = body.encode() if isinstance(body, str) else body
+            raw_path = getattr(self, "path", "").split("?", 1)[0]
+            csp = _PREVIEW_CSP if raw_path == "/preview" or raw_path.startswith("/preview/") else _DEFAULT_CSP
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+            self.send_header("Content-Security-Policy", csp)
             self.end_headers()
             self.wfile.write(data)
 
@@ -252,13 +280,14 @@ def make_ui_handler(port, repo=None):
         def do_GET(self):
             if self.headers.get("Host") not in hosts:  # blocks DNS rebinding from web pages
                 return self.send(403, "forbidden", "text/plain")
-            u = urllib.parse.urlparse(self.path)
+            raw_path = self.path.split("?", 1)[0]
+            u = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(u.query))
             try:
                 if u.path == "/":
                     return self.send(200, read(UI_FILE) or "ui.html missing", "text/html; charset=utf-8")
-                if u.path.startswith("/preview/"):
-                    raw = u.path[len("/preview/"):]
+                if raw_path.startswith("/preview/"):
+                    raw = raw_path[len("/preview/"):]
                     if raw.endswith("/"):
                         raw = raw[:-1]
                     try:

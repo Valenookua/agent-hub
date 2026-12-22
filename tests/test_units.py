@@ -286,6 +286,9 @@ class Units(unittest.TestCase):
         (repo / "bin" / "ui.html").symlink_to("/etc/passwd")
         g("add", "-A")
         g("commit", "-qm", "symlink ui")
+        # valid git branch names with UTF-8 and `#`
+        g("branch", "feat/превʼю", branch_sha)
+        g("branch", "feat/ui#demo", branch_sha)
         g("checkout", "-q", "main")
         return repo, main_sha, branch_sha, g
 
@@ -344,10 +347,24 @@ class Units(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(hdrs.get("cache-control"), "no-store")
             self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("content-security-policy"), web._PREVIEW_CSP)
+            self.assertIn("position:fixed;", pv_body)
             self.assertIn("BRANCH_UI", pv_body)
             self.assertIn(f"preview feat/ui-change@{branch_sha[:7]}", pv_body)
             self.assertIn("fetch('/api/jobs')", pv_body)
             self.assertNotIn("DIRTY_TREE", pv_body)
+
+            # live `/` keeps its default CSP, unaffected by preview CSP
+            _, live_hdrs, _ = self._http_get(H, "/")
+            self.assertEqual(live_hdrs.get("content-security-policy"), web._DEFAULT_CSP)
+
+            # valid UTF-8 and `#` git branch names work
+            u_code, _, u_body = self._http_get(H, "/preview/feat/%D0%BF%D1%80%D0%B5%D0%B2%CA%BC%D1%8E/")
+            self.assertEqual(u_code, 200)
+            self.assertIn(f"preview feat/превʼю@{branch_sha[:7]}", u_body)
+            h_code, _, h_body = self._http_get(H, "/preview/feat/ui%23demo/")
+            self.assertEqual(h_code, 200)
+            self.assertIn(f"preview feat/ui#demo@{branch_sha[:7]}", h_body)
 
             # without trailing slash also works
             code2, _, pv_body2 = self._http_get(H, "/preview/feat/ui-change")
@@ -367,6 +384,14 @@ class Units(unittest.TestCase):
             self.assertNotIn("BRANCH_UI", mbody)
             self.assertNotIn("DIRTY_TREE", mbody)
 
+            # git replace objects must NOT substitute HTML under the original commit's banner
+            g("replace", main_sha, branch_sha)
+            rc, _, rbody = self._http_get(H, "/preview/main/")
+            self.assertEqual(rc, 200)
+            self.assertIn("MAIN_UI", rbody)
+            self.assertNotIn("BRANCH_UI", rbody)
+            g("replace", "-d", main_sha)
+
             # new commit on branch is immediately visible in preview, not in live `/`
             g("checkout", "--", "bin/ui.html")
             g("checkout", "-q", "feat/ui-change")
@@ -382,13 +407,15 @@ class Units(unittest.TestCase):
             _, _, live_after = self._http_get(H, "/")
             self.assertNotIn("BRANCH_UI_V2", live_after)
 
-            # Host header check still blocks DNS rebinding
-            fcode, _, _ = self._http_get(H, "/preview/feat/ui-change/", host="evil.example")
+            # Host header check still blocks DNS rebinding and sends preview CSP + nosniff
+            fcode, fhdrs, _ = self._http_get(H, "/preview/feat/ui-change/", host="evil.example")
             self.assertEqual(fcode, 403)
+            self.assertEqual(fhdrs.get("content-security-policy"), web._PREVIEW_CSP)
+            self.assertEqual(fhdrs.get("x-content-type-options"), "nosniff")
         finally:
             web.UI_FILE = old_ui
 
-    def test_preview_rejects_malformed_and_non_branch_refs_without_option_injection(self):
+    def test_preview_rejects_malformed_case_mismatch_and_non_branch_refs(self):
         repo, _, branch_sha, _ = self._make_preview_repo()
         H = web.make_ui_handler(8765, repo=repo)
         calls = []
@@ -412,27 +439,81 @@ class Units(unittest.TestCase):
             ]
             for path in malformed:
                 with self.subTest(malformed=path):
-                    code, _, _ = self._http_get(H, path)
+                    code, hdrs, _ = self._http_get(H, path)
                     self.assertEqual(code, 404)
+                    self.assertEqual(hdrs.get("content-security-policy"), web._PREVIEW_CSP)
+                    self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
             self.assertEqual(calls, [], f"git should never be called for malformed paths: {calls}")
 
             non_branches = [
                 "/preview/does-not-exist/", "/preview/v1/", "/preview/origin/remote-only/",
                 f"/preview/{branch_sha}/", f"/preview/{branch_sha[:7]}/",
                 "/preview/bin/ui.html/", "/preview/feat/no-ui/", "/preview/feat/symlink-ui/",
+                "/preview/MAIN/", "/preview/FEAT/UI-CHANGE/",
+                "/preview/feat/ui-change;not-a-branch", "/preview/feat/ui-change#extra",
             ]
             for path in non_branches:
                 with self.subTest(non_branch=path):
-                    code, _, _ = self._http_get(H, path)
+                    code, hdrs, _ = self._http_get(H, path)
                     self.assertEqual(code, 404)
-            # every git call made for syntactically valid names used refs/heads/ and --end-of-options
+                    self.assertEqual(hdrs.get("content-security-policy"), web._PREVIEW_CSP)
+                    self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            # user input is never passed as a git ref argument: for-each-ref always takes literal refs/heads
             self.assertTrue(calls)
             for cmd, _ in calls:
-                self.assertIn("--end-of-options", cmd)
-                if "show-ref" in cmd:
-                    self.assertTrue(cmd[-1].startswith("refs/heads/"), cmd)
+                if "for-each-ref" in cmd:
+                    self.assertIn("--end-of-options", cmd)
+                    self.assertEqual(cmd[-1], "refs/heads")
         finally:
             web.subprocess.run = orig_run
+
+    def test_preview_refuses_partial_clone_with_missing_blob(self):
+        src, _, _, g_src = self._make_preview_repo()
+        g_src("config", "uploadpack.allowfilter", "true")
+        partial = self.d / "partial-repo"
+        gcfg = self.d / "gitconfig"
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": str(gcfg), "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(
+            ["git", "clone", "-q", "--no-checkout", "--filter=blob:none", f"file://{src}", str(partial)],
+            check=True, capture_output=True, text=True, env=env,
+        )
+        before = self._tree_snapshot(partial)
+        H = web.make_ui_handler(8765, repo=partial)
+        calls = []
+        orig_run = web.subprocess.run
+
+        def spy(cmd, *a, **kw):
+            calls.append(list(cmd))
+            return orig_run(cmd, *a, **kw)
+
+        web.subprocess.run = spy
+        try:
+            code, hdrs, _ = self._http_get(H, "/preview/main/")
+        finally:
+            web.subprocess.run = orig_run
+        self.assertEqual(code, 404)
+        self.assertEqual(hdrs.get("content-security-policy"), web._PREVIEW_CSP)
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        # refused before any object read (ls-tree / cat-file) and no objects fetched or written
+        for cmd in calls:
+            self.assertNotIn("ls-tree", cmd)
+            self.assertNotIn("cat-file", cmd)
+        self.assertEqual(self._tree_snapshot(partial), before)
+
+        # config-only promisor remote (e.g. worktree without local pack dir) is also refused before object reads
+        g_src("config", "remote.origin.promisor", "true")
+        src_calls = []
+        web.subprocess.run = lambda cmd, *a, **kw: (src_calls.append(list(cmd)), orig_run(cmd, *a, **kw))[1]
+        try:
+            code2, hdrs2, _ = self._http_get(web.make_ui_handler(8765, repo=src), "/preview/main/")
+        finally:
+            web.subprocess.run = orig_run
+        self.assertEqual(code2, 404)
+        self.assertEqual(hdrs2.get("content-security-policy"), web._PREVIEW_CSP)
+        self.assertEqual(hdrs2.get("x-content-type-options"), "nosniff")
+        for cmd in src_calls:
+            self.assertNotIn("ls-tree", cmd)
+            self.assertNotIn("cat-file", cmd)
 
     def test_preview_is_read_only_disables_lazy_fetch_and_leaves_no_files_refs_or_children(self):
         repo, _, _, g = self._make_preview_repo()
@@ -461,17 +542,21 @@ class Units(unittest.TestCase):
             web.subprocess.run = orig_run
 
         self.assertTrue(calls)
-        allowed_subcmds = {"show-ref", "ls-tree", "cat-file"}
+        allowed_subcmds = {"config", "for-each-ref", "ls-tree", "cat-file"}
         for cmd, kw in calls:
             self.assertEqual(cmd[0], "git")
             self.assertIn("--no-optional-locks", cmd)
-            self.assertIn("--end-of-options", cmd)
+            self.assertIn("--no-replace-objects", cmd)
+            self.assertIn("protocol.allow=never", cmd)
             subcmd = cmd[cmd.index("-C") + 2]
             self.assertIn(subcmd, allowed_subcmds)
+            if subcmd != "config":
+                self.assertIn("--end-of-options", cmd)
             env = kw.get("env") or {}
             self.assertEqual(env.get("GIT_NO_LAZY_FETCH"), "1")
             self.assertEqual(env.get("GIT_OPTIONAL_LOCKS"), "0")
             self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0")
+            self.assertEqual(env.get("GIT_NO_REPLACE_OBJECTS"), "1")
             self.assertEqual(kw.get("stdin"), subprocess.DEVNULL)
             self.assertGreater(kw.get("timeout", 0), 0)
 
@@ -484,12 +569,12 @@ class Units(unittest.TestCase):
         with self.assertRaises(ChildProcessError):
             os.waitpid(-1, os.WNOHANG)
 
-    def test_cmd_ui_preview_prints_opens_and_validates_branch(self):
+    def test_cmd_ui_preview_prints_opens_validates_and_never_starts_server(self):
         import urllib.error
         import urllib.request
 
-        opened, fetched = [], []
-        old_open, old_run = urllib.request.urlopen, cli.subprocess.run
+        opened, fetched, started = [], [], []
+        old_open, old_run, old_start = urllib.request.urlopen, cli.subprocess.run, cli.start_ui
 
         class _Resp:
             def __enter__(self):
@@ -499,13 +584,16 @@ class Units(unittest.TestCase):
                 return False
 
         def fake_urlopen(url, timeout=2):
-            fetched.append(url)
+            fetched.append((url, timeout))
             if url.endswith("/preview/missing/"):
                 raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+            if url.endswith("/preview/slow/"):
+                raise TimeoutError("timed out")
             return _Resp()
 
         urllib.request.urlopen = fake_urlopen
         cli.subprocess.run = lambda cmd, *a, **kw: opened.append(cmd)
+        cli.start_ui = lambda p: started.append(p)
         try:
             # valid branch with --no-open: prints URL, does not call open
             buf = io.StringIO()
@@ -513,7 +601,9 @@ class Units(unittest.TestCase):
                 cli.cmd_ui(argparse.Namespace(port=8765, no_open=True, preview="feat/ui-change"))
             self.assertEqual(buf.getvalue().strip(), "http://127.0.0.1:8765/preview/feat/ui-change/")
             self.assertEqual(opened, [])
-            self.assertEqual(fetched, ["http://127.0.0.1:8765/api/jobs", "http://127.0.0.1:8765/preview/feat/ui-change/"])
+            self.assertEqual([u for u, _ in fetched],
+                             ["http://127.0.0.1:8765/api/jobs", "http://127.0.0.1:8765/preview/feat/ui-change/"])
+            self.assertGreaterEqual(fetched[1][1], 10)
 
             # valid branch without --no-open: prints and calls open
             buf = io.StringIO()
@@ -521,14 +611,22 @@ class Units(unittest.TestCase):
                 cli.cmd_ui(argparse.Namespace(port=8765, no_open=False, preview="feat/ui-change"))
             self.assertEqual(opened, [["open", "http://127.0.0.1:8765/preview/feat/ui-change/"]])
 
-            # unknown branch returns 404 from server -> SystemExit, does not call open
+            # unknown branch returns 404 from server -> SystemExit, never opens or starts server
             opened.clear()
             with self.assertRaises(SystemExit) as cm:
                 cli.cmd_ui(argparse.Namespace(port=8765, no_open=False, preview="missing"))
             self.assertIn("HTTP 404", str(cm.exception))
             self.assertEqual(opened, [])
+            self.assertEqual(started, [])
 
-            # malformed branches exit immediately without network or open
+            # preview timeout/OSError after /api/jobs succeeded -> SystemExit, never starts server
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_ui(argparse.Namespace(port=8765, no_open=False, preview="slow"))
+            self.assertIn("preview check failed", str(cm.exception))
+            self.assertEqual(opened, [])
+            self.assertEqual(started, [])
+
+            # malformed branches exit immediately without network, open, or server start
             fetched.clear()
             for bad in ("", "..", "-x", "refs/tags/v1", "HEAD", "a/../b"):
                 with self.subTest(bad=bad), self.assertRaises(SystemExit) as cm:
@@ -536,25 +634,20 @@ class Units(unittest.TestCase):
                 self.assertIn("invalid branch name", str(cm.exception))
             self.assertEqual(fetched, [])
             self.assertEqual(opened, [])
+            self.assertEqual(started, [])
 
-            # unreachable server with unavailable branch exits before starting fallback server
+            # unreachable live server -> exits cleanly and NEVER starts foreground server
             def offline_urlopen(url, timeout=2):
                 raise OSError("connection refused")
 
             urllib.request.urlopen = offline_urlopen
-            old_pv, old_start = cli.preview_ui, cli.start_ui
-            started = []
-            cli.preview_ui = lambda b: None
-            cli.start_ui = lambda p: started.append(p)
-            try:
-                with self.assertRaises(SystemExit) as cm:
-                    cli.cmd_ui(argparse.Namespace(port=8765, no_open=True, preview="missing"))
-                self.assertIn("preview unavailable", str(cm.exception))
-                self.assertEqual(started, [])
-            finally:
-                cli.preview_ui, cli.start_ui = old_pv, old_start
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_ui(argparse.Namespace(port=8765, no_open=True, preview="feat/ui-change"))
+            self.assertIn("live UI server not reachable", str(cm.exception))
+            self.assertEqual(started, [])
+            self.assertEqual(opened, [])
         finally:
-            urllib.request.urlopen, cli.subprocess.run = old_open, old_run
+            urllib.request.urlopen, cli.subprocess.run, cli.start_ui = old_open, old_run, old_start
 
 
 if __name__ == "__main__":
