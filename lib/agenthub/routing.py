@@ -154,22 +154,26 @@ def run_model(run, routed=None):
     return max(seen, key=lambda x: (seen[x], x == routed_id), default=routed_id)
 
 
-def job_model(job):
+def job_model(job, status=None):
     """The one model (canonical id) a job counts as in every distinctness rule: what its latest successful run on the
-    current route ran (run_model; for a finished job that is the turn whose result counts), else the routed model.
-    Older turns, failed or interrupted runs and attempts on an earlier candidate never decide it."""
+    current route ran (run_model), else the routed model. A done job only uses the run for its completed turn."""
     route = (job.get("harness"), job.get("model"), job.get("effort"))
+    turn, started = job.get("turn"), job.get("started")
     for r in reversed(job.get("runs") or []):
-        if isinstance(r, dict) and r.get("status") == "done" \
-                and (r.get("harness"), r.get("model") or job.get("model"), r.get("effort")) == route:
-            return run_model(r, job.get("model"))
+        if not isinstance(r, dict) or r.get("status") != "done" \
+                or (r.get("harness"), r.get("model") or job.get("model"), r.get("effort")) != route:
+            continue
+        if status == "done" and ((turn is not None and r.get("turn") != turn)
+                                 or (started and r.get("started") and r["started"] != started)):
+            continue
+        return run_model(r, job.get("model"))
     return canonical_model(job.get("model"))
 
 
 def bound_models(job, status):
     """Models a sibling job holds: the one it counts as (job_model) and, while it can still run a turn (queued,
     running, interrupted), the model it is routed to: a continuation runs the route, whatever an earlier turn ran."""
-    out = {job_model(job)}
+    out = {job_model(job, status)}
     if status not in FINAL:
         out.add(canonical_model(job.get("model")))
     return out

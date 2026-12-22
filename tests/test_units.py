@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -442,8 +443,8 @@ class Units(unittest.TestCase):
         """Evaluate expr (setting `out`) with the UI's number formatters under node, on data `d`; skips without node."""
         if not shutil.which("node"):
             self.skipTest("node is not installed")
-        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text().splitlines()
-        js = "\n".join(x for x in ui if x.startswith(("function dur(", "function usd(", "function cliSecs(", "function cliTok(")))
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
         p = subprocess.run(["node", "-e", js + "\nconst d=JSON.parse(require('fs').readFileSync(0,'utf8'));let out;"
                             + expr + ";process.stdout.write(JSON.stringify(out))"],
                            input=json.dumps(data), capture_output=True, text=True, timeout=30)
@@ -452,6 +453,7 @@ class Units(unittest.TestCase):
 
     def test_the_ui_prints_usage_numbers_as_the_cli_does(self):
         n = [0, 7, 999, 1000, 1499, 1500, 2500, 3500, 999499, 999500, 999999, 1000000, 1234567, 1235000, 9995000, 123456789]
+        n += [1124999, 1125000, 1125001, 1375000, 1625000, 1875000]
         s = [0, 59, 60, 61, 3599, 3661, 86399, 90061]
         c = [0.0001, 0.006, 0.012, 0.125, 0.9, 1.02, 12.3456, 0.1 + 0.2]
         got = self._ui_render("out=[d.n.map(cliTok),d.s.map(cliSecs),d.c.map(usd)]", n=n, s=s, c=c)
@@ -831,8 +833,15 @@ class Units(unittest.TestCase):
            finished="2026-12-22T10:20:00")
         rv = lambda i, h, m, runs, **k: mk(i, role="reviewer", harness=h, model=m, runs=runs, started="2026-12-22T10:21:00",
                                            finished="2026-12-22T10:25:00", **k)
-        rv("a", "opencode", "mai-code-2", [sol, run(2, "done", ("mai-code-2", 30))], effort="high", turn=2)
+        reviewer = rv("a", "opencode", "mai-code-2", [sol], effort="high", turn=2)
+        r = jobs.load_job(reviewer)
         rv("b", "opencode", "mai-code-2", [run(1, "done")], effort="high")
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        stale = run(2, "done", ("gpt-6.2-sol", 900), started="2026-12-22T10:10:00")
+        jobs.save_job(reviewer, {**r, "runs": [sol, stale]})
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        current = run(2, "done", ("mai-code-2", 30), started="2026-12-22T10:21:00")
+        jobs.save_job(reviewer, {**r, "runs": [sol, current]})
         self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
         rv("c", "codex", "gpt-6.2-sol", [])
         self.assertEqual(server.pipeline_problems(P, "o"), [])
@@ -861,7 +870,11 @@ class Units(unittest.TestCase):
             for status in ("running", "queued", "interrupted"):
                 (config.JOBS / P / "r1" / "status").write_text(status)
                 self.assertEqual(routing.route_problems(second, {"model": "mai-code-2"}), "same model as reviewer.main")
-            (config.JOBS / P / "r1" / "status").write_text("done")  # finished: only what it ran
+            sibling = config.JOBS / P / "r1"
+            finished = json.loads((sibling / "job.json").read_text())
+            finished["runs"].append({**finished["runs"][0], "turn": 2})
+            jobs.save_job(sibling, finished)
+            (sibling / "status").write_text("done")  # finished: only what it ran
             self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}))
             self.assertEqual(routing.route_problems(second, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
         finally:

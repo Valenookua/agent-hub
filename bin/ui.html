@@ -180,7 +180,11 @@ function usd(x){return '$'+x.toFixed(4)}
 // time and tokens of the usage views as `agent usage` prints them (util.fmt_secs, usage.fmt_tokens; Python rounds
 // a half K to even): the CLI, the orchestrator's usage block and the browser show the same digits
 function cliSecs(n){return dur(n||0)}
-function cliTok(n){n=n||0;if(n>=1e6)return (n/1e6).toFixed(2)+'M';if(n<1e3)return String(n);const q=Math.floor(n/1e3),r=n%1e3;return (r>500||r===500&&q%2?q+1:q)+'K'}
+function cliTok(n){n=n||0;
+ if(n>=1e6){const m=n/1e6;
+  // Exact halfway values ending in .125 or .625 round down to the even hundredth in Python.
+  return (m%0.5===0.125?m-0.005:m).toFixed(2)+'M'}
+ if(n<1e3)return String(n);const q=Math.floor(n/1e3),r=n%1e3;return (r>500||r===500&&q%2?q+1:q)+'K'}
 function fmtTok(n){return !n?'':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?Math.round(n/1e3)+'K':String(n)}
 function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w3.org/2000/svg';
  const W=176,H=60,GX=56,GY=14,PAD=14,HEAD=22;

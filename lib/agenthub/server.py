@@ -178,15 +178,16 @@ def pipeline_problems(project, root):
         size = change_size(w)
         # distinct models, not harness runs: Neon through agy and through opencode is one reviewer; each job counts
         # once, as the model it reported (job_model), else as routed
-        models = {job_model(r) for r in later}
+        models = {job_model(r, "done") for r in later}
         if size and (size[0] >= LARGE_CHANGE_FILES or size[1] >= LARGE_CHANGE_LINES) \
                 and len(models) < LARGE_CHANGE_REVIEWERS:
             out.append(f"{w['role']} {w['id']} on {w['branch']} is a large change ({size[0]} files, {size[1]} lines) "
                        f"reviewed by {len(models)} model(s); use review:triple (at least {LARGE_CHANGE_REVIEWERS})")
-        foreign = {m for m in models if family(m) != family(job_model(w))}
+        writer_family = family(job_model(w, "done"))
+        foreign = {m for m in models if family(m) != writer_family}
         if len(foreign) < MIN_FOREIGN_REVIEWERS:
             out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed by {len(foreign)} model(s) of another family "
-                       f"than its own ({family(job_model(w))}); at least {MIN_FOREIGN_REVIEWERS} are required")
+                       f"than its own ({writer_family}); at least {MIN_FOREIGN_REVIEWERS} are required")
             continue
     return out
 
