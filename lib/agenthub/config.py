@@ -223,3 +223,4 @@ TASK_NAME = re.compile(r"^[\w.-]+\.md$")
 
 FAVICON_FILE = BIN / "favicon.svg"
 UI_FILE = BIN / "ui.html"  # read on every request: UI edits need no restart
+UI_REPO = Path(os.environ.get("AGENT_UI_REPO") or BIN.parent)

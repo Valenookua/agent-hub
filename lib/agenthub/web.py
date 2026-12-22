@@ -1,6 +1,9 @@
 """Read-only local web UI."""
+import html
 import json
+import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -113,7 +116,93 @@ def all_jobs():
                   key=lambda r: r["id"], reverse=True)
 
 
-def make_ui_handler(port):
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+_HEX_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_BODY_RE = re.compile(r"<body\b[^>]*>", re.I)
+_GIT_RO_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+_GIT_RO_FLAGS = ("--no-optional-locks", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false")
+
+
+def valid_branch(name):
+    """True only for local branch names — never options, traversals, or refs outside refs/heads."""
+    if not isinstance(name, str) or not (1 <= len(name) <= 255):
+        return False
+    if name in ("HEAD", "@") or name.startswith(("refs/", "-")) or ".." in name or "@{" in name:
+        return False
+    if not _BRANCH_RE.fullmatch(name):
+        return False
+    return all(part and not part.startswith(".") and not part.endswith((".", ".lock")) for part in name.split("/"))
+
+
+_GIT_STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+
+
+def _git_ro(repo, *args, text=True, timeout=5):
+    """Bounded read-only git plumbing call: no lazy fetch, no optional locks, no background daemons."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_STRIP_ENV}
+    env.update(_GIT_RO_ENV)
+    try:
+        return subprocess.run(
+            ["git", *_GIT_RO_FLAGS, "-C", str(repo), *args],
+            capture_output=True, text=text, stdin=subprocess.DEVNULL, env=env, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def inject_preview_banner(page, branch, short_sha):
+    label = f"preview {html.escape(branch, quote=True)}@{html.escape(short_sha, quote=True)}"
+    banner = (
+        '<div id="preview-banner" style="background:#b7791f;color:#fff;padding:4px 16px;'
+        'font:600 12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;'
+        'display:flex;align-items:center;justify-content:space-between;gap:12px">'
+        f'<span>{label}</span><a href="/" style="color:#fff;text-decoration:underline">live UI</a></div>'
+    )
+    out, n = _BODY_RE.subn(lambda m: m.group(0) + banner, page, count=1)
+    return out if n else banner + page
+
+
+def preview_ui(branch, repo=None):
+    """Read bin/ui.html straight from a local branch in git, with the preview banner, or None."""
+    if not valid_branch(branch):
+        return None
+    repo = Path(repo) if repo is not None else UI_REPO
+    if not (repo / ".git").exists():
+        return None
+    ref = f"refs/heads/{branch}"
+    r = _git_ro(repo, "show-ref", "--verify", "--end-of-options", ref)
+    if not r or r.returncode != 0:
+        return None
+    lines = r.stdout.strip().splitlines()
+    if len(lines) != 1:
+        return None
+    parts = lines[0].split(" ", 1)
+    if len(parts) != 2 or parts[1] != ref or not _HEX_RE.fullmatch(parts[0]):
+        return None
+    commit = parts[0]
+    ls = _git_ro(repo, "ls-tree", "--end-of-options", commit, "--", "bin/ui.html")
+    if not ls or ls.returncode != 0:
+        return None
+    entries = ls.stdout.strip().splitlines()
+    if len(entries) != 1 or "\t" not in entries[0]:
+        return None
+    meta, path = entries[0].split("\t", 1)
+    mp = meta.split(" ")
+    if len(mp) != 3 or mp[0] not in ("100644", "100755") or mp[1] != "blob" \
+            or path != "bin/ui.html" or not _HEX_RE.fullmatch(mp[2]):
+        return None
+    blob = _git_ro(repo, "cat-file", "blob", "--end-of-options", mp[2], text=False)
+    if not blob or blob.returncode != 0:
+        return None
+    try:
+        page = blob.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return inject_preview_banner(page, branch, commit[:7])
+
+
+def make_ui_handler(port, repo=None):
     import http.server
     import urllib.parse
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -168,6 +257,18 @@ def make_ui_handler(port):
             try:
                 if u.path == "/":
                     return self.send(200, read(UI_FILE) or "ui.html missing", "text/html; charset=utf-8")
+                if u.path.startswith("/preview/"):
+                    raw = u.path[len("/preview/"):]
+                    if raw.endswith("/"):
+                        raw = raw[:-1]
+                    try:
+                        branch = urllib.parse.unquote(raw, errors="strict")
+                    except UnicodeDecodeError:
+                        return self.send(404, "not found", "text/plain")
+                    page = preview_ui(branch, repo=repo)
+                    if page is None:
+                        return self.send(404, "not found", "text/plain")
+                    return self.send(200, page, "text/html; charset=utf-8")
                 if u.path in ("/favicon.svg", "/favicon.ico"):  # Chrome also asks for /favicon.ico on its own
                     return self.send(200, read(FAVICON_FILE), "image/svg+xml")
                 if u.path == "/api/jobs":
@@ -205,11 +306,11 @@ def make_ui_handler(port):
     return H
 
 
-def start_ui(port):
+def start_ui(port, repo=None):
     import http.server
     import threading
     try:
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_ui_handler(port))
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_ui_handler(port, repo=repo))
     except OSError as e:
         log(f"ui not started on port {port}: {e}")
         return None
