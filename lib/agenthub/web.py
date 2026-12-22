@@ -117,7 +117,7 @@ def all_jobs():
 
 
 _BAD_BRANCH_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
-_HEX_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_HEX_RE = re.compile(rb"^[0-9a-f]{40,64}$")
 _BODY_RE = re.compile(r"<body\b[^>]*>", re.I)
 _DEFAULT_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
 _PREVIEW_CSP = (
@@ -134,25 +134,25 @@ def valid_branch(name):
     """True only for local branch names — never options, traversals, or refs outside refs/heads."""
     if not isinstance(name, str) or not (1 <= len(name.encode("utf-8")) <= 255):
         return False
-    if name in ("HEAD", "@") or name.startswith(("refs/", "-")) or ".." in name or "@{" in name:
+    if name in ("HEAD", "@") or name.startswith(("refs/", "-")) or name.endswith(".") or ".." in name or "@{" in name:
         return False
     if _BAD_BRANCH_RE.search(name) or any(c.isspace() or not c.isprintable() for c in name):
         return False
-    return all(part and not part.startswith(".") and not part.endswith((".", ".lock")) for part in name.split("/"))
+    return all(part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/"))
 
 
 _GIT_STRIP_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
 
 
-def _git_ro(repo, *args, text=True, timeout=5):
-    """Bounded read-only git plumbing call: no network, no lazy fetch, no replace refs, no locks/daemons."""
+def _git_ro(repo, *args, timeout=5):
+    """Bounded read-only git plumbing call returning bytes: no network, lazy fetch, replace refs, or locks."""
     env = {k: v for k, v in os.environ.items() if k not in _GIT_STRIP_ENV}
     env.update(_GIT_RO_ENV)
     try:
         return subprocess.run(
             ["git", *_GIT_RO_FLAGS, "-C", str(repo), *args],
-            capture_output=True, text=text, stdin=subprocess.DEVNULL, env=env, timeout=timeout,
+            capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -168,8 +168,8 @@ def _is_partial_clone(repo):
         return True
     if r.returncode == 0:
         for line in r.stdout.splitlines():
-            k, _, v = line.partition(" ")
-            if not k.endswith(".promisor") or v.strip().lower() not in ("false", "no", "0", "off"):
+            k, _, v = line.partition(b" ")
+            if not k.endswith(b".promisor") or v.strip().lower() not in (b"false", b"no", b"0", b"off"):
                 return True
     return False
 
@@ -195,15 +195,15 @@ def preview_ui(branch, repo=None):
     repo = Path(repo) if repo is not None else UI_REPO
     if not (repo / ".git").exists() or _is_partial_clone(repo):
         return None
-    ref = f"refs/heads/{branch}"
+    ref = f"refs/heads/{branch}".encode("utf-8")
     r = _git_ro(repo, "for-each-ref", "--format=%(objectname) %(refname)", "--end-of-options", "refs/heads")
     if not r or r.returncode != 0:
         return None
     commit = None
     for line in r.stdout.splitlines():
-        oid, sep, name = line.partition(" ")
+        oid, sep, name = line.partition(b" ")
         if sep and name == ref and _HEX_RE.fullmatch(oid):
-            commit = oid
+            commit = oid.decode("ascii")
             break
     if not commit:
         return None
@@ -211,14 +211,14 @@ def preview_ui(branch, repo=None):
     if not ls or ls.returncode != 0:
         return None
     entries = ls.stdout.strip().splitlines()
-    if len(entries) != 1 or "\t" not in entries[0]:
+    if len(entries) != 1 or b"\t" not in entries[0]:
         return None
-    meta, path = entries[0].split("\t", 1)
-    mp = meta.split(" ")
-    if len(mp) != 3 or mp[0] not in ("100644", "100755") or mp[1] != "blob" \
-            or path != "bin/ui.html" or not _HEX_RE.fullmatch(mp[2]):
+    meta, path = entries[0].split(b"\t", 1)
+    mp = meta.split(b" ")
+    if len(mp) != 3 or mp[0] not in (b"100644", b"100755") or mp[1] != b"blob" \
+            or path != b"bin/ui.html" or not _HEX_RE.fullmatch(mp[2]):
         return None
-    blob = _git_ro(repo, "cat-file", "blob", "--end-of-options", mp[2], text=False)
+    blob = _git_ro(repo, "cat-file", "blob", "--end-of-options", mp[2].decode("ascii"))
     if not blob or blob.returncode != 0:
         return None
     try:
@@ -237,16 +237,29 @@ def make_ui_handler(port, repo=None):
         def log_message(self, *a):
             pass
 
+        def _is_preview(self):
+            raw = getattr(self, "path", "") or ""
+            if not raw:
+                parts = getattr(self, "raw_requestline", b"").split(None, 2)
+                raw = parts[1].decode("latin-1", "ignore") if len(parts) >= 2 else ""
+            p = raw.split("?", 1)[0]
+            return p == "/preview" or p.startswith("/preview/")
+
+        def end_headers(self):
+            if self._is_preview():
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", _PREVIEW_CSP)
+            super().end_headers()
+
         def send(self, code, body, ctype):
             data = body.encode() if isinstance(body, str) else body
-            raw_path = getattr(self, "path", "").split("?", 1)[0]
-            csp = _PREVIEW_CSP if raw_path == "/preview" or raw_path.startswith("/preview/") else _DEFAULT_CSP
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", csp)
+            if not self._is_preview():
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", _DEFAULT_CSP)
             self.end_headers()
             self.wfile.write(data)
 

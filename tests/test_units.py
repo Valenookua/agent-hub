@@ -286,14 +286,15 @@ class Units(unittest.TestCase):
         (repo / "bin" / "ui.html").symlink_to("/etc/passwd")
         g("add", "-A")
         g("commit", "-qm", "symlink ui")
-        # valid git branch names with UTF-8 and `#`
+        # valid git branch names with UTF-8, `#`, and intermediate trailing dot
         g("branch", "feat/превʼю", branch_sha)
         g("branch", "feat/ui#demo", branch_sha)
+        g("branch", "feat/ui./demo", branch_sha)
         g("checkout", "-q", "main")
         return repo, main_sha, branch_sha, g
 
-    def _http_get(self, handler_cls, path, host="127.0.0.1:8765"):
-        raw_req = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode()
+    def _http_req(self, handler_cls, method, path, host="127.0.0.1:8765"):
+        raw_req = f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode()
         out = io.BytesIO()
 
         class FakeSock:
@@ -309,6 +310,9 @@ class Units(unittest.TestCase):
         code = int(lines[0].split(" ", 2)[1])
         headers = {k.lower(): v.strip() for l in lines[1:] if ":" in l for k, v in [l.split(":", 1)]}
         return code, headers, body.decode("utf-8", errors="replace")
+
+    def _http_get(self, handler_cls, path, host="127.0.0.1:8765"):
+        return self._http_req(handler_cls, "GET", path, host=host)
 
     def _tree_snapshot(self, root):
         root = Path(root)
@@ -358,13 +362,17 @@ class Units(unittest.TestCase):
             _, live_hdrs, _ = self._http_get(H, "/")
             self.assertEqual(live_hdrs.get("content-security-policy"), web._DEFAULT_CSP)
 
-            # valid UTF-8 and `#` git branch names work
+            # valid UTF-8, `#`, and intermediate-dot git branch names work
             u_code, _, u_body = self._http_get(H, "/preview/feat/%D0%BF%D1%80%D0%B5%D0%B2%CA%BC%D1%8E/")
             self.assertEqual(u_code, 200)
             self.assertIn(f"preview feat/превʼю@{branch_sha[:7]}", u_body)
             h_code, _, h_body = self._http_get(H, "/preview/feat/ui%23demo/")
             self.assertEqual(h_code, 200)
             self.assertIn(f"preview feat/ui#demo@{branch_sha[:7]}", h_body)
+            d_code, _, d_body = self._http_get(H, "/preview/feat/ui./demo/")
+            self.assertEqual(d_code, 200)
+            self.assertIn(f"preview feat/ui./demo@{branch_sha[:7]}", d_body)
+            self.assertIn("BRANCH_UI", d_body)
 
             # without trailing slash also works
             code2, _, pv_body2 = self._http_get(H, "/preview/feat/ui-change")
@@ -412,6 +420,34 @@ class Units(unittest.TestCase):
             self.assertEqual(fcode, 403)
             self.assertEqual(fhdrs.get("content-security-policy"), web._PREVIEW_CSP)
             self.assertEqual(fhdrs.get("x-content-type-options"), "nosniff")
+
+            # stdlib errors (HEAD/POST 501, 414 URI too long) on /preview/ still send preview CSP + nosniff
+            for method, path, want in (("HEAD", "/preview/main/", 501), ("POST", "/preview/main/", 501),
+                                       ("GET", "/preview/" + "a" * 70000, 414)):
+                with self.subTest(method=method, want=want):
+                    ecode, ehdrs, _ = self._http_req(H, method, path)
+                    self.assertEqual(ecode, want)
+                    self.assertEqual(ehdrs.get("content-security-policy"), web._PREVIEW_CSP)
+                    self.assertEqual(ehdrs.get("x-content-type-options"), "nosniff")
+
+            # non-UTF-8 ref in packed-refs (must stay sorted) must not break valid previews or return 500
+            g("pack-refs", "--all")
+            pr = repo / ".git" / "packed-refs"
+            pr_lines = pr.read_bytes().splitlines(keepends=True)
+            bad_line = f"{branch_sha} refs/heads/bad-".encode("ascii") + b"\xff\n"
+            hdr = [l for l in pr_lines if l.startswith(b"#")]
+            body = [l for l in pr_lines if not l.startswith(b"#")]
+            pr.write_bytes(b"".join(hdr + [bad_line] + body))
+            raw_refs = subprocess.run(["git", "-C", str(repo), "for-each-ref", "refs/heads"],
+                                      capture_output=True, check=True).stdout
+            self.assertIn(b"refs/heads/bad-\xff", raw_refs)
+            ok_code, _, ok_body = self._http_get(H, "/preview/main/")
+            self.assertEqual(ok_code, 200)
+            self.assertIn("MAIN_UI", ok_body)
+            bad_code, bad_hdrs, _ = self._http_get(H, "/preview/bad-%ff/")
+            self.assertEqual(bad_code, 404)
+            self.assertEqual(bad_hdrs.get("content-security-policy"), web._PREVIEW_CSP)
+            self.assertEqual(bad_hdrs.get("x-content-type-options"), "nosniff")
         finally:
             web.UI_FILE = old_ui
 
@@ -431,7 +467,8 @@ class Units(unittest.TestCase):
                 "/preview/", "/preview", "/preview/..", "/preview/../", "/preview/%2e%2e/",
                 "/preview/a/../main/", "/preview/-x/", "/preview/--all/", "/preview/%2dx/",
                 "/preview//etc/passwd", "/preview/./main/", "/preview/main//", "/preview/a//b/",
-                "/preview/a/.git/", "/preview/a/b.lock/", "/preview/refs/heads/main/",
+                "/preview/a/.git/", "/preview/a/b.lock/", "/preview/feat/ui./",
+                "/preview/refs/heads/main/",
                 "/preview/refs/tags/v1/", "/preview/refs/remotes/origin/remote-only/",
                 "/preview/HEAD/", "/preview/@/", "/preview/main~1/", "/preview/main^/",
                 "/preview/main@{0}/", "/preview/main:bin/ui.html/", "/preview/a%20b/",

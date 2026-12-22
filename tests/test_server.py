@@ -247,6 +247,14 @@ class ServerTest(unittest.TestCase):
         e.exception.close()
         self.assertEqual(e.exception.code, 403)
 
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(urllib.request.Request(base + "/preview/feat/ui-preview-test/", method="HEAD"),
+                                   timeout=5)
+        self.assertEqual(e.exception.headers.get("Content-Security-Policy"), want_csp)
+        self.assertEqual(e.exception.headers.get("X-Content-Type-Options"), "nosniff")
+        e.exception.close()
+        self.assertEqual(e.exception.code, 501)
+
         self.assertEqual(snap(ui_repo), repo_before)
         self.assertEqual(snap(self.h.hub), hub_before)
         self.assertEqual(g("for-each-ref").stdout, refs_before)
