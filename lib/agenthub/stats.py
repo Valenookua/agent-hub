@@ -128,7 +128,7 @@ def new_row(rows, role, key):
     way agent usage does (add_part)."""
     return rows.setdefault((role, key), {
         **model_row(key), "role": role, "model": model_label(key), "key": list(key),
-        "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0, "turns": 0, "fallbacks": 0,
+        "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0, "turns": 0, "fallbacks": 0, "by_preference": 0,
         "raised": {s: 0 for s in SEVERITIES}, "valid": 0, "rejected": 0, "deferred": 0, "unresolved": 0,
         "confirmed": 0, "against": {s: 0 for s in SEVERITIES}, "against_valid": 0})
 
@@ -158,16 +158,24 @@ def collect(projects, days=None):
             status = read(d / "status").strip()
             slot = (j.get("route") or {}).get("slot", "main")
             role = j.get("role") + ("" if slot == "main" else f".{slot}")
-            row = new_row(rows, role, model_key(j.get("harness"), j.get("model")))
+            job_key = model_key(j.get("harness"), j.get("model"))
+            row = new_row(rows, role, job_key)
             row["jobs"] += 1
             key = {"done": "done", "blocked": "blocked", "running": "running", "queued": "running",
                    "interrupted": "running"}.get(status, "failed")
             row[key] += 1
             row["turns"] += j.get("turn") or 0
             row["fallbacks"] += len((j.get("route") or {}).get("fallbacks") or [])
+            # the task's family preference changed the candidate the scheduler would have started: once per model
+            # the job was routed to (each fallback attempt is its own pick; later turns of one attempt are not)
+            picked = {job_key} if (j.get("route") or {}).get("by_preference") else set()
             for r in job_runs(d, j, status):  # each run on the model(s) it ran on (fallbacks ran elsewhere), as in usage
-                for key, p in run_parts(r, j):
-                    add_part(new_row(rows, role, key), p)
+                if r.get("by_preference") and r.get("harness"):
+                    picked.add(model_key(r["harness"], r.get("model"), r.get("provider")))  # the routed model
+                for mk, p in run_parts(r, j):
+                    add_part(new_row(rows, role, mk), p)
+            for mk in picked:
+                new_row(rows, role, mk)["by_preference"] += 1
             items = job_items(d) if j.get("role") in ("reviewer", "architect", "implementer", "researcher") else {}
             target = None
             if j.get("role") == "reviewer" and j.get("branch"):  # findings count against the branch's main implementer
@@ -208,12 +216,15 @@ def stats_text(rows, title, models=True):
     if not rows:
         return "no jobs"
     out = [f"# Role statistics — {title}", "",
-           "## Reliability and cost", "| Role | Harness/model | Jobs | Done | Blocked | Failed | Fallbacks | Avg turns | Agent time | Tokens | Cost |",
-           "|---|---|---|---|---|---|---|---|---|---|---|"]
+           "## Reliability and cost", "By preference counts jobs whose family preference changed which candidate "
+           "started under the same routing rules and runner availability.", "",
+           "| Role | Harness/model | Jobs | Done | Blocked | Failed | Fallbacks | By preference | Avg turns | Agent time | Tokens | Cost |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         fin = r["jobs"] - r["running"]
         out.append(f"| {r['role']} | {r['model']} | {r['jobs']} | {pct(r['done'], fin)} | {pct(r['blocked'], fin)} "
-                   f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
+                   f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {r['by_preference'] or '—'} "
+                   f"| {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
                    f"| {fmt_tokens(r['tokens'])} | {'$%.2f' % r['cost_usd'] if r['cost_usd'] else '—'} |")
     if models:
         out += ["", "## Per model (all roles)", f"Accounted as in `agent usage`; {TIME_SPLIT_NOTE}.", "",

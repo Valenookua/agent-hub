@@ -47,6 +47,9 @@ def job_summary(d):
             "created": job.get("created"), "started": job.get("started"), "seconds": secs,
             "cost": read(d / "cost").strip() or None, "first": first[:200],
             "status_line": st_line[:300], "not_started": bool(job.get("not_started")),
+            "families": families_text(job.get("families")) or None,
+            "by_preference": bool((job.get("route") or {}).get("by_preference")),
+            "preference_note": (job.get("route") or {}).get("preference_note"),
             "turns": job_turns(d, job, status)}
 
 
@@ -119,8 +122,9 @@ def jobs_table(d):
     for r in rows:
         cost = f" ${r['cost']}" if r["cost"] else ""
         model = f"{r['model']}{'·' + r['effort'] if r['effort'] else ''}"
+        pref = " [by preference]" if r["by_preference"] else " [preference not honoured]" if r["preference_note"] else ""
         out.append(f"  {r['status']:<9} {r['role']:<12} {r['harness']}/{model:<28} t{r['turn']} {fmt_secs(r['seconds']):>7}{cost}"
-                   f"  {r['id']}\n      {r['first'][:110] if r['status'] in FINAL else r['task'][:110]}")
+                   f"  {r['id']}{pref}\n      {r['first'][:110] if r['status'] in FINAL else r['task'][:110]}")
     return "\n".join(out)
 
 
@@ -158,6 +162,10 @@ def finish(d, job, status):
     if job and (job.get("route") or {}).get("fallbacks") and "SERVER: routed" not in read(d / "result.md"):
         append(d / "result.md", "\n\nSERVER: routed after harness failures: " + "; ".join(job["route"]["fallbacks"])
                + f" — ran on {job.get('harness')}/{job.get('model')}.\n")
+    note = (job.get("route") or {}).get("preference_note") if job else None
+    if note and "SERVER: family preference" not in read(d / "result.md"):
+        append(d / "result.md", f"\n\nSERVER: family preference {note} — routing rules come first; "
+                                f"ran on {job.get('harness')}/{job.get('model')}.\n")
     if job:
         job["finished"] = now().isoformat(timespec="seconds")
         save_job(d, job)

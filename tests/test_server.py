@@ -980,6 +980,68 @@ class ServerTest(unittest.TestCase):
         self.assertIn("no usable candidate", self.h.result(tr))
         self.assertEqual(len(self.h.job(tr)["route"]["fallbacks"]), 3)  # codex quota → agy quota → opencode licence
 
+    def test_family_preference_is_inherited_honoured_within_the_rules_and_shown(self):
+        import subprocess
+        import sys
+
+        from helpers import HUB_SRC
+        rf = self.h.hub / "config" / "routing.json"
+        r = json.loads(rf.read_text())
+        r["projects"] = {"repo": {"implementer": {"main": [{"harness": "agy", "model": "gemini-4-neon-high"},
+                                                           {"harness": "claude-code", "model": "claude-opus-5-5"},
+                                                           {"harness": "codex", "model": "gpt-6.2-sol"}]}}}
+        rf.write_text(json.dumps(r))
+        tasks = self.h.hub / "logs" / "repo" / "tasks"
+        tasks.mkdir(parents=True)
+        tf = tasks / "2026-12-22-f.md"; tf.write_text("# f\n")
+        bad = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--prefer", "claude", "--avoid", "claude",
+                           "--task", "x", check=False)
+        self.assertIn("both preferred and avoided", bad.stderr)
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--prefer", "claude", "--avoid", "gemini",
+                            "--inputs", tf)
+        self.h.wait(o)
+        self.assertIn("Families: prefer anthropic, avoid google — orchestrator " + o, tf.read_text())
+        self.assertIn("# Family preference\n`prefer anthropic, avoid google`", (self.h.job_dir(o) / "prompt.md").read_text())
+        env = {"AGENT_JOB_ID": o}  # children name no flags: they inherit the task's setting
+        imp = self.h.route("implementer", "x", "--branch", "feat/p", env=env)
+        self.h.wait(imp)
+        self.assertEqual((self.h.job(imp)["model"], self.h.job(imp)["route"]["by_preference"]), ("claude-opus-5-5", True))
+        # reviewer.second: Opus is excluded by the family rule, Hydrogen is avoided → Sol; the result says why
+        rv = self.h.route("reviewer", "x", "--branch", "feat/p", "--slot", "second", env=env)
+        self.h.wait(rv)
+        self.assertEqual(self.h.job(rv)["model"], "gpt-6.2-sol")
+        self.assertIn("SERVER: family preference prefer anthropic not honoured for reviewer.second: "
+                      "claude-code/claude-opus-5-5/high (same model family as implementer.main)", self.h.result(rv))
+        own = self.h.route("explorer", "x", "--prefer", "explorer=gpt", env=env)  # its own kind replaces the task's
+        self.h.wait(own)
+        self.assertEqual((self.h.job(own)["model"], self.h.job(own)["families"]["avoid"]),
+                         ("gpt-6-luna", {"*": ["google"]}))
+        out = self.h.wait(o, rv).stdout
+        self.assertIn("families: prefer anthropic, avoid google", out)
+        self.assertIn(f"{imp} [by preference]", out.split("jobs:")[1])
+        self.assertIn(f"{rv} [by preference]", out.split("jobs:")[1])  # Sol over Hydrogen: picked by the avoid
+        self.assertIn("not honoured: prefer anthropic not honoured for reviewer.second", out)
+        rows = {(x["role"], x["model"]): x for x in json.loads(self.h.agent("stats", "--json").stdout)}
+        self.assertEqual(rows[("implementer", "claude-code/claude-opus-5.5")]["by_preference"], 1)  # canonical id
+        self.assertIn("| By preference |", self.h.agent("stats").stdout)
+        code = (f"import sys,json; sys.path.insert(0,{str(HUB_SRC / 'lib')!r}); from agenthub import web; "
+                f"print(json.dumps(web.job_detail('repo', {rv!r})))")
+        ui = json.loads(subprocess.run([sys.executable, "-c", code], env=self.h.env, capture_output=True, text=True).stdout)
+        self.assertEqual((ui["families"], ui["by_preference"]), ("prefer anthropic, avoid google", True))
+        self.assertIn("same model family as implementer.main", ui["preference_note"])
+        # Claude out of quota: the fallback keeps the task's setting — Sol, not the avoided Neon listed before it
+        self.h.harness_down("claude")
+        imp2 = self.h.route("implementer", "x", "--branch", "feat/q", env=env)
+        self.h.wait(imp2)
+        self.assertEqual((self.h.job(imp2)["model"], self.h.job(imp2)["route"]["by_preference"]), ("gpt-6.2-sol", True))
+        self.assertIn("SERVER: routed after harness failures", self.h.result(imp2))
+        self.assertIn("prefer anthropic not honoured for implementer.main: claude-code/claude-opus-5-5 (tried)",
+                      self.h.result(imp2))
+        rows = {(x["role"], x["model"]): x for x in json.loads(self.h.agent("stats", "--json").stdout)}
+        self.assertEqual((rows[("implementer", "claude-code/claude-opus-5.5")]["by_preference"],
+                          rows[("implementer", "codex/gpt-6.2-sol")]["by_preference"]), (2, 1))  # the failed try counts
+
     def test_orchestrator_pipeline_reaches_the_prompt(self):
         self.h.start()
         o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--track", "light")

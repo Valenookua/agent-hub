@@ -258,6 +258,8 @@ def fallback(d, job, kind, why):
     job.update(harness="auto", model=f"{job['role']}.{route.get('slot', 'main')}", effort=None, session=None,
                turn=0, started=None, finished=None, pid=None, pid_start=None)
     route.pop("bound", None)
+    route.pop("by_preference", None)
+    route.pop("preference_note", None)
     save_job(d, job)
     (d / "status").write_text("queued")
     log(f"fallback {d.name}: {tried[-1]} {kind}; requeued for the next candidate")

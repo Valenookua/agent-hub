@@ -31,6 +31,71 @@ def family(model):
     return next((f for p, f in FAMILIES if m.startswith(p)), "other")
 
 
+def family_name(word):
+    """A family as `family()` names it, from that name or a model prefix: claude → anthropic, gemini → google."""
+    w = word.strip().lower()
+    names = {f for _, f in FAMILIES} | {"other"}
+    if w not in names and w not in dict(FAMILIES):
+        raise ValueError(f"unknown model family {word!r}; one of {', '.join(p for p, _ in FAMILIES)} "
+                         f"(or {', '.join(sorted(names))})")
+    return w if w in names else dict(FAMILIES)[w]
+
+
+def parse_families(prefer, avoid):
+    """--prefer / --avoid values (`claude`, `implementer=gpt`, comma-separated, repeatable) →
+    {"prefer": {"*" | role: [family, …]}, "avoid": {…}}; ValueError on unknown names or a contradiction."""
+    out = {}
+    for kind, specs in (("prefer", prefer), ("avoid", avoid)):
+        for item in (x for s in specs or [] for x in re.split(r"[,\s]+", s.strip()) if x):
+            role, _, word = item.rpartition("=")
+            if role and role not in ROLES:
+                raise ValueError(f"unknown role {role!r} in {item!r}")
+            fams = out.setdefault(kind, {}).setdefault(role or "*", [])
+            if family_name(word) not in fams:
+                fams.append(family_name(word))
+    for who, fams in (out.get("prefer") or {}).items():
+        both = set(fams) & set((out.get("avoid") or {}).get(who) or [])
+        if both:
+            raise ValueError(f"{', '.join(sorted(both))} is both preferred and avoided"
+                             + (f" for {who}" if who != "*" else ""))
+    return out
+
+
+def families_text(f):
+    """`prefer anthropic, avoid google; implementer: prefer openai` — for wait, the UI and the task file."""
+    f = f if isinstance(f, dict) else {}
+    by_role = {}
+    for kind in ("prefer", "avoid"):
+        entries = f.get(kind)
+        if not isinstance(entries, dict):
+            continue
+        for role, names in entries.items():
+            if isinstance(names, list) and (role == "*" or role in ROLES):
+                text = ", ".join(name for name in names if isinstance(name, str))
+                if text:
+                    by_role.setdefault(role, []).append(f"{kind} {text}")
+    return "; ".join(("" if role == "*" else f"{role}: ") + ", ".join(by_role[role]) for role in sorted(by_role))
+
+
+def family_pref(job):
+    """(prefer, avoid) families for this job's role. A role's own entries replace the task-wide ones of the same
+    kind, and a family the role names itself wins over the task-wide other kind. job.json is writable by agents:
+    anything malformed counts as no preference."""
+    f = job.get("families") if isinstance(job.get("families"), dict) else {}
+
+    def side(kind):
+        v = f.get(kind) if isinstance(f.get(kind), dict) else {}
+        own = job.get("role") in v
+        fams = v.get(job.get("role")) if own else v.get("*")
+        return {x for x in fams if isinstance(x, str)} if isinstance(fams, list) else set(), own
+    (prefer, own_p), (avoid, own_a) = side("prefer"), side("avoid")
+    if own_p and not own_a:
+        avoid -= prefer
+    elif own_a and not own_p:
+        prefer -= avoid
+    return prefer, avoid - prefer
+
+
 def routing():
     try:
         return json.loads(read(ROUTING_FILE, "{}") or "{}")
@@ -143,27 +208,66 @@ def pick_route(job, cfg, running):
     """(candidate, None) to start now; (None, None) to wait; (None, reason) when nothing can ever run it."""
     route = job.get("route") or {}
     marks, tried = down_marks(), set(route.get("tried") or [])
+    route.pop("by_preference", None); route.pop("preference_note", None)  # from an earlier pick (before a fallback)
     busy = lambda h: sum(x["job"]["harness"] == h and x["job"]["role"] != "orchestrator" for x in running) \
         >= harness_limit(h)
-    usable, skipped = [], []
-    for c in candidates(job["role"], route.get("slot", "main"), cfg["name"]):
+    listed, usable, skipped = candidates(job["role"], route.get("slot", "main"), cfg["name"]), [], []
+    for c in listed:
         why = ("tried" if ckey(c) in tried else None) or harness_refusal(c["harness"], cfg, job["role"]) \
             or (f"down: {is_down(c, marks)['reason'][:80]}" if is_down(c, marks) else None) or route_problems(job, c)
         (skipped if why else usable).append((c, why))
     low = [(c, w) for c, _ in usable if (w := quota_low(c))]
     if low and len(low) < len(usable):  # prefer candidates with quota left; if none has, try anyway
         usable = [(c, w) for c, w in usable if c not in [x for x, _ in low]]
+        skipped += low
+    # family preference of the task: only reorders what every rule above left usable (stable sort keeps the
+    # routing.json order inside each group): preferred first, avoided last
+    prefer, avoid = family_pref(job)
+    rank = lambda c: 0 if family(c["model"]) in prefer else 2 if family(c["model"]) in avoid else 1
     if not usable:
-        return None, "no usable candidate: " + "; ".join(f"{ckey(c)} ({w})" for c, w in skipped) if skipped \
+        never = "no usable candidate: " + "; ".join(f"{ckey(c)} ({w})" for c, w in skipped) if skipped \
             else f"no candidates for {job['role']}.{route.get('slot', 'main')} in routing.json"
-    first = usable[0][0]
-    if job["role"] == "orchestrator" or not busy(first["harness"]):
-        return first, None
-    if (routing().get("when_busy") or "wait") == "next_subscription":
-        for c, _ in usable[1:]:
-            if c["harness"] not in METERED and not busy(c["harness"]):
-                return c, None
-    return None, None
+        note = (prefer or avoid) and preference_note(job, None, listed, {ckey(c): w for c, w in skipped},
+                                                     prefer, avoid, rank)
+        return None, never + (f"; family preference {note}" if note else "")
+    normal = [c for c, _ in usable]
+    when_busy = routing().get("when_busy")
+
+    def choose(ordered):  # the busy policy on either order; avoided families come last, so they are reached last
+        first = ordered[0]
+        if job["role"] == "orchestrator" or not busy(first["harness"]):
+            return first
+        if when_busy == "next_subscription":
+            return next((c for c in ordered[1:] if c["harness"] not in METERED and not busy(c["harness"])), None)
+        return None
+
+    if not (prefer or avoid):
+        return choose(normal), None
+    ordered = sorted(normal, key=rank)
+    chosen = choose(ordered)
+    if chosen:
+        why = {ckey(c): w for c, w in skipped}
+        if chosen != ordered[0]:
+            why.update((ckey(c), "metered fallback disabled") for c in ordered[1:] if c["harness"] in METERED)
+        route.update(by_preference=chosen != choose(normal),
+                     preference_note=preference_note(job, chosen, listed, why, prefer, avoid, rank))
+    return chosen, None
+
+
+def preference_note(job, chosen, listed, why, prefer, avoid, rank):
+    """Which family preference this pick did not honour and why (the rule that kept it), or None.
+    chosen is None when nothing can run: then only a preferred family can have been missed."""
+    where, out = f"{job['role']}.{(job.get('route') or {}).get('slot', 'main')}", []
+    reasons = lambda group: "; ".join(f"{ckey(c)} ({why.get(ckey(c), 'busy')})" for c in group)
+    got = rank(chosen) if chosen else 1
+    better = [c for c in listed if rank(c) == 0]
+    if prefer and got != 0 and better:  # a slot without such a candidate has nothing to reorder
+        out.append(f"prefer {', '.join(sorted(prefer))} not honoured for {where}: {reasons(better)}")
+    if got == 2:
+        better = [c for c in listed if rank(c) < 2]
+        out.append(f"avoid {', '.join(sorted(avoid))} not honoured for {where}: "
+                   + (reasons(better) if better else "no candidate of another family in routing.json"))
+    return "; ".join(out) or None
 
 
 def harness_failure(d, error):

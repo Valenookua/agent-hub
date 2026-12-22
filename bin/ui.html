@@ -146,7 +146,8 @@ function stepsOf(jobs,id){const kids=jobs.filter(x=>x.parent===id).flatMap(turnV
  return out}
 function jobRow(j,jobs,step){const kids=jobs.filter(x=>x.parent===j.id),r=el('div','job r-'+j.role+(isSel(j)?' sel':''));
  const l1=el('div','l1');if(step)l1.append(el('span','num',String(step.n)));
- l1.append(caret('j:'+j.id,kids.length),el('span','role',j.role),...(j.slot&&j.slot!=='main'?[el('span','slot',j.slot)]:[]),...(step&&step.label?[el('span','lbl',step.label)]:[]),...(j.pipeline||j.track?[Object.assign(el('span','trk trk-'+(j.track||'custom'),j.track||'custom'),{title:j.pipeline||''})]:[]),el('span','m',j.harness+'/'+j.model+(j.effort?'·'+j.effort:'')),el('span','sp'));
+ l1.append(caret('j:'+j.id,kids.length),el('span','role',j.role),...(j.slot&&j.slot!=='main'?[el('span','slot',j.slot)]:[]),...(step&&step.label?[el('span','lbl',step.label)]:[]),...(j.pipeline||j.track?[Object.assign(el('span','trk trk-'+(j.track||'custom'),j.track||'custom'),{title:j.pipeline||''})]:[]),el('span','m',j.harness+'/'+j.model+(j.effort?'·'+j.effort:'')),
+  ...(j.by_preference||j.preference_note?[Object.assign(el('span','slot',j.by_preference?'by preference':'preference not honoured'),{title:'families: '+(j.families||'')+(j.preference_note?'\n'+j.preference_note:'')})]:[]),el('span','sp'));
  if(kids.length&&isColl('j:'+j.id)){const all=descendants(jobs,j.id),run=all.filter(x=>x.status==='running').length,bad=all.filter(x=>FAILISH.includes(x.status)).length;
   l1.append(el('span','m','+'+all.length+' jobs'+(run?', '+run+' running':'')+(bad?', '+bad+' failed/blocked':'')))}
  l1.append(el('span','m',(j.turn>1?'t'+j.turn+(j._of>1?' ↻':'')+' ':'')+dur(j.seconds)+(j.cost?' $'+j.cost:'')),el('span','st '+j.status,j.status));
@@ -380,6 +381,7 @@ async function loadTask(){const r=await fetch('/api/task?project='+encodeURIComp
  const keepY=D.scrollTop,keepX=gScroll(D);D.textContent='';
  const m=el('div','meta');m.append(el('div','','task file'),el('div','',t.path));{const pj=(data?data.jobs:[]).filter(j=>j.project===t.project),rs=pj.filter(j=>j.task_file===t.file),brs=taskBranches(rs.concat(...rs.map(r=>descendants(pj,r.id))));if(brs.length)m.append(el('div','','branch'+(brs.length>1?'es':'')),el('div','',brs.join(', ')))}D.append(el('h2','','Task · '+t.file),m);
  const roots=(data?data.jobs:[]).filter(j=>j.project===t.project&&j.role==='orchestrator'&&j.task_file===t.file).sort((a,b)=>a.id<b.id?-1:1);
+ {const fs=[...new Set(roots.map(r=>r.families).filter(Boolean))];if(fs.length)m.append(el('div','','families'),el('div','',fs.join(' | ')))}
  if(t.usage&&t.usage.runs)D.append(usageStrip(t.usage),modelTable(t.usage.by_model||[],'mods:task',t.usage.time_split?SPLIT:''));
  const nf=(t.findings||[]).length,sw=el('div','viewsw');for(const [k,n] of [['graph','Flow graph'],['find','Findings'+(nf?' ('+nf+')':'')],['brief','Brief & report'],['res','Resources']]){const b=el('button',taskView===k?'on':'',n);b.onclick=()=>{taskView=k;localStorage.setItem('agenthub.taskview',k);loadTask()};sw.append(b)}D.append(sw);
  if(taskView==='graph'){if(!roots.length)D.append(view('(no orchestrator for this task yet)'));
@@ -418,6 +420,7 @@ async function loadDetail(force){if(force)lastDraw='';if(!sel)return;if(sel.task
  if(tab==='graph'&&j.role!=='orchestrator')tab='result';D.append(el('h2','',j.role+' · '+j.id));
  const m=el('div','meta');const add=(k,v)=>{if(v){m.append(el('div','',k),el('div','',v))}};
  add('status',j.status+(j.turn?' (turn '+j.turn+')':''));add('harness',j.harness+' / '+j.model+(j.effort?' · '+j.effort:''));
+ add('families',j.families?j.families+(j.by_preference?' — this pick came from it':''):'');add('not honoured',j.preference_note);
  add('duration',dur(j.seconds));add('output',j.output_mode);add('cost',j.cost?'$'+j.cost:'');add('branch',j.branch);add('parent',j.parent);
  add('workdir',j.job.workdir);add('session',j.job.session);add('inputs',(j.job.inputs||[]).join('\n'));D.append(m);
  D.append(el('h3','','Task'),view(j.job.task));
