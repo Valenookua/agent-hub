@@ -177,6 +177,10 @@ function gRestore(D,xs){[...D.querySelectorAll(SCROLLERS)].forEach((w,i)=>{const
 let lastDraw='';  // skip re-rendering when nothing changed: keeps scroll positions and text selection
 // costs at the 4 decimals they are accounted in, as `agent usage` prints them (fmt_usd): rows add up to the totals
 function usd(x){return '$'+x.toFixed(4)}
+// time and tokens of the usage views as `agent usage` prints them (util.fmt_secs, usage.fmt_tokens; Python rounds
+// a half K to even): the CLI, the orchestrator's usage block and the browser show the same digits
+function cliSecs(n){return dur(n||0)}
+function cliTok(n){n=n||0;if(n>=1e6)return (n/1e6).toFixed(2)+'M';if(n<1e3)return String(n);const q=Math.floor(n/1e3),r=n%1e3;return (r>500||r===500&&q%2?q+1:q)+'K'}
 function fmtTok(n){return !n?'':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?Math.round(n/1e3)+'K':String(n)}
 function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w3.org/2000/svg';
  const W=176,H=60,GX=56,GY=14,PAD=14,HEAD=22;
@@ -351,7 +355,6 @@ function setAll(collapse){if(!data)return;const keys=[...data.projects.map(p=>'p
  for(const p of parents)for(const s of stepsOf(data.jobs,p)){if(s.jobs.length<2)continue;const k='s:'+p+':'+s.n,small=s.jobs.length<=3;
   (collapse===small)?COLL.add(k):COLL.delete(k)}localStorage.setItem('agenthub.collapsed',JSON.stringify([...COLL]));render()}
 async function loadList(){try{data=await (await fetch('/api/jobs')).json();notifyCheck(data);render()}catch(e){$('#srv').textContent='UI not reachable'}}
-function hms(n){n=n||0;const h=Math.floor(n/3600),m=Math.floor(n%3600/60);return h?h+'h'+String(m).padStart(2,'0')+'m':m?m+'m'+String(n%60).padStart(2,'0')+'s':n+'s'}
 function quotaBar(q){const Q=$('#quota');Q.textContent='';
  for(const [h,n] of [['claude-code','claude'],['codex','codex'],['agy','agy']]){const e=q[h];if(!e)continue;const b=el('span','qh');b.append(el('b','',n));
   for(const k of ['5h','7d']){const w=e.windows[k];if(!w)continue;const u=Math.round(w.used),c=el('span','qw '+(w.status==='rejected'||u>=90?'qr':u>=70?'qa':'qg'),k+' '+u+'%');
@@ -359,13 +362,13 @@ function quotaBar(q){const Q=$('#quota');Q.textContent='';
   b.title='as of '+e.as_of.replace('T',' ')+' · '+e.source;Q.append(b)}}
 function usageStrip(u){const t=u.totals||{},S=el('div','kpis');
  const k=(v,l,tip)=>{const b=el('div','kpi');b.append(el('b','',v),el('span','',l));if(tip)b.title=tip;S.append(b)};
- k(hms(u.wall_seconds)+(t.running?' …':''),'wall time',(u.started||'')+' → '+(u.finished||''));
- k(hms(t.agent_seconds),'agent time','sum over all roles and runs');
- k(fmtTok(t.tokens)||'0','tokens','input '+fmtTok(t.input)+' · cached '+fmtTok(t.cached)+' · output '+fmtTok(t.output));
+ k(cliSecs(u.wall_seconds)+(t.running?' …':''),'wall time',(u.started||'')+' → '+(u.finished||''));
+ k(cliSecs(t.agent_seconds),'agent time','sum over all roles and runs');
+ k(cliTok(t.tokens),'tokens','input '+cliTok(t.input)+' · cached '+cliTok(t.cached)+' · output '+cliTok(t.output));
  k(usd(t.billed_usd||0),'billed','metered providers (billed per token)');
  if(t.plan_usd)k('≈'+usd(t.plan_usd),'plan-covered','notional cost reported by subscription harnesses');
  k(String(u.runs),'runs','');
- for(const p of u.by_provider||[])k(hms(p.seconds)+' · '+(fmtTok(p.input+p.cached+p.output)||'0'),p.harness,p.provider+(p.partial?' (partial)':''));
+ for(const p of u.by_provider||[])k(cliSecs(p.seconds)+' · '+cliTok(p.input+p.cached+p.output),p.harness,p.provider+(p.partial?' (partial)':''));
  return S}
 // per-model rows (harness, provider, model) of a task or of the stats, accounted as `agent usage` does; long lists start collapsed
 const SPLIT='time of a run with several models is split by their output tokens (estimate)';
@@ -374,7 +377,7 @@ function modelTable(rows,key,note){const d=el('details','mods'),dflt=rows.length
  d.append(el('summary','m','per model ('+rows.length+')'+(note?' · '+note:'')));
  const tb=el('table','fnd'),hr=el('tr');for(const h of ['harness','provider','model','runs','agent time','tokens','billed','plan-covered'])hr.append(el('th','',h));tb.append(hr);
  for(const m of rows){const tr=el('tr'),ids=(m.ids||[]).filter(i=>i!==m.model);
-  for(const v of [m.harness,m.provider,m.model+(ids.length?' ('+ids.join(', ')+')':''),String(m.runs),hms(m.seconds),fmtTok(m.tokens)||'0',
+  for(const v of [m.harness,m.provider,m.model+(ids.length?' ('+ids.join(', ')+')':''),String(m.runs),cliSecs(m.seconds),cliTok(m.tokens),
    m.billed_usd?usd(m.billed_usd):'—',m.plan_usd?'≈'+usd(m.plan_usd):'—'])tr.append(el('td','',v));tb.append(tr)}
  d.append(tb);return d}
 async function loadTask(){const r=await fetch('/api/task?project='+encodeURIComponent(sel.project)+'&name='+encodeURIComponent(sel.task));

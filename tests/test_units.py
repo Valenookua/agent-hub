@@ -374,7 +374,7 @@ class Units(unittest.TestCase):
         self.assertIn("| $0.1370 (billed) |", text)
         self.assertIn("| 10s | 2 | $0.0060 |", stats_md)
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        self.assertNotIn("toFixed(2)", ui)
+        self.assertNotRegex(ui, r"_usd\b[^;,]{0,8}\.toFixed\([0-35-9]\)")  # every cost goes through usd()
         self.assertIn("function usd(x){return '$'+x.toFixed(4)}", ui)
 
     def test_stats_account_per_model_as_usage_does(self):
@@ -429,6 +429,37 @@ class Units(unittest.TestCase):
         for name, text in (("orchestrator block", block), ("ui resources", ui_task["usage_md"]), ("agent stats", cli_stats)):
             self.assertIn(table, text, name)
         self.assertNotIn("## Per model", ui_stats["md"])  # the UI draws it as its own collapsible table
+        # the browser renders those rows with the digits of the CLI table: time, tokens and costs
+        cells = lambda m: [fmt(m[k]) if m[k] else "—" for k, fmt in (("billed_usd", usage.fmt_usd),
+                                                                    ("plan_usd", lambda x: usage.fmt_usd(x, True)))]
+        rows = [[usage.fmt_secs(m["seconds"]), usage.fmt_tokens(m["tokens"]), *cells(m)] for m in cli_usage["by_model"]]
+        self.assertEqual([r.split(" | ")[4:8] for r in table.split("\n")[2:]], [[*r[:3], r[3] + " |"] for r in rows])
+        self.assertEqual(self._ui_render(
+            "out=d.rows.map(m=>[cliSecs(m.seconds),cliTok(m.tokens),m.billed_usd?usd(m.billed_usd):'—',"
+            "m.plan_usd?'≈'+usd(m.plan_usd):'—'])", rows=ui_task["usage"]["by_model"]), rows)
+
+    def _ui_render(self, expr, **data):
+        """Evaluate expr (setting `out`) with the UI's number formatters under node, on data `d`; skips without node."""
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text().splitlines()
+        js = "\n".join(x for x in ui if x.startswith(("function dur(", "function usd(", "function cliSecs(", "function cliTok(")))
+        p = subprocess.run(["node", "-e", js + "\nconst d=JSON.parse(require('fs').readFileSync(0,'utf8'));let out;"
+                            + expr + ";process.stdout.write(JSON.stringify(out))"],
+                           input=json.dumps(data), capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_the_ui_prints_usage_numbers_as_the_cli_does(self):
+        n = [0, 7, 999, 1000, 1499, 1500, 2500, 3500, 999499, 999500, 999999, 1000000, 1234567, 1235000, 9995000, 123456789]
+        s = [0, 59, 60, 61, 3599, 3661, 86399, 90061]
+        c = [0.0001, 0.006, 0.012, 0.125, 0.9, 1.02, 12.3456, 0.1 + 0.2]
+        got = self._ui_render("out=[d.n.map(cliTok),d.s.map(cliSecs),d.c.map(usd)]", n=n, s=s, c=c)
+        self.assertEqual(got, [[usage.fmt_tokens(x) for x in n], [usage.fmt_secs(x) for x in s], [usage.fmt_usd(x) for x in c]])
+        self.assertEqual((got[0][12], got[1][5]), ("1.23M", "61m01s"))  # not 1.2M and 1h01m
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        views = ui[ui.index("function usageStrip("):ui.index("async function loadTask(")]  # usage strip, model table
+        self.assertNotRegex(views, r"fmtTok\(|hms\(|dur\(|toFixed\(")  # they format only through cliSecs, cliTok, usd
 
     def test_pair_families_hold_whichever_half_is_routed_first(self):
         rules = {"constraints": {"architect.helper": {"other_family_than": "architect.main"},
