@@ -676,6 +676,80 @@ class Units(unittest.TestCase):
         finally:
             server.change_size = old
 
+    @staticmethod
+    def _ran(h, m, *models):
+        """Runs of a job routed to h/m whose harness reported these (model, output tokens)."""
+        return [{"turn": 1, "harness": h, "model": m, "seconds": 5, "status": "done", "input": 10, "cached": 0,
+                 "output": sum(o for _, o in models), "cost_usd": 0.0,
+                 "models": [{"model": x, "provider": None, "input": 5, "cached": 0, "output": o, "cost_usd": 0.0}
+                            for x, o in models]}]
+
+    def test_a_reviewer_counts_once_as_the_model_it_reported(self):
+        self.assertEqual(routing.job_model({"harness": "opencode", "model": "mai-code-2",
+                                            "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))}),
+                         "gpt-6.2-sol")
+        opus = self._ran("claude-code", "claude-opus-5-5", ("claude-opus-5-5", 300), ("claude-haiku-4-5-20251001", 100))
+        self.assertEqual(routing.job_model({"harness": "claude-code", "model": "claude-opus-5-5", "runs": opus}),
+                         "claude-opus-5.5")  # the model that did most of the work, not every model it named
+        fell_back = self._ran("opencode", "grok-4.7", ("grok-4.7", 9))  # an earlier attempt on another candidate
+        self.assertEqual(routing.job_model({"harness": "codex", "model": "gpt-6.2-sol", "runs": fell_back}), "gpt-6.2-sol")
+        P = "seen"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00")
+        mk("w", role="implementer", parent="o", harness="agy", model="gemini-4-neon-high",
+           started="2026-12-22T10:01:00", finished="2026-12-22T10:05:00")
+        rv = lambda i, h, m, runs=(): mk(i, role="reviewer", parent="o", harness=h, model=m, runs=list(runs),
+                                         started="2026-12-22T10:06:00", finished="2026-12-22T10:09:00")
+        problems = lambda: " ".join(server.pipeline_problems(P, "o"))
+        rv("r1", "claude-code", "claude-opus-5-5", opus)  # Opus with Haiku inside: one reviewer, one model
+        self.assertIn("was reviewed by 1 model(s) of another family", problems())
+        rv("r2", "opencode", "kimi-k3.1-pro", self._ran("opencode", "kimi-k3.1-pro", ("claude-opus-5-5", 40)))
+        self.assertIn("was reviewed by 1 model(s) of another family", problems())  # routed as Kimi, ran Opus
+        rv("r3", "codex", "gpt-6.2-sol")
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
+        old = server.change_size
+        server.change_size = lambda w: (16, 500)
+        try:  # a large change: three reviewer jobs, two models (Opus twice, Sol)
+            self.assertIn("reviewed by 2 model(s); use review:triple", problems())
+            rv("r4", "opencode", "mai-code-2", self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50)))
+            self.assertIn("reviewed by 2 model(s); use review:triple", problems())  # routed as MAI, ran Sol
+            rv("r5", "opencode", "grok-4.7")  # names no model: counts as routed
+            self.assertEqual(server.pipeline_problems(P, "o"), [])
+        finally:
+            server.change_size = old
+        # the family of a writer that reported another model than its route: Sol no longer counts as foreign
+        jobs.save_job(config.JOBS / P / "w", {"id": "w", "project": P, "branch": "feat/f", "role": "implementer",
+                                              "parent": "o", "harness": "opencode", "model": "grok-4.7",
+                                              "started": "2026-12-22T10:01:00", "finished": "2026-12-22T10:05:00",
+                                              "runs": self._ran("opencode", "grok-4.7", ("gpt-6.3-astra", 70))})
+        self.assertEqual(server.pipeline_problems(P, "o"), [])  # Opus and Grok are foreign to an OpenAI writer
+        (config.JOBS / P / "r5" / "status").write_text("failed")
+        self.assertIn("was reviewed by 1 model(s) of another family than its own (openai)", problems())
+
+    def test_routing_avoids_the_model_a_sibling_reported(self):
+        P = "seenr"
+        rules = {"constraints": {"reviewer.main": {"other_family_than": "implementer.main"},
+                                 "reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        base = {"project": P, "parent": "o", "branch": "feat/x"}
+        self._job_dir(P, "w", {**base, "id": "w", "role": "implementer", "harness": "opencode", "model": "grok-4.7",
+                               "runs": self._ran("opencode", "grok-4.7", ("claude-opus-5-5", 90))}, "done")
+        self._job_dir(P, "r1", {**base, "id": "r1", "role": "reviewer", "harness": "opencode", "model": "mai-code-2",
+                                "route": {"slot": "main"}, "turn": 2,
+                                "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))}, "running")
+        main = {**base, "id": "r0", "role": "reviewer", "harness": "auto", "model": "reviewer.main", "route": {"slot": "main"}}
+        second = {**base, "id": "r2", "role": "reviewer", "harness": "auto", "model": "reviewer.second",
+                  "route": {"slot": "second"}}
+        old = routing.routing
+        routing.routing = lambda: rules
+        try:
+            self.assertEqual(routing.route_problems(main, {"model": "claude-sonnet-5-5"}),
+                             "same model family as implementer.main")  # the writer ran Opus, not Grok
+            self.assertIsNone(routing.route_problems(main, {"model": "grok-4.7"}))
+            self.assertEqual(routing.route_problems(second, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}))  # its route, not what it ran
+        finally:
+            routing.routing = old
+
     def test_a_clean_stop_records_the_run_when_it_stops(self):
         job = {"id": "s1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,
                "started": "2026-12-22T10:00:00"}

@@ -141,8 +141,26 @@ def ckey(c):
     return f"{c['harness']}/{c['model']}" + (f"/{c['effort']}" if c.get("effort") else "")
 
 
+def job_model(job):
+    """The one model (canonical id) a job counts as in every distinctness rule: the model its runs on the current
+    route reported doing most of the work (most output tokens, then most tokens; a harness can name helper models
+    too, e.g. Haiku inside an Opus run), else the routed model (no runs yet, or a harness that names none). A job
+    counts once, whatever its runs reported."""
+    routed, seen = job.get("model"), {}
+    for r in job.get("runs") or []:
+        if not isinstance(r, dict) or (r.get("harness"), r.get("model") or routed) != (job.get("harness"), routed):
+            continue  # an earlier attempt that fell back to another candidate
+        for m in r.get("models") or []:
+            if isinstance(m, dict):
+                w = seen.setdefault(canonical_model(m.get("model") or routed), [0, 0])
+                w[0] += m.get("output") or 0
+                w[1] += sum(m.get(k) or 0 for k in ("input", "cached", "output"))
+    best = max(seen.items(), key=lambda kv: (kv[1], kv[0] == canonical_model(routed)), default=None)
+    return best[0] if best and best[1] > [0, 0] else canonical_model(routed)
+
+
 def sibling_models(job, role, slot):
-    """Models (canonical ids) already bound to other jobs of the same parent and branch in role.slot (or the latest
+    """Models (job_model) already bound to other jobs of the same parent and branch in role.slot (or the latest
     implementer)."""
     out = set()
     pdir = JOBS / job["project"]
@@ -157,10 +175,10 @@ def sibling_models(job, role, slot):
             continue
         if role in ("implementer", "researcher"):  # the latest one of that slot on this branch (explicit jobs count as main)
             if job.get("branch") and o.get("branch") == job["branch"]:
-                out = {canonical_model(o.get("model"))}
+                out = {job_model(o)}
             continue
         if o.get("parent") == job.get("parent") and o.get("branch") == job.get("branch"):
-            out.add(canonical_model(o.get("model")))
+            out.add(job_model(o))
     return out
 
 
