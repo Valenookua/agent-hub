@@ -295,6 +295,17 @@ class Units(unittest.TestCase):
         self.assertIn("claude-code/claude-opus-5-5 (busy)", job["route"]["preference_note"])
         self.assertIn("opencode/claude-sonnet-5-5 (metered fallback disabled)", job["route"]["preference_note"])
 
+    def test_requeued_fallback_clears_the_previous_pick_before_scheduling(self):
+        families = {"prefer": {"*": ["openai"]}}
+        job = {"role": "implementer", "harness": "codex", "model": "gpt-6.2-sol", "turn": 1,
+               "families": families, "route": {"slot": "main", "bound": "codex/gpt-6.2-sol",
+                                             "by_preference": True, "preference_note": "previous pick"}}
+        self.assertTrue(server.fallback(self.d, job, "quota", "quota exhausted"))
+        self.assertEqual((self.d / "status").read_text(), "queued")
+        saved = jobs.load_job(self.d)
+        self.assertEqual((saved["harness"], saved["families"]), ("auto", families))
+        self.assertEqual(set(saved["route"]), {"slot", "tried", "fallbacks"})
+
     def test_allowed_quota_telemetry_is_not_a_quota_error(self):
         (self.d / "stdout.log").write_text(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
             "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.2}}) + "\n")
