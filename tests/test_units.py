@@ -274,6 +274,9 @@ class Units(unittest.TestCase):
             other = usage.run_parts({**recorded, "models": [{"model": "x-ai/grok-4.7", "provider": "github-copilot",
                                                              "output": 1}]})
             self.assertEqual([k for k, _ in other], [("opencode", "github-copilot", "grok-4.7")])
+            legacy = usage.run_parts({**recorded, "models": [{"model": "github-copilot/grok-4.7", "output": 1}]})
+            self.assertEqual([k for k, _ in legacy], [("opencode", "github-copilot", "grok-4.7")])
+            self.assertIsNone(recorded["models"][0]["provider"])
 
     def _per_model_task(self, P):
         """One task: two models through opencode, Neon through agy and through opencode, a claude-code run that used
@@ -774,6 +777,16 @@ class Units(unittest.TestCase):
         self.assertEqual(server.pipeline_problems(P, "o"), [])  # Opus and Grok are foreign to an OpenAI writer
         (config.JOBS / P / "r5" / "status").write_text("failed")
         self.assertIn("was reviewed by 1 model(s) of another family than its own (openai)", problems())
+
+    def test_reviewer_identity_uses_the_route_for_unnamed_runs_and_skips_prior_efforts(self):
+        job = {"harness": "opencode", "model": "mai-code-2", "effort": "high"}
+        named = {**job, "models": [{"model": "gpt-6.2-sol"}]}
+        self.assertEqual(routing.job_model({**job, "runs": [named]}), "gpt-6.2-sol")
+        named["models"][0]["output"] = 2
+        unnamed = {**job, "output": 25}
+        self.assertEqual(routing.job_model({**job, "runs": [named, unnamed]}), "mai-code-2")
+        prior = {**job, "effort": "medium", "models": [{"model": "grok-4.7", "output": 200}]}
+        self.assertEqual(routing.job_model({**job, "runs": [prior, named]}), "gpt-6.2-sol")
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"

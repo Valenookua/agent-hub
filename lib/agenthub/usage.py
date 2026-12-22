@@ -43,7 +43,7 @@ def run_usage(harness, raw):
     models = {}
 
     def per_model(mid, i, c, o, cost=0.0, provider=None):
-        m = models.setdefault((mid, provider), {"model": mid, **({"provider": provider} if provider else {}),
+        m = models.setdefault((mid, provider), {"model": mid, **({"provider": provider} if harness == "opencode" else {}),
                                                 "input": 0, "cached": 0, "output": 0, "cost_usd": 0.0})
         m["input"] += i; m["cached"] += c; m["output"] += o; m["cost_usd"] += cost
 
@@ -217,10 +217,13 @@ def run_parts(r, job=None):
         return [(routed_key, dict(whole, ids=[routed] if routed else []))]
     groups = {}  # reported ids of one model (effort variants, snapshots) are one part
     for m in reported:
-        # a reported id is never split at "/" (OpenRouter's x-ai/grok-4.7 is a model, not provider x-ai): the provider
-        # is the one reported with it, else the route's
         mid = m.get("model")
-        key = (routed_key[0], (m.get("provider") or routed_key[1]).lower(), canonical_model(mid)) if mid else routed_key
+        key = routed_key
+        if mid and "provider" in m:
+            # Current OpenCode records store a provider field even when the event omits it.
+            key = (routed_key[0], (m["provider"] or routed_key[1]).lower(), canonical_model(mid) or "?")
+        elif mid:
+            key = model_key(h, mid, routed_key[1])  # Older records may have encoded the provider in the model ID.
         mid = mid or routed
         g = groups.setdefault(key, {"ids": [], **{k: 0 for k in (*TOKENS, "cost_usd")}})
         g["ids"] += [mid] if mid and mid not in g["ids"] else []

@@ -147,16 +147,18 @@ def job_model(job):
     too, e.g. Haiku inside an Opus run), else the routed model (no runs yet, or a harness that names none). A job
     counts once, whatever its runs reported."""
     routed, seen = job.get("model"), {}
+    routed_id = canonical_model(routed)
+    route = (job.get("harness"), routed, job.get("effort"))
     for r in job.get("runs") or []:
-        if not isinstance(r, dict) or (r.get("harness"), r.get("model") or routed) != (job.get("harness"), routed):
+        if not isinstance(r, dict) or (r.get("harness"), r.get("model") or routed, r.get("effort")) != route:
             continue  # an earlier attempt that fell back to another candidate
-        for m in r.get("models") or []:
-            if isinstance(m, dict):
-                w = seen.setdefault(canonical_model(m.get("model") or routed), [0, 0])
-                w[0] += m.get("output") or 0
-                w[1] += sum(m.get(k) or 0 for k in ("input", "cached", "output"))
-    best = max(seen.items(), key=lambda kv: (kv[1], kv[0] == canonical_model(routed)), default=None)
-    return best[0] if best and best[1] > [0, 0] else canonical_model(routed)
+        models = [m for m in r.get("models") or [] if isinstance(m, dict)]
+        for m in models or [r]:
+            model = canonical_model(m.get("model")) or routed_id
+            w = seen.setdefault(model, [0, 0])
+            w[0] += m.get("output") or 0
+            w[1] += sum(m.get(k) or 0 for k in ("input", "cached", "output"))
+    return max(seen, key=lambda model: (seen[model], model == routed_id), default=routed_id)
 
 
 def sibling_models(job, role, slot):
