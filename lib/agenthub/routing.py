@@ -142,16 +142,10 @@ def ckey(c):
 
 
 def run_model(run, routed=None):
-    """The model (canonical id) one run counts as: the one it reported doing most of its work (most output tokens,
-    then most tokens; a harness can name helper models too, e.g. Haiku inside an Opus run, and a step that named none
-    ran the route), else its routed model."""
-    routed_id, seen = canonical_model(run.get("model") or routed), {}
-    for m in run.get("models") or []:
-        if isinstance(m, dict):
-            w = seen.setdefault(canonical_model(m.get("model")) or routed_id, [0, 0])
-            w[0] += m.get("output") or 0
-            w[1] += sum(m.get(k) or 0 for k in ("input", "cached", "output"))
-    return max(seen, key=lambda x: (seen[x], x == routed_id), default=routed_id)
+    """The model (canonical id) one run counts as: the primary model its harness reported (the one that ran the
+    session, see usage.run_usage), else its routed model. Never token volume: a helper such as Haiku inside an Opus
+    run can write more tokens than the reviewer itself; its usage stays in the per-model accounting."""
+    return canonical_model(run.get("primary_model")) or canonical_model(run.get("model") or routed)
 
 
 def job_model(job, status=None):
@@ -170,11 +164,19 @@ def job_model(job, status=None):
     return canonical_model(job.get("model"))
 
 
-def bound_models(job, status):
-    """Models a sibling job holds: the one it counts as (job_model) and, while it can still run a turn (queued,
-    running, interrupted), the model it is routed to: a continuation runs the route, whatever an earlier turn ran."""
-    out = {job_model(job, status)}
+def can_continue(job, status):
+    """Whether a job can still run a turn on its route: queued, running or interrupted, or finished in a way `agent
+    reply` continues (done, blocked, failed or timeout, with its agent session or held before it started)."""
     if status not in FINAL:
+        return True
+    return status not in ("rejected", "cancelled") and bool(job.get("session") or job.get("not_started"))
+
+
+def bound_models(job, status):
+    """Models a sibling job holds: the one it counts as (job_model) and, while it can still run a turn (can_continue),
+    the model it is routed to: a reply or recovery runs the route, whatever an earlier turn ran."""
+    out = {job_model(job, status)}
+    if can_continue(job, status):
         out.add(canonical_model(job.get("model")))
     return out
 

@@ -33,6 +33,9 @@ def run_usage(harness, raw):
     models: the same numbers per model id as the harness reported it (agy's init event, Claude's per-result usage,
     opencode steps that name their model; None = a step that named none); absent when it names no model (codex):
     the run then counts to its routed model.
+    primary_model: the model the harness says ran the session itself (Claude's init event, agy's init event, the first
+    model opencode's own session names), absent when it names none. It is the run's identity in the distinctness rules
+    (routing.run_model); helper models keep their tokens and cost in `models` but never become the identity.
     OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route; its
     providerID is kept apart in `provider` (modelID is never split: OpenRouter's x-ai/grok-4.7 is one model id).
     A model without providerID uses the route's provider. A step without a model uses the full route passed via `-m`.
@@ -75,19 +78,27 @@ def run_usage(harness, raw):
             u.update(steps)
         if reported:
             per_model(reported, u["input"], u["cached"], u["output"])
+            u["primary_model"] = reported
     elif harness == "opencode":
+        main = None  # the run's own session: the first one its events name
         for e in _events(raw):
             p = e.get("part") or {}
+            sid = e.get("sessionID") or p.get("sessionID")
+            main = main or sid
             if p.get("type") == "step-finish":
                 t = p.get("tokens") or {}
                 step = (t.get("input") or 0, (t.get("cache") or {}).get("read") or 0,
                         (t.get("output") or 0) + (t.get("reasoning") or 0), p.get("cost") or 0)
                 u["input"] += step[0]; u["cached"] += step[1]; u["output"] += step[2]; u["cost_usd"] += step[3]
+                mid = p.get("modelID") or e.get("modelID")
+                if mid and "primary_model" not in u and sid in (None, main):
+                    u["primary_model"] = mid
                 # kept apart: an OpenRouter modelID such as x-ai/grok-4.7 names no provider
-                per_model(p.get("modelID") or e.get("modelID"), *step,
-                          provider=p.get("providerID") or e.get("providerID"))
+                per_model(mid, *step, provider=p.get("providerID") or e.get("providerID"))
     elif harness == "claude-code":
         for e in _events(raw):
+            if e.get("type") == "system" and e.get("subtype") == "init" and e.get("model"):
+                u.setdefault("primary_model", e["model"])  # the session's model; helpers (Haiku) never start one
             if e.get("type") == "result":
                 x = e.get("usage") or {}
                 u["input"] += (x.get("input_tokens") or 0) + (x.get("cache_creation_input_tokens") or 0)

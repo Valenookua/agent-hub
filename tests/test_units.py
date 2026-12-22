@@ -763,9 +763,11 @@ class Units(unittest.TestCase):
 
     @staticmethod
     def _ran(h, m, *models):
-        """Runs of a job routed to h/m whose harness reported these (model, output tokens)."""
+        """Runs of a job routed to h/m whose harness reported these (model, output tokens), the first named one as the
+        model that ran the session (primary_model)."""
+        primary = next((x for x, _ in models if x), None)
         return [{"turn": 1, "harness": h, "model": m, "seconds": 5, "status": "done", "input": 10, "cached": 0,
-                 "output": sum(o for _, o in models), "cost_usd": 0.0,
+                 "output": sum(o for _, o in models), "cost_usd": 0.0, **({"primary_model": primary} if primary else {}),
                  "models": [{"model": x, "provider": None, "input": 5, "cached": 0, "output": o, "cost_usd": 0.0}
                             for x, o in models]}]
 
@@ -822,7 +824,9 @@ class Units(unittest.TestCase):
         self.assertEqual(jm(sol, run(2, "done")), "mai-code-2")  # it named no model: the route
         self.assertEqual(jm(sol, run(2, "done", ("kimi-k3.1-pro", 0))), "kimi-k3.1-pro")  # named, even without tokens
         self.assertEqual(jm(sol, run(2, "failed", ("grok-4.7", 5)), run(3, "interrupted", ("grok-4.7", 5))), "gpt-6.2-sol")
-        self.assertEqual(jm(run(1, "done", ("gpt-6.2-sol", 2), (None, 25))), "mai-code-2")  # steps that named none
+        self.assertEqual(jm(run(1, "done", ("gpt-6.2-sol", 2), ("grok-4.7", 900))), "gpt-6.2-sol")  # never token volume
+        unmarked = {k: v for k, v in run(1, "done", ("gpt-6.2-sol", 50)).items() if k != "primary_model"}
+        self.assertEqual(jm(unmarked), "mai-code-2")  # models without a primary one: the route
         self.assertEqual(jm(run(1, "done", ("grok-4.7", 200), effort="medium")), "mai-code-2")  # an earlier candidate
         self.assertEqual(jm(), "mai-code-2")
         # the pipeline: a re-review after the final write counts as what that turn ran, not as the longer first turn
@@ -874,11 +878,82 @@ class Units(unittest.TestCase):
             finished = json.loads((sibling / "job.json").read_text())
             finished["runs"].append({**finished["runs"][0], "turn": 2})
             jobs.save_job(sibling, finished)
-            (sibling / "status").write_text("done")  # finished: only what it ran
+            (sibling / "status").write_text("done")  # finished without a session: only what it ran
             self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}))
             self.assertEqual(routing.route_problems(second, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            # with its session `agent reply` can resume it on MAI: held while it is done, blocked, failed or timed out
+            jobs.save_job(sibling, {**finished, "session": "ses_1"})
+            for status in ("done", "blocked", "failed", "timeout"):
+                (sibling / "status").write_text(status)
+                self.assertEqual(routing.route_problems(second, {"model": "mai-code-2"}), "same model as reviewer.main",
+                                 status)
+            for status in ("cancelled", "rejected"):  # a reply never continues these
+                (sibling / "status").write_text(status)
+                self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}), status)
         finally:
             routing.routing = old
+
+    def test_a_helper_model_never_becomes_the_reviewer(self):
+        ev = lambda *es: "\n".join(json.dumps(e) for e in es)
+        cc = usage.run_usage("claude-code", ev(
+            {"type": "system", "subtype": "init", "session_id": "s", "model": "claude-opus-5-5"},
+            {"type": "result", "total_cost_usd": 0.5, "usage": {"input_tokens": 10, "output_tokens": 1000},
+             "modelUsage": {"claude-opus-5-5": {"inputTokens": 5, "outputTokens": 100, "costUSD": 0.4},
+                            "claude-haiku-4-5-20251001": {"inputTokens": 5, "outputTokens": 900, "costUSD": 0.1}}}))
+        self.assertEqual(cc["primary_model"], "claude-opus-5-5")
+        self.assertEqual({m["model"]: (m["output"], m["cost_usd"]) for m in cc["models"]},  # its usage is kept
+                         {"claude-opus-5-5": (100, 0.4), "claude-haiku-4-5-20251001": (900, 0.1)})
+        step = lambda sid, mid: {"type": "step_finish", "sessionID": sid,
+                                 "part": {"type": "step-finish", "sessionID": sid, "modelID": mid, "tokens": {"output": 9}}}
+        oc = usage.run_usage("opencode", ev({"type": "step_start", "sessionID": "ses_main", "part": {"type": "step-start"}},
+                                            step("ses_child", "grok-4.7"), step("ses_main", "gpt-6.2-sol")))
+        self.assertEqual(oc["primary_model"], "gpt-6.2-sol")  # its own session, not a helper session that spoke first
+        self.assertNotIn("primary_model", usage.run_usage("codex", ev({"type": "turn.completed", "usage": {}})))
+        # a Gemini writer reviewed by Opus (with a busier Haiku helper) and by Opus again through opencode: one model
+        P = "helper"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", "parent": "o", "turn": 1,
+                                                 "started": "2026-12-22T10:06:00", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", parent=None)
+        mk("w", role="implementer", harness="agy", model="gemini-4-neon-high", started="2026-12-22T10:01:00",
+           finished="2026-12-22T10:05:00")
+        mk("r1", role="reviewer", harness="claude-code", model="claude-opus-5-5",
+           runs=[{"turn": 1, "harness": "claude-code", "model": "claude-opus-5-5", "status": "done", **cc}])
+        mk("r2", role="reviewer", harness="opencode", model="kimi-k3.1-pro",
+           runs=self._ran("opencode", "kimi-k3.1-pro", ("claude-opus-5-5", 40)))
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        mk("r3", role="reviewer", harness="codex", model="gpt-6.2-sol")
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
+
+    def test_a_reply_never_resumes_a_route_another_slot_holds(self):
+        repo = TMP / "replyrepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "rp", "repo": str(repo), "parallel": 5})
+        base = {"project": "rp", "repo": str(repo), "role": "reviewer", "parent": "o", "session": "ses", "turn": 1}
+        # main was routed to MAI and ran Sol; second got MAI (bound before routes of finished jobs were held)
+        m1 = self._job_dir("rp", "m1", {**base, "id": "m1", "harness": "opencode", "model": "mai-code-2",
+                                        "route": {"slot": "main"},
+                                        "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))}, "done")
+        s1 = self._job_dir("rp", "s1", {**base, "id": "s1", "harness": "opencode", "model": "mai-code-2",
+                                        "route": {"slot": "second"}}, "done")
+        (m1 / "result.md").write_text("Summary: review\n\nSTATUS: done\n")
+        (m1 / "pending_reply.json").write_text(json.dumps({"message": "recheck", "inputs": [], "from": "o", "at": "t"}))
+        (m1 / "status").write_text("queued")  # what `agent reply` leaves
+        rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        started, old = [], (server.start_job, routing.routing)
+        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        routing.routing = lambda: rules
+        try:
+            server.schedule([], [None])
+            self.assertEqual((started, (m1 / "status").read_text()), ([], "blocked"))  # no harness ran
+            self.assertIn("breaks a routing rule now (same model as reviewer.second)", (m1 / "result.md").read_text())
+            self.assertTrue((m1 / "pending_reply.json").exists())  # delivered once the conflict is gone
+            jobs.save_job(s1, {**jobs.load_job(s1), "model": "kimi-k3.1-pro"})
+            (m1 / "status").write_text("queued")
+            server.schedule([], [None])
+            self.assertEqual(started, ["m1"])
+        finally:
+            server.start_job, routing.routing = old
+            (m1 / "status").write_text("done")  # the stub never started it: keep it out of later queues
 
     def test_a_clean_stop_records_the_run_when_it_stops(self):
         job = {"id": "s1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,
