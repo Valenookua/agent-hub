@@ -39,6 +39,7 @@ header button{font:inherit;font-size:12px;padding:2px 8px;border:1px solid var(-
 .gwrap{overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:6px}
 .gwrap svg text{font:12px -apple-system,system-ui,sans-serif;fill:var(--fg)}.gwrap svg .gm{fill:var(--mut);font-size:11px}.gwrap svg .gh{font-weight:700;font-size:11px}
 .gwrap svg g.node{cursor:pointer}.gwrap svg g.node:hover rect.box{stroke-width:2.5}
+.gwrap svg.hl g.node:not(.on){opacity:.35}.gwrap svg.hl path.arc:not(.on){opacity:.12}.gwrap svg.hl path.arc.on{opacity:1;stroke-width:2.2}
 .viewsw{display:flex;gap:4px;margin:10px 0}.viewsw button{font:inherit;font-size:12px;padding:3px 10px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer}.viewsw button.on{border-color:var(--run);color:var(--run)}
 h2{font-size:15px;margin:4px 0 8px}h3{font-size:13px;margin:16px 0 6px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
 #quota{display:flex;gap:10px;margin-left:14px;font-size:12px}.qh{display:inline-flex;gap:4px;align-items:center}.qh b{font-weight:600}.qw{padding:0 6px;border-radius:8px}.qg{background:#2e7d3226;color:#43a047}.qa{background:#f9a82533;color:#e69500}.qr{background:#c6282833;color:#ef5350}
@@ -175,7 +176,7 @@ function fmtTok(n){return !n?'':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?Math.round(
 function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w3.org/2000/svg';
  const W=176,H=60,GX=56,GY=14,PAD=14,HEAD=22;
  const cols=[{role:'orchestrator',label:'',jobs:[root],n:0},...steps];
- const maxN=Math.max(...cols.map(c=>c.jobs.length)),ARC=cols.some(c=>c.jobs.some(j=>j._of>1))?30:0;const width=PAD*2+cols.length*W+(cols.length-1)*GX,height=PAD*2+HEAD+maxN*H+(maxN-1)*GY+ARC;
+ const maxN=Math.max(...cols.map(c=>c.jobs.length)),NARC=cols.reduce((n,c)=>n+c.jobs.filter(j=>j._of>1&&j._t>1).length,0),ARC=NARC?16+NARC*7:0;const width=PAD*2+cols.length*W+(cols.length-1)*GX,height=PAD*2+HEAD+maxN*H+(maxN-1)*GY+ARC;
  const svg=document.createElementNS(NS,'svg');svg.setAttribute('width',width);svg.setAttribute('height',height);
  const mk=(t,a,txt)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e};
  const css=getComputedStyle(document.body),SC={running:'#2f6fde',queued:'#2f6fde',done:'#2a8a4a',blocked:'#b7791f',timeout:'#b7791f',interrupted:'#b7791f',failed:'#c53b3b',rejected:'#c53b3b',cancelled:'#c53b3b'};
@@ -187,7 +188,7 @@ function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w
    for(const y of ys)svg.append(mk('path',{d:`M${x+W},${y} H${bus}`,stroke:'#8a8a90',fill:'none','stroke-width':1.4}));
    const lo=Math.min(...ys,...ys2),hi=Math.max(...ys,...ys2);if(hi>lo)svg.append(mk('path',{d:`M${bus},${lo} V${hi}`,stroke:'#8a8a90',fill:'none','stroke-width':1.4}));
    for(const y of ys2)svg.append(mk('path',{d:`M${bus},${y} H${nx-2}`,stroke:'#8a8a90',fill:'none','stroke-width':1.4,'marker-end':'url(#ar)'}))}
-  c.jobs.forEach((j,k)=>{const y=nodeY(c,k),g=mk('g',{class:'node'});const sc=SC[j.status]||'#888',rc=RC[j.role]||'#888';
+  c.jobs.forEach((j,k)=>{const y=nodeY(c,k),g=mk('g',{class:'node','data-s':j._of>1?j.id:''});const sc=SC[j.status]||'#888',rc=RC[j.role]||'#888';
    g.append(mk('rect',{class:'box',x,y,width:W,height:H,rx:8,fill:css.getPropertyValue('--card')||'#fff',stroke:sc,'stroke-width':isSel(j)?3:1.6}));(pos[j.id]=pos[j.id]||[]).push({x,y,t:j._t,rc});
    g.append(mk('rect',{x,y,width:5,height:H,rx:2,fill:rc}));
    g.append(mk('text',{x:x+12,y:y+17},j.role+(j.slot&&j.slot!=='main'?' · '+j.slot:'')+(j._of>1?'  t'+j._t+' ↻':j.turn>1?'  t'+j.turn:'')));
@@ -195,13 +196,19 @@ function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w
    g.append(mk('text',{x:x+12,y:y+49,class:'gm'},[j.status,dur(j.seconds),fmtTok(j.tokens)&&fmtTok(j.tokens)+' tok'].filter(Boolean).join(' · ')));
    const t=mk('title',{},j.id+'\n'+(j.first||j.task||''));g.append(t);
    g.onclick=()=>openJob(j);svg.append(g)})});
- // same agent session, next turn: a dashed arc from turn n to turn n+1 — under the nodes between columns,
- // beside them (right edge, clear of the bus lines) when both turns are in one column
- const base=PAD+HEAD+maxN*H+(maxN-1)*GY;for(const id in pos){const ps=pos[id].sort((a,b)=>a.t-b.t);for(let k=1;k<ps.length;k++){const a=ps[k-1],b=ps[k],ax=a.x+W/2,bx=b.x+W/2,low=base+10+(k%2)*8;
-  const side=a.x===b.x,ex=a.x+W,out=ex+14+(k%2)*6,ya=a.y+H-14,yb=b.y+14;
-  const d=side?`M${ex},${ya} C${out},${ya} ${out},${yb} ${ex+2},${yb}`:`M${ax},${a.y+H} C${ax},${low+12} ${bx},${low+12} ${bx},${b.y+H}`;
-  const p=mk('path',{d,stroke:a.rc,fill:'none','stroke-width':1.3,'stroke-dasharray':'4 3',opacity:.75,'marker-end':'url(#ar)'});
+ // same agent session, next turn: a dashed arc from turn n to turn n+1, routed so it never crosses a card —
+ // out of the right edge, down the gap beside the column, along a lane under all nodes, up the gap before the
+ // target column, into its left edge; within one column it bends out along the right edge. Hovering a node
+ // highlights its session.
+ const base=PAD+HEAD+maxN*H+(maxN-1)*GY,DASH=['5 3','1.5 3','9 3 2 3'];let lane=0,si=0;
+ for(const id in pos){const ps=pos[id].sort((a,b)=>a.t-b.t),dash=DASH[ps.length>1?si++%DASH.length:0];for(let k=1;k<ps.length;k++){const a=ps[k-1],b=ps[k],o=(lane%3)*4;let d;
+  if(a.x===b.x){const ex=a.x+W,out=ex+12+o;d=`M${ex},${a.y+H-14} C${out},${a.y+H-14} ${out},${b.y+14} ${ex+2},${b.y+14}`}
+  else{const ly=base+14+lane*7,y1=a.y+H-12,y2=b.y+H-12,g1=a.x+W+8+o,g2=b.x-8-o;lane++;
+   d=`M${a.x+W},${y1} H${g1} V${ly} H${g2} V${y2} H${b.x-2}`}
+  const p=mk('path',{d,class:'arc','data-s':id,stroke:a.rc,fill:'none','stroke-width':1.3,'stroke-dasharray':dash,'stroke-linejoin':'round',opacity:.75,'marker-end':'url(#ar)'});
   p.append(mk('title',{},'same agent session: turn '+a.t+' → '+b.t+' (agent reply)'));svg.append(p)}}
+ const hl=s=>{svg.classList.toggle('hl',!!s);svg.querySelectorAll('[data-s]').forEach(e=>e.classList.toggle('on',!!s&&e.dataset.s===s))};
+ svg.querySelectorAll('g.node').forEach(g=>{g.onmouseenter=()=>hl(g.dataset.s);g.onmouseleave=()=>hl('')});
  const w=el('div','gwrap');w.append(svg);return w}
 function rootRows(L,roots,asc){for(const r of roots){L.append(jobRow(r,asc));if(!isColl('j:'+r.id)&&asc.some(x=>x.parent===r.id))L.append(stages(asc,r.id))}}
 function taskRow(t,jobsOfTask){const key='t:'+t.project+'/'+t.file,r=el('div','task'+(sel&&sel.task===t.file&&sel.project===t.project?' sel':''));
