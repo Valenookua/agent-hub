@@ -93,6 +93,12 @@ def build_prompt(job, d, workdir):
             "write the options, the architects' recommendation and your own to `## Escalations` as `Design decision`, end "
             "the turn with `STATUS: blocked — escalation: design decision` and continue on the answer (`user` means the "
             "project-owner must ask the user). A pipeline without a design block has nothing to approve.")
+        if families_text(job.get("families")):
+            parts.append(f"# Family preference\n`{families_text(job['families'])}` — set by the project-owner for this "
+                         "task. Every job you delegate inherits it and the server applies it when it routes: do not repeat "
+                         "it and do not pass --harness/--model to get around it. Routing rules come first (reviewers and "
+                         "helpers of another family, work-repository bans, quota); a job's result then names the "
+                         "preference that was not honoured.")
         parts.append(
             "# How to delegate\n"
             f"Run roles with the agent command `{SELF}`. Do not pass --harness/--model: the server picks them from "

@@ -91,8 +91,8 @@ class Hub:
         return self.agent("delegate", role, "--repo", self.repo, "--harness", harness, "--model", model,
                           "--task", task, *extra).stdout.strip()
 
-    def route(self, role, task="do it", *extra, repo=None):
-        return self.agent("delegate", role, "--repo", repo or self.repo, "--task", task, *extra).stdout.strip()
+    def route(self, role, task="do it", *extra, repo=None, env=None):
+        return self.agent("delegate", role, "--repo", repo or self.repo, "--task", task, *extra, env=env).stdout.strip()
 
     def harness_down(self, harness, down=True):
         f = self.fake_state / f"down-{harness}"
