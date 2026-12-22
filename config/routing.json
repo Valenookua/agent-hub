@@ -1,0 +1,109 @@
+{
+  "_doc": "Which harness/model runs each role. Each role has named slots; a slot is an ordered list, first = highest priority. `agent delegate <role> [--slot <slot>]` without --harness/--model takes the first candidate that is usable: not refused for the project (claude-code: approved roles, never work repos) and not marked down (quota / licence / model errors, see `agent routing`). If that candidate's harness is busy the job waits for it (when_busy: wait). A routed job that fails on its first turn with a quota, licence or model error is restarted on the next candidate. A candidate whose last known 5-hour or 7-day quota has less than quota_min_remaining_pct left (`agent quota`) is skipped while another candidate has quota; if none has, it is tried anyway. Explanation and rules: models.md. Per-project overrides: projects.<name>.<role>.<slot> replaces that list.",
+  "when_busy": "wait",
+  "down_minutes": {"quota": 60, "auth": 360, "model": 1440},
+  "quota_min_remaining_pct": 10,
+  "roles": {
+    "orchestrator": {
+      "main": [
+        {"harness": "codex", "model": "gpt-6.3-astra", "effort": "low"}
+      ]
+    },
+    "analyst": {
+      "main": [
+        {"harness": "claude-code", "model": "claude-sonnet-5-5", "effort": "high"},
+        {"harness": "agy", "model": "gemini-4-hydrogen-high"},
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+        {"harness": "opencode", "model": "gemini-4-hydrogen", "effort": "high"}
+      ]
+    },
+    "explorer": {
+      "main": [
+        {"harness": "claude-code", "model": "claude-sonnet-5-5", "effort": "high"},
+        {"harness": "agy", "model": "gemini-4-hydrogen-high"},
+        {"harness": "codex", "model": "gpt-6-luna", "effort": "medium"},
+        {"harness": "opencode", "model": "gemini-4-hydrogen", "effort": "high"}
+      ]
+    },
+    "architect": {
+      "main": [
+        {"harness": "agy", "model": "gemini-4-neon-high"},
+        {"harness": "claude-code", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "gemini-4-neon", "effort": "high"}
+      ],
+      "helper": [
+        {"harness": "claude-code", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "grok-4.7", "effort": "high"}
+      ]
+    },
+    "implementer": {
+      "main": [
+        {"harness": "agy", "model": "gemini-4-neon-high"},
+        {"harness": "claude-code", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "gemini-4-neon", "effort": "high"}
+      ],
+      "helper": [
+        {"harness": "claude-code", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "grok-4.7", "effort": "high"}
+      ]
+    },
+    "researcher": {
+      "main": [
+        {"harness": "claude-code", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+        {"harness": "agy", "model": "gemini-4-carbon-high"},
+        {"harness": "opencode", "model": "gemini-4-carbon", "effort": "high"},
+        {"harness": "opencode", "model": "gpt-6.2-sol", "effort": "high"}
+      ],
+      "helper": [
+        {"harness": "agy", "model": "gemini-4-carbon-high"},
+        {"harness": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+        {"harness": "opencode", "model": "gemini-4-carbon", "effort": "high"},
+        {"harness": "opencode", "model": "grok-4.7", "effort": "high"}
+      ]
+    },
+    "reviewer": {
+      "main": [
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "mai-code-2", "effort": "high"},
+        {"harness": "opencode", "model": "grok-4.7", "effort": "high"},
+        {"harness": "opencode", "model": "kimi-k3.1-pro", "effort": "high"}
+      ],
+      "second": [
+        {"harness": "agy", "model": "gemini-4-hydrogen-xhigh"},
+        {"harness": "claude-code", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        {"harness": "opencode", "model": "mai-code-2", "effort": "high"}
+      ],
+      "third": [
+        {"harness": "opencode", "model": "grok-4.7", "effort": "high"},
+        {"harness": "opencode", "model": "mai-code-2", "effort": "high"},
+        {"harness": "opencode", "model": "kimi-k3.1-pro", "effort": "high"},
+        {"harness": "claude-code", "model": "claude-opus-5-5", "effort": "high"},
+        {"harness": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+      ]
+    },
+    "tracker": {
+      "main": [
+        {"harness": "codex", "model": "gpt-6-luna", "effort": "medium"},
+        {"harness": "agy", "model": "gemini-4-hydrogen-high"},
+        {"harness": "opencode", "model": "mai-code-2", "effort": "medium"}
+      ]
+    }
+  },
+  "constraints": {
+    "reviewer.main": {"other_family_than": ["implementer.main", "researcher.main"]},
+    "reviewer.second": {"other_family_than": ["implementer.main", "researcher.main"], "not_same_model_as": "reviewer.main"},
+    "reviewer.third": {"not_same_model_as": ["reviewer.main", "reviewer.second"]},
+    "architect.helper": {"other_family_than": "architect.main"},
+    "implementer.helper": {"other_family_than": "implementer.main"},
+    "researcher.helper": {"other_family_than": "researcher.main"}
+  },
+  "projects": {}
+}

@@ -1,0 +1,228 @@
+"""Role statistics: what each role/model found and how much of it held up, success rates, rework, cost per result."""
+import datetime as dt
+import json
+import re
+
+from .config import *  # noqa: F401,F403
+from .harness import *  # noqa: F401,F403
+from .jobs import *  # noqa: F401,F403
+from .projects import *  # noqa: F401,F403
+from .prompts import *  # noqa: F401,F403
+from .routing import *  # noqa: F401,F403
+from .usage import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
+
+ITEM = re.compile(r"^\s*(?:[-*]|\d+\.)?\s*\**\[(F|C)(\d+)\]\**\s*\**(blocker|major|minor|nit)\b", re.I | re.M)
+SEVERITIES = ("blocker", "major", "minor", "nit")
+VALID = {"fixed", "accepted", "deferred"}
+
+
+def raised(text):
+    """Numbered findings [F1] / corrections [C1] in a result: {ref_suffix: severity}."""
+    return {f"{m.group(1).upper()}{m.group(2)}": m.group(3).lower() for m in ITEM.finditer(text or "")}
+
+
+def turn_results(d):
+    """history/turn-N-result.md in turn order (turn-10 after turn-9, not after turn-1)."""
+    hist = d / "history"
+    files = hist.glob("turn-*-result.md") if hist.exists() else []
+    return sorted(files, key=lambda f: int(re.search(r"turn-(\d+)-", f.name).group(1)))
+
+
+def job_items(d):
+    """Items raised by a job over all its turns (a later turn may re-raise the same number: last one wins)."""
+    out = {}
+    for f in turn_results(d):
+        out.update(raised(read(f)))
+    out.update(raised(read(d / "result.md")))
+    return out
+
+
+ITEM_LINE = re.compile(r"^\s*(?:[-*]|\d+\.)?\s*\**\[(F|C)(\d+)\]\**\s*\**(blocker|major|minor|nit)\b\**[\s:—–-]*(.*)$",
+                       re.I | re.M)
+ITEM_ROLES = ("reviewer", "architect", "implementer", "researcher")
+
+
+def items_with_text(d):
+    out = {}
+    for f in [*turn_results(d), d / "result.md"]:
+        for m in ITEM_LINE.finditer(read(f)):
+            out[f"{m.group(1).upper()}{m.group(2)}"] = (m.group(3).lower(), m.group(4).strip()[:400])
+    return out
+
+
+SHA = re.compile(r"[0-9a-f]{7,40}")
+FIXED_IN = re.compile(r"fixed in ((?:`?\b[0-9a-f]{7,40}\b`?(?:\s*,\s*|\s+and\s+)?)+)", re.I)
+
+
+def commit_list(repo, revs):
+    """[{sha, subject}] for commits or a range; unknown ones are left out."""
+    if not repo or not revs:
+        return []
+    r = git(repo, "log", "--no-walk=unsorted" if ".." not in revs[0] else "--reverse", "--format=%h %s", *revs)
+    if r.returncode != 0:
+        return []
+    return [{"sha": l.split(" ", 1)[0], "subject": l.split(" ", 1)[1] if " " in l else ""}
+            for l in r.stdout.splitlines() if l.strip()][:20]
+
+
+def fix_commits(project, repo, o, text):
+    """Commits that fixed a finding: named in the ledger ("commits") or in the finding (`fixed in <sha>`) — exact;
+    else every commit of the job that fixed it ("by") — the fixer's work, not tied to this one finding."""
+    # only hex ids reach git: the ledger is written by agents
+    named = [c for c in (o.get("commits") or []) if isinstance(c, str) and SHA.fullmatch(c)] or [s for m in FIXED_IN.findall(text or "") for s in SHA.findall(m)]
+    if named:
+        return commit_list(repo, named), True
+    by = o.get("by") if isinstance(o.get("by"), str) and "/" not in o.get("by") else None
+    try:
+        fixer = json.loads(read(JOBS / project / by / "job.json", "{}")) if by else {}
+    except ValueError:
+        fixer = {}
+    base, tip = fixer.get("head_first") or fixer.get("head_before"), fixer.get("head_after")
+    if base and tip and base != tip and SHA.fullmatch(base) and SHA.fullmatch(tip):
+        return commit_list(repo, [f"{base}..{tip}"]), False
+    return [], False
+
+
+def task_findings(project, pairs):
+    """Every numbered finding / correction of a task's jobs with its outcome from outcomes.jsonl."""
+    led, out = outcomes(project), []
+    repo = (load_project(project) or {}).get("repo")
+    for d, j in pairs:
+        if j.get("role") not in ITEM_ROLES:
+            continue
+        for ref, (sev, text) in items_with_text(d).items():
+            o = led.get(f"{j['id']}#{ref}") or {}
+            commits, exact = fix_commits(project, repo, o, text) if o.get("outcome") == "fixed" or FIXED_IN.search(text) \
+                else ([], False)
+            out.append({"commits": commits, "commits_exact": exact,"ref": ref, "job": j["id"], "role": j.get("role"), "slot": (j.get("route") or {}).get("slot", "main"),
+                        "model": f"{j.get('harness')}/{j.get('model')}", "severity": sev, "text": text,
+                        "outcome": o.get("outcome"), "note": o.get("note"), "by": o.get("by"), "same_as": o.get("same_as")})
+    return out
+
+
+def outcomes(project):
+    led = {}
+    for f in (JOBS / project).glob("*/outcomes.jsonl"):
+        for l in read(f).splitlines():
+            try:
+                o = json.loads(l)
+            except ValueError:
+                continue
+            if isinstance(o, dict) and o.get("ref"):
+                led[o["ref"]] = o
+    return led
+
+
+def since_ok(job, days):
+    if not days:
+        return True
+    try:
+        return dt.datetime.fromisoformat(job.get("created")) >= now() - dt.timedelta(days=days)
+    except (TypeError, ValueError):
+        return False
+
+
+def new_row(rows, role, model):
+    return rows.setdefault((role, model), {
+        "role": role, "model": model, "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0,
+        "turns": 0, "fallbacks": 0, "seconds": 0, "tokens": 0, "cost_usd": 0.0,
+        "raised": {s: 0 for s in SEVERITIES}, "valid": 0, "rejected": 0, "deferred": 0, "unresolved": 0,
+        "confirmed": 0, "against": {s: 0 for s in SEVERITIES}, "against_valid": 0})
+
+
+def collect(projects, days=None):
+    rows = {}
+    for project in projects:
+        led = outcomes(project)
+        jobs = {}
+        for f in sorted((JOBS / project).glob("*/job.json")):
+            try:
+                j = json.loads(f.read_text())
+            except ValueError:
+                continue
+            if since_ok(j, days):
+                jobs[f.parent.name] = (f.parent, j)
+        for jid, (d, j) in jobs.items():
+            status = read(d / "status").strip()
+            slot = (j.get("route") or {}).get("slot", "main")
+            role = j.get("role") + ("" if slot == "main" else f".{slot}")
+            model = f"{j.get('harness')}/{j.get('model')}"
+            row = new_row(rows, role, model)
+            row["jobs"] += 1
+            key = {"done": "done", "blocked": "blocked", "running": "running", "queued": "running",
+                   "interrupted": "running"}.get(status, "failed")
+            row[key] += 1
+            row["turns"] += j.get("turn") or 0
+            row["fallbacks"] += len((j.get("route") or {}).get("fallbacks") or [])
+            for r in job_runs(d, j, status):  # each run on the harness/model it ran on (fallbacks ran elsewhere)
+                rr = new_row(rows, role, f"{r.get('harness')}/{r.get('model')}") if r.get("harness") else row
+                rr["seconds"] += r.get("seconds") or 0
+                rr["tokens"] += sum(r.get(k) or 0 for k in TOKENS)
+                rr["cost_usd"] = round(rr["cost_usd"] + (r.get("cost_usd") or 0), 4)
+            items = job_items(d) if j.get("role") in ("reviewer", "architect", "implementer", "researcher") else {}
+            target = None
+            if j.get("role") == "reviewer" and j.get("branch"):  # findings count against the branch's main implementer
+                target = next(((o["role"], f"{o.get('harness')}/{o.get('model')}") for _, (od, o) in sorted(jobs.items(), reverse=True)
+                               if o.get("role") in ("implementer", "researcher") and o.get("branch") == j["branch"]
+                               and (o.get("route") or {}).get("slot", "main") == "main"
+                               and (o.get("created") or "") <= (j.get("created") or "")), None)
+            for suffix, sev in items.items():
+                row["raised"][sev] += 1
+                o = led.get(f"{jid}#{suffix}") or {}
+                out = o.get("outcome")
+                if out in VALID:
+                    row["valid"] += 1
+                    row["deferred"] += out == "deferred"
+                elif out == "rejected":
+                    row["rejected"] += 1
+                elif out == "duplicate":
+                    row["valid"] += 1  # the same problem as another valid finding: it holds up, and confirms it
+                    row["confirmed"] += 1
+                else:
+                    row["unresolved"] += 1
+                if o.get("same_as") and out != "duplicate":
+                    row["confirmed"] += 1
+                if target and out not in ("rejected", "duplicate"):  # the same problem counts once
+                    t = rows.setdefault(target, None)
+                    if t is not None:
+                        t["against"][sev] += 1
+                        t["against_valid"] += out in VALID
+    return sorted(rows.values(), key=lambda r: (r["role"], -r["jobs"]))
+
+
+def pct(a, b):
+    return f"{100 * a / b:.0f}%" if b else "—"
+
+
+def stats_text(rows, title):
+    if not rows:
+        return "no jobs"
+    out = [f"# Role statistics — {title}", "",
+           "## Reliability and cost", "| Role | Harness/model | Jobs | Done | Blocked | Failed | Fallbacks | Avg turns | Agent time | Tokens | Cost |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        fin = r["jobs"] - r["running"]
+        out.append(f"| {r['role']} | {r['model']} | {r['jobs']} | {pct(r['done'], fin)} | {pct(r['blocked'], fin)} "
+                   f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
+                   f"| {fmt_tokens(r['tokens'])} | {'$%.2f' % r['cost_usd'] if r['cost_usd'] else '—'} |")
+    finders = [r for r in rows if sum(r["raised"].values())]
+    if finders:
+        out += ["", "## Findings and corrections (reviewers, helpers)",
+                "Precision = held up / (held up + rejected); unresolved = no outcome recorded by the orchestrator.", "",
+                "| Role | Harness/model | Raised B/M/m/n | Held up | Rejected | Precision | Confirmed by another | Unresolved | Tokens per held-up |",
+                "|---|---|---|---|---|---|---|---|---|"]
+        for r in finders:
+            rs = r["raised"]
+            out.append(f"| {r['role']} | {r['model']} | {rs['blocker']}/{rs['major']}/{rs['minor']}/{rs['nit']} | {r['valid']} "
+                       f"| {r['rejected']} | {pct(r['valid'], r['valid'] + r['rejected'])} | {r['confirmed']} | {r['unresolved']} "
+                       f"| {fmt_tokens(r['tokens'] // r['valid']) if r['valid'] else '—'} |")
+    impl = [r for r in rows if r["role"] == "implementer" and r["jobs"]]
+    if impl:
+        out += ["", "## Implementers: problems reviewers found in their work",
+                "| Harness/model | Jobs | Found B/M/m/n | Held up | Avg turns (rework) |", "|---|---|---|---|---|"]
+        for r in impl:
+            a = r["against"]
+            out.append(f"| {r['model']} | {r['jobs']} | {a['blocker']}/{a['major']}/{a['minor']}/{a['nit']} | {r['against_valid']} "
+                       f"| {r['turns'] / r['jobs']:.1f} |")
+    return "\n".join(out)

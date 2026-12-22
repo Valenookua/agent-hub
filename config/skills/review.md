@@ -1,0 +1,36 @@
+---
+name: review
+description: Review a diff against its spec for real bugs, simplicity and consistency with project conventions, and report only high-confidence findings by severity. Read-only. Use after `implement`, or on any branch or PR the user asks to review.
+---
+
+# Review changes
+
+Role: `reviewer` (see `~/agent-hub/config/roles/reviewer.md`). You do not edit files. Shell use is limited to read-only commands (`git diff`, `git log`, `git status`) and running the existing tests, linters and type checks.
+
+## Input
+The diff to review (branch vs base, or the working tree) and, when available, the spec and plan. A **focus** may be given:
+- correctness: bugs, edge cases, error handling, data loss, concurrency, security;
+- simplicity: duplication, dead code, needless abstraction, readability;
+- conventions: project style, structure, naming, tests, logging.
+Without a focus, cover all three.
+
+## Steps
+1. Read the spec's acceptance criteria. Check each against the diff and the tests: met, not met, or not verifiable.
+2. Read the diff, then the surrounding code needed to judge it.
+3. Run the relevant tests and checks.
+4. For every candidate finding, build a concrete failure scenario (input → wrong result). Drop findings you cannot make concrete.
+
+## Output
+```markdown
+## Review: <branch or PR>
+### Acceptance criteria
+- AC1: met | not met | not verifiable — evidence
+### Findings
+- [F1] major `path:line` — what is wrong. Scenario: ... Suggested fix: ...
+- [F2] minor `path:line` — ...
+
+One finding per line, numbered `[F1]`, `[F2]`, … in this run, severity `blocker`, `major`, `minor` or `nit` right after the number. The agent server counts them for role statistics; the orchestrator records what became of each.
+### Checks run
+- `<command>` — pass/fail (excerpt if failed)
+```
+No style nitpicks unless they break a project convention. If there are no real findings, say so plainly.

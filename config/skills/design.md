@@ -1,0 +1,35 @@
+---
+name: design
+description: Turn an approved spec plus an exploration brief into 2–3 concrete implementation options with trade-offs, propose defaults for the remaining design questions, and have one option chosen. Read-only. Use after `spec` and `explore`, before `implement`.
+---
+
+# Design the implementation
+
+Role: `architect` (see `~/agent-hub/config/roles/architect.md`). You do not edit any project file.
+
+## Input
+The approved spec and the exploration brief(s). If either is missing, say so and stop.
+
+## Steps
+1. **Design questions.** List every open question that changes the design: edge cases, error handling, backward compatibility, performance, integration points. Number them and give each a proposed default.
+2. **Options.** Produce 2–3 options under different priorities:
+   - minimal change, maximum reuse of existing code;
+   - clean, maintainable design;
+   - pragmatic middle ground.
+   Drop an option if it would be identical to another.
+3. **Recommend** one option and say why, in terms of the spec's acceptance criteria.
+4. **Hand questions and options to the decider.** In the pipeline the orchestrator decides: it takes the recommendation unless it conflicts with `project.md` or an earlier decision, and escalates to the project-owner only per its rules. Working directly with the user: present them and STOP until the user answers and picks.
+5. After the choice, record the chosen option and the rejected ones in `global_decisions.md`, and turn the chosen option into the implementation plan.
+
+## Option format
+```markdown
+### Option A — <name> (<priority>)
+- Changes: files/modules touched and what changes in each
+- New code: modules, functions, data structures
+- Tests: what is added or changed
+- Trade-offs: + ... / − ...
+- Risk: low | medium | high — why
+```
+
+## Implementation plan format (after approval)
+Ordered steps; each step is one commit-sized unit with: what changes, which files, how it is verified (test or command), which acceptance criteria it covers.

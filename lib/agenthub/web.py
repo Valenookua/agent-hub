@@ -1,0 +1,218 @@
+"""Read-only local web UI."""
+import json
+import re
+import time
+from pathlib import Path
+
+from .config import *  # noqa: F401,F403
+from .harness import *  # noqa: F401,F403
+from .jobs import *  # noqa: F401,F403
+from .live import *  # noqa: F401,F403
+from .projects import *  # noqa: F401,F403
+from .prompts import *  # noqa: F401,F403
+from .routing import *  # noqa: F401,F403
+from .stats import *  # noqa: F401,F403
+from .usage import *  # noqa: F401,F403
+from .util import *  # noqa: F401,F403
+
+
+def job_detail(project, job_id):
+    if not JOB_ID.match(job_id or "") or "/" in project or project.startswith("."):
+        return None
+    d = JOBS / project / job_id
+    if not (d / "job.json").exists():
+        return None
+    job = json.loads(read(d / "job.json", "{}"))
+    hist = sorted((d / "history").glob("turn-*.md"), key=lambda f: (int(f.name.split("-")[1]), f.name))
+    return {**job_summary(d), "job": job, "prompt": read(d / "prompt.md")[:200000],
+            "result": read(d / "result.md")[:200000], "progress": read(d / "progress.md")[-20000:],
+            "history": [{"name": f.name, "text": read(f)[:100000]} for f in hist],
+            "run_log": tail(d / "run.log"), "activity": activity(d, job),
+            "children": [c.name for c in children(d)], "commits": job_commits(job)}
+
+
+def job_commits(job):
+    """`git log --stat` of the commits a writing job made (first turn's HEAD .. HEAD after its last turn)."""
+    start = job.get("head_first") or job.get("head_before")
+    if not start or not job.get("repo"):
+        return None
+    end, note = job.get("head_after"), ""
+    if not end:  # running, or finished before head_after was recorded: up to the branch tip
+        end, note = job.get("branch") or "HEAD", "(up to the current branch tip: may include later jobs' commits)\n\n"
+    r = git(job.get("workdir") or job["repo"], "log", "--stat", "--date=format:%Y-%m-%d %H:%M",
+            "--format=commit %h  %ad  %an%n    %s%n%n%w(0,4,4)%b", f"{start}..{end}", "-n", "50")
+    if r.returncode:
+        r = git(job["repo"], "log", "--stat", "--date=format:%Y-%m-%d %H:%M",
+                "--format=commit %h  %ad  %an%n    %s%n%n%w(0,4,4)%b", f"{start}..{end}", "-n", "50")
+    return (note + (r.stdout.strip() or "(no commits)"))[:40000] if not r.returncode else None
+
+
+def task_pipeline(project, name, text):
+    """The task's pipeline: forced by the orchestrator job (--pipeline/--track) or by a `Pipeline:`/`Track:` line in
+    the brief, else the orchestrator's choice (`Pipeline:` lines in `### Pipeline`; the last one wins)."""
+    tasks_dir = LOGS / project / "tasks"
+    first = how = None
+    for f in sorted((JOBS / project).glob("*-orchestrator-*/job.json")):
+        try:
+            j = json.loads(f.read_text())
+        except ValueError:
+            continue
+        if any(Path(x).parent == tasks_dir and Path(x).name == name for x in j.get("inputs") or []):
+            p = j.get("pipeline") or PRESETS.get(j.get("track") or "")
+            if p:
+                first, how = p, "forced by project-owner"
+    lines = []
+    for m in re.finditer(r"^[*_\s-]*(Pipeline|Track)[*_]*:[*_]*\s*`?([^`\n]+?)`?\s*(?:[—-]\s.*)?$", text, re.M | re.I):
+        try:
+            lines.append(parse_pipeline(m.group(2).strip().strip("*_").split()[0] if m.group(1).lower() == "track"
+                                        else m.group(2).strip().strip("*_"), legacy=True)[0])
+        except ValueError:
+            continue
+    if not first and lines:
+        first = lines[0]
+        how = "forced in the brief" if re.search(r"^[*_\s-]*(Pipeline|Track)[*_]*:", text.split("### Pipeline")[0], re.M | re.I) \
+            else "chosen by the orchestrator"
+    if not first:  # tasks from before pipelines: the report's `### Track` section names the track
+        m = re.search(r"^###\s*Track\b(.*?)(?=^#{1,3}\s|\Z)", text, re.M | re.S | re.I)
+        named = (re.findall(r"\b(light|standard|heavy)\b", m.group(1), re.I) if m else []) \
+            or re.findall(r"\b(light|standard|heavy) track\b", text, re.I)
+        if named:
+            p = PRESETS[named[-1].lower()]
+            return {"pipeline": p, "preset": named[-1].lower(), "how": "track (before pipelines)", "changed": False,
+                    "started_as": p}
+    if not first:
+        return {"pipeline": None, "preset": None, "how": "not chosen yet", "changed": False, "started_as": None}
+    final = lines[-1] if lines else first
+    preset = next((k for k, v in PRESETS.items() if v == final), None)
+    return {"pipeline": final, "preset": preset, "how": how, "changed": final != first, "started_as": first}
+
+
+def task_status(text):
+    """The Status: line under the title is the task's status. Older orchestrators appended new
+    Status: lines instead of editing it, so the last one counts unless the header already says
+    done or rejected (the project-owner's acceptance is final)."""
+    found = re.findall(r"^Status:\s*([\w-]+)", text, re.M)
+    if not found:
+        return None
+    return found[0] if found[0] in ("done", "rejected") else found[-1]
+
+
+def all_tasks():
+    out = []
+    for f in sorted(LOGS.glob("*/tasks/*.md")):
+        text = read(f)
+        title = next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), f.stem)
+        out.append({"project": f.parent.parent.name, "file": f.name, "title": title,
+                    **task_pipeline(f.parent.parent.name, f.name, text),
+                    "status": task_status(text), "mtime": int(f.stat().st_mtime)})
+    return out
+
+
+def all_jobs():
+    return sorted((job_summary(d) for d in JOBS.glob("*/*") if (d / "job.json").exists()),
+                  key=lambda r: r["id"], reverse=True)
+
+
+def make_ui_handler(port):
+    import http.server
+    import urllib.parse
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, ctype):
+            data = body.encode() if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def stream(self, project, job_id):
+            if not JOB_ID.match(job_id or "") or "/" in project or project.startswith("."):
+                return self.send(404, "{}", "application/json")
+            d = JOBS / project / job_id
+            if not (d / "job.json").exists():
+                return self.send(404, "{}", "application/json")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            last, t_end = time.time(), time.time() + 3600
+            try:
+                for k, text in follow(d):
+                    if k == "tick":
+                        if time.time() - last > 15:
+                            self.wfile.write(b": ping\n\n"); self.wfile.flush(); last = time.time()
+                        if time.time() > t_end:
+                            return
+                        continue
+                    ev = "end" if k == "end" else "message"
+                    self.wfile.write(f"event: {ev}\ndata: {json.dumps({'k': k, 't': text})}\n\n".encode())
+                    self.wfile.flush(); last = time.time()
+                    if k == "end":
+                        return
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def do_GET(self):
+            if self.headers.get("Host") not in hosts:  # blocks DNS rebinding from web pages
+                return self.send(403, "forbidden", "text/plain")
+            u = urllib.parse.urlparse(self.path)
+            q = dict(urllib.parse.parse_qsl(u.query))
+            try:
+                if u.path == "/":
+                    return self.send(200, read(UI_FILE) or "ui.html missing", "text/html; charset=utf-8")
+                if u.path in ("/favicon.svg", "/favicon.ico"):  # Chrome also asks for /favicon.ico on its own
+                    return self.send(200, read(FAVICON_FILE), "image/svg+xml")
+                if u.path == "/api/jobs":
+                    projects = [{"name": c["name"], "paused": c["paused"], "work": c.get("work", False),
+                                 "parallel": c["parallel"]} for c in all_projects()]
+                    return self.send(200, json.dumps({"projects": projects, "jobs": all_jobs(), "tasks": all_tasks(),
+                                                      "server": server_pid(), "quota": quota_view()}), "application/json")
+                if u.path == "/api/stream":
+                    return self.stream(q.get("project", ""), q.get("id", ""))
+                if u.path == "/api/task":
+                    proj, name = q.get("project", ""), q.get("name", "")
+                    f = LOGS / proj / "tasks" / name
+                    if "/" in proj or proj.startswith(".") or not TASK_NAME.match(name) or not f.exists():
+                        return self.send(404, "{}", "application/json")
+                    pairs = task_jobs(proj, task=name)
+                    use = summarize(pairs)
+                    return self.send(200, json.dumps({"project": proj, "file": name, "path": str(f), "text": read(f),
+                                                      "usage": use, "usage_md": usage_text(use),
+                                                      "findings": task_findings(proj, pairs)}),
+                                     "application/json")
+                if u.path == "/api/stats":
+                    proj = q.get("project", "")
+                    names = [proj] if proj and load_project(proj) else [c["name"] for c in all_projects()]
+                    days = int(q["days"]) if q.get("days", "").isdigit() else None
+                    return self.send(200, json.dumps({"md": stats_text(collect(names, days), ", ".join(names))}),
+                                     "application/json")
+                if u.path == "/api/job":
+                    det = job_detail(q.get("project", ""), q.get("id", ""))
+                    if det is None:
+                        return self.send(404, "{}", "application/json")
+                    return self.send(200, json.dumps(det), "application/json")
+            except Exception as e:  # noqa: BLE001
+                return self.send(500, str(e), "text/plain")
+            self.send(404, "not found", "text/plain")
+    return H
+
+
+def start_ui(port):
+    import http.server
+    import threading
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_ui_handler(port))
+    except OSError as e:
+        log(f"ui not started on port {port}: {e}")
+        return None
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log(f"ui http://127.0.0.1:{port}/")
+    return srv

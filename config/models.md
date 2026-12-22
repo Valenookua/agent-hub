@@ -1,0 +1,81 @@
+# Models per role
+
+Which harness and model each role runs on. The orchestrator picks from this table when it delegates.
+The project-owner is not listed: it is whatever session the user starts.
+
+Harness ids: `codex` (ChatGPT subscription), `agy` (Antigravity, subscription), `opencode` (any provider configured in OpenCode; in this routing the GitHub Copilot provider, **metered per token**: `opencode` in `local.json`), `claude-code` (Claude subscription; **standing user approval in every role of personal projects** except orchestrator). Harnesses forbidden in work repositories ({{WORK_FORBIDDEN}}) are refused there by the server. The orchestrator runs only on `codex`: it writes job files and logs outside the repository, which only the codex sandbox allows (agy and opencode are refused for it, claude-code too). **Codex** in this routing: in personal projects it ranks below Claude and agy in main slots but leads where an independent opinion from another family is wanted (`reviewer.main`, `researcher.main` after Claude, helpers when main is Claude); in work projects it takes the place of a forbidden harness, and agy keeps the slots it leads.
+
+## Table
+
+Source of truth: **`config/routing.json`** — an ordered priority list per role and slot; the server picks from it (`agent routing` shows it with what is down now). The table between the markers is generated from it by `bin/install.sh`; do not edit it by hand.
+
+<!-- routing:begin -->
+| Role | Slot | Priority (first = preferred) |
+|---|---|---|
+| orchestrator | main | codex `gpt-6.3-astra` low |
+| analyst | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6.2-sol` medium → opencode `gemini-4-hydrogen` high |
+| explorer | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6-luna` medium → opencode `gemini-4-hydrogen` high |
+| architect | main | agy `gemini-4-neon-high` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
+| architect | helper | claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
+| implementer | main | agy `gemini-4-neon-high` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
+| implementer | helper | claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `grok-4.7` high |
+| researcher | main | claude-code `claude-opus-5-5` high → codex `gpt-6.3-astra` high → agy `gemini-4-carbon-high` → opencode `gemini-4-carbon` high → opencode `gpt-6.2-sol` high |
+| researcher | helper | agy `gemini-4-carbon-high` → codex `gpt-6.3-astra` high → opencode `gemini-4-carbon` high → opencode `grok-4.7` high |
+| reviewer | main | codex `gpt-6.2-sol` high → opencode `mai-code-2` high → opencode `grok-4.7` high → opencode `kimi-k3.1-pro` high |
+| reviewer | second | agy `gemini-4-hydrogen-xhigh` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `mai-code-2` high |
+| reviewer | third | opencode `grok-4.7` high → opencode `mai-code-2` high → opencode `kimi-k3.1-pro` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high |
+| tracker | main | codex `gpt-6-luna` medium → agy `gemini-4-hydrogen-high` → opencode `mai-code-2` medium |
+
+Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.main']; `reviewer.second` other_family_than ['implementer.main', 'researcher.main'], not_same_model_as reviewer.main; `reviewer.third` not_same_model_as ['reviewer.main', 'reviewer.second']; `architect.helper` other_family_than architect.main; `implementer.helper` other_family_than implementer.main; `researcher.helper` other_family_than researcher.main
+<!-- routing:end -->
+
+**Slots (strict helpers):** `architect.helper`, `implementer.helper` and `researcher.helper` — the second half of a pair, other model family than main: Opus where Claude may run, Sol in work repos or when Claude is down; `reviewer.main` + `reviewer.second` — the review pair, both of another family than the main implementer or researcher, `second` not the same model as `main`; `reviewer.third` — a third model, neither main's nor second's: on risky changes and always on large ones (15+ files or 400+ changed lines).
+
+**Pairs (always both, they correct each other):**
+- **Architect pair** — `architect` (main) drafts the options and the plan; `architect --slot helper` (other model family: Opus where Claude may run, else Sol) reviews and corrects them (wrong assumptions, missing options, risks, plan gaps); the main architect answers each correction (`agent reply`: accept and revise, or rebut with a reason). The orchestrator decides on the revised options; unresolved disagreements go into the decision record.
+- **Implementer pair** — `implementer` (main) implements the plan on the branch; then `implementer --slot helper` on the same branch (never at the same time) checks the commits against the plan and spec and corrects them: small fixes as its own commits, larger problems as a list; the main implementer gets that list (`agent reply`) and fixes or rebuts. Only then the reviewer pair runs. The same pair does the fix rounds after review.
+- **Researcher pair** — for document deliverables (analysis, calculations, research): `researcher` (main) writes and commits the document; then `researcher --slot helper` on the same branch recomputes the numbers and checks the sources independently, fixes clear errors and lists the rest as numbered corrections; main fixes or rebuts. Opus + Carbon where Claude may run, otherwise Carbon + Astra (high).
+
+**How the server picks** (`agent delegate <role> [--slot <s>]` without `--harness/--model`): the first candidate that is not refused for the project (forbidden in work repositories: {{WORK_FORBIDDEN}}) and not marked down. If that harness is at its limit the job waits for it (`when_busy: wait`), it does not drop to a lower priority. A routed job that fails on its first turn with a quota, licence or model error marks that harness (or model) down for a while (`down_minutes`) and restarts on the next candidate; the result notes it (`SERVER: routed after …`). `agent routing clear [<harness>]` lifts a mark. Ahead of errors, a candidate whose last known quota (`agent quota`: 5-hour and 7-day windows of claude-code, codex, agy) has less than `quota_min_remaining_pct` (10 %) left is skipped while another candidate has quota. Explicit `--harness/--model` still work, without fallback.
+
+`agy` is on a **paid Google AI plan** (checked 2026-12-18): quota is two-level — a **5-hour** limit and a **weekly** limit — shared by every agy role. Check with `agy usage`. Quota errors move roles off agy automatically.
+
+## Rules
+
+- **Independent review.** At least two reviewers (different models) must come from a different model family than the implementer: `reviewer.main` and `reviewer.second` are both routed that way, and the server flags a task where fewer did. Gemini family: Neon, Hydrogen, Carbon. OpenAI: Sol, Astra, Luna. Anthropic: Opus, Sonnet, Haiku. Others: MAI (Microsoft), Grok (xAI), Kimi (Moonshot). With a Gemini implementer the pair is Sol + Opus (Sol + MAI in work repositories); with a Claude or OpenAI implementer Hydrogen joins the pair.
+- **Review pair.** Main and second review the same diff independently; the orchestrator merges the findings, keeps a finding if either reviewer makes it concrete, and marks findings both raised as higher confidence.
+- **Architect pair.** The architect drafts (`architect.main`); `architect.helper` reviews the options before the orchestrator chooses. Two families on design on purpose.
+- **Fallback** is automatic, in the order of `routing.json` (subscription harnesses before metered opencode in every list, except `reviewer.third`: it prefers models of other families — Grok, MAI, Kimi through OpenCode — because a third reviewer is there to find what the first two miss). A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is skipped there: the next candidate runs.
+- **Cost guard for opencode.** Keep sessions under ~200K context (auto compaction is configured), one session per task step, no long idle sessions (cold cache after a pause is expensive).
+- Record which model did what in the daily log file name (`<role>-<harness>-<model>.md`).
+
+## How to start each (headless)
+
+```bash
+# codex — effort via config override; -C sets the repo
+codex exec -C <repo> -m gpt-6.3-astra -c model_reasoning_effort=low "<prompt>"
+codex exec -C <repo> -m gpt-6.2-sol   -c model_reasoning_effort=high "<prompt>"
+codex exec -C <repo> -m gpt-6-luna "<prompt>"
+
+# agy — the effort is part of the model id
+agy -p "<prompt>" --model gemini-4-neon-high     --output-format json
+agy -p "<prompt>" --model gemini-4-hydrogen-high  --output-format json
+agy -p "<prompt>" --model gemini-4-hydrogen-xhigh --output-format json
+
+# opencode — provider/model#variant; run from inside the repo (examples use the github-copilot provider)
+opencode run -m github-copilot/gemini-4-neon#high --format json "<prompt>"
+opencode run -m github-copilot/mai-code-2#high    --format json "<prompt>"
+opencode run -m github-copilot/grok-4.7#high      --format json "<prompt>"
+
+# claude-code — the server adds permissions: read-only roles dontAsk + read tools; implementer acceptEdits + OS sandbox
+claude -p "<prompt>" --model claude-opus-5-5 --effort high --output-format json
+```
+
+Permissions (sandbox, write access to `~/agent-hub/logs`, auto-approval) are not settled yet: they belong to the delegation design.
+
+## Available models (checked 2026-12-18)
+
+- codex: gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-sol, gpt-6.1-terra, gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-luna — efforts low … max/ultra.
+- agy (paid plan): gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-4-hydrogen-{low,medium,high,xhigh}, gemini-pro-orchestrator, gemini-pro-orchestrator-neon.
+- opencode via the GitHub Copilot provider: gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, gpt-6.2-sol, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna, gpt-5.3-codex, kimi-k3, grok-4.7, mai-code-2, mai-code-2-flash; variants low/medium/high/xhigh (+max on some). Local: halogen-qwen3.8-flash-next.
+- GitHub Copilot prices per 1M tokens (input / cached / output): mai-code-2-flash 0.05/0.005/0.25, gpt-6-luna 0.1/0.01/0.5, mai-code-2 0.5/0.025/2.5, gemini-4-hydrogen 1.5/0.075/7.5, gpt-6.2-sol 2/0.1/10, grok-4.7 2/0.5/6, gemini-4-neon 3/0.15/15, gpt-6.3-astra 8/0.4/40.

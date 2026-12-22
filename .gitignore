@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+*.pyc
+# machine state and private settings live in ~/agent-hub, never here
+local.json
+config/projects/
+state/
+logs/
+.backup/

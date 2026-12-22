@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Fake codex / agy / opencode / claude for offline server tests.
+
+Invoked through symlinks named after the harness. Prints output in the same format as the real CLI
+(recorded 2026-12-18). Behaviour is chosen by keywords in the prompt:
+  BLOCKME  result ends with STATUS: blocked      FAILME   exit 1, no output
+  EMPTYME  empty response                         SLOWME   sleep $FAKE_SLOW (30) s first
+  WRITEME  create touched.txt in the work dir     (default) a short result with STATUS: done
+  NOSESSION  exit 1 before printing a session id  LATESESSION  sleep $FAKE_SLOW before printing it
+Memory: the first prompt of every session is stored, and a CIPHERTEXT message in a resumed session is decoded
+from it (see tests/memory_challenge.py), the way a real agent would answer from its context.
+Every call is appended to $FAKE_STATE/calls.jsonl.
+"""
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from memory_challenge import solve_from_history  # noqa: E402
+
+STATE = Path(os.environ["FAKE_STATE"])
+STATE.mkdir(parents=True, exist_ok=True)
+(STATE / "sessions").mkdir(exist_ok=True)
+
+
+def after(argv, flag):
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def answer(harness, prompt, session, resumed):
+    store = STATE / "sessions" / session
+    if not resumed:
+        store.write_text(prompt)
+    if "FAILME" in prompt:
+        return None
+    if "EMPTYME" in prompt:
+        return ""
+    if "SLOWME" in prompt:
+        time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
+    if "QUOTEBLOCK" in prompt:  # quotes an earlier blocked status, ends done
+        return "Summary: unblocked\nThe last turn said:\nSTATUS: blocked — old question\nNow it is answered.\nSTATUS: done"
+    if "EDITCALC" in prompt:  # change a tracked file that may already be modified
+        with open("calc.py", "a") as f:
+            f.write("# edited by a read-only role\n")
+    if "WRITEME" in prompt:
+        Path("touched.txt").write_text("x")
+    if "BIGCOMMIT" in prompt:  # a large change: 16 new files in one commit
+        import subprocess
+        for i in range(16):
+            Path(f"big{i}.txt").write_text("x\n")
+        subprocess.run(["git", "add", "."], capture_output=True)
+        c = subprocess.run(["git", "commit", "-q", "-m", "feat: big", "-m", "Sixteen files.\n\nVerified: none."],
+                           capture_output=True, text=True)
+        return f"Summary: big commit exit {c.returncode}\nSTATUS: done"
+    if "COMMITME" in prompt:  # a real commit in the work dir, with whatever git config the server gave us
+        import subprocess
+        Path("committed.txt").write_text("x")
+        subprocess.run(["git", "add", "committed.txt"], capture_output=True)
+        msg = ["-m", "feat: fake commit"]
+        if "COMMITME-BODY" in prompt:
+            msg += ["-m", "Adds committed.txt so the test sees a commit.\n\nVerified: none needed."]
+        if "COMMITME-ATTR" in prompt:
+            msg += ["-m", "Body.\n\nCo-Authored-By: Some Model <noreply@anthropic.com>"]
+        c = subprocess.run(["git", "commit", "-q", *msg], capture_output=True, text=True)
+        return f"Summary: commit exit {c.returncode} {c.stderr.strip()[:200]}\nSTATUS: {'done' if c.returncode == 0 else 'blocked — commit failed'}"
+    if "FINDINGS" in prompt:  # a reviewer / helper result with numbered items
+        return ("Summary: 3 findings\n### Findings\n- [F1] major `calc.py:2` — wrong sum\n- [F2] minor `calc.py:1` — name\n"
+                "- **[F3]** nit — spacing\n- [C1] major — plan misses a test\nSTATUS: done")
+    if resumed:
+        solved = solve_from_history(store.read_text() if store.exists() else "", prompt)
+        body = solved or f"fake {harness} resumed {session}"
+    else:
+        body = f"Summary: fake {harness} mapped 3 files\nfake {harness} result"
+    status = "STATUS: blocked — fake question" if "BLOCKME" in prompt else "STATUS: done"
+    return f"{body}\n{status}"
+
+
+def main():
+    harness = Path(sys.argv[0]).name
+    argv = sys.argv[1:]
+    if harness == "agy" and argv[:1] == ["usage"]:  # quota, not a job run (real format, recorded 2026-12-19)
+        left = float(os.environ.get("FAKE_AGY_LEFT", "0.92"))
+        print(json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": left, "reset_time": "2099-01-01T00:00:00Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "2099-01-01T00:00:00Z"}]},
+            {"name": "Claude and GPT models", "buckets": []}]}}}))
+        return
+    with open(STATE / "calls.jsonl", "a") as f:
+        f.write(json.dumps({"harness": harness, "argv": argv, "cwd": os.getcwd(),
+                            "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+                            "git_config_count": os.environ.get("GIT_CONFIG_COUNT")}) + "\n")
+    joined = " ".join(argv)
+    if (STATE / f"down-{harness}").exists():  # this harness is out of quota / not licensed (real error texts)
+        if harness == "codex":
+            print(json.dumps({"type": "thread.started", "thread_id": str(uuid.uuid4())}))
+            print(json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again later."}}))
+            sys.exit(1)
+        if harness == "agy":
+            print("Error: RESOURCE_EXHAUSTED: quota exceeded for this plan", file=sys.stderr)
+            sys.exit(1)
+        if harness == "opencode":
+            print(json.dumps({"type": "error", "sessionID": "ses_x", "error": {"type": "provider.auth",
+                  "message": "Provider request failed with HTTP 403: unauthorized: not licensed to use Copilot"}}))
+            return
+        print(json.dumps({"type": "result", "subtype": "error", "is_error": True, "session_id": str(uuid.uuid4()),
+                          "result": "Claude AI usage limit reached"}))
+        sys.exit(1)
+    if "NOSESSION" in joined:  # dies before printing any session id
+        sys.exit(1)
+    if "LATESESSION" in joined:  # busy before printing its session id (resume is impossible if interrupted now)
+        time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
+
+    if harness == "codex":
+        resumed = argv[:2] == ["exec", "resume"]
+        prompt = argv[-1]
+        session = argv[-2] if resumed else str(uuid.uuid4())
+        print(json.dumps({"type": "thread.started", "thread_id": session}), flush=True)  # real codex: first line
+        text = answer(harness, prompt, session, resumed)
+        if text is None:
+            sys.exit(1)
+        print(json.dumps({"type": "turn.started"}))
+        print(json.dumps({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": text}}))
+        print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1100, "cached_input_tokens": 1000,
+                                                              "output_tokens": 5}}))
+        out = after(argv, "-o")
+        if out:
+            Path(out).write_text(text)
+        if os.environ.get("CODEX_HOME"):  # the session file real codex writes, with its rate limits
+            day = Path(os.environ["CODEX_HOME"]) / "sessions" / "2026" / "12" / "19"
+            day.mkdir(parents=True, exist_ok=True)
+            with open(day / f"rollout-2026-12-19T00-00-00-{session}.jsonl", "a") as f:
+                f.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+                    "primary": {"used_percent": 3.0, "window_minutes": 10080, "resets_at": 4070908800},
+                    "secondary": None, "rate_limit_reached_type": None}}}) + "\n")
+
+    elif harness == "agy" and after(argv, "--output-format") == "stream-json":
+        prompt = after(argv, "-p")
+        session = after(argv, "--conversation") or str(uuid.uuid4())
+        emit = lambda e: print(json.dumps(e), flush=True)
+        emit({"event": "init", "conversation_id": session, "init": {"model": after(argv, "--model")}})
+        emit({"event": "step_update", "step_update": {"conversation_id": session, "step_index": 1, "state": "ACTIVE",
+              "step_type": "tool", "tool_name": "run_command", "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls"}}}})
+        text = answer(harness, prompt, session, "--conversation" in argv)
+        if text is None:
+            sys.exit(1)
+        emit({"event": "step_update", "step_update": {"conversation_id": session, "step_index": 1, "state": "DONE",
+              "step_type": "tool", "tool_name": "run_command", "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls"},
+              "output": "Command exited with code 0.\n\nCommand output:\ncalc.py\r\n"}}})
+        for i in range(0, len(text), 7):  # real agy streams the answer in small deltas
+            emit({"event": "step_update", "step_update": {"conversation_id": session, "step_index": 2, "step_type": "agent_response",
+                  "state": "ACTIVE", "text_delta": text[i:i + 7]}})
+        emit({"event": "step_update", "step_update": {"conversation_id": session, "step_index": 2, "step_type": "agent_response",
+              "state": "DONE", "text_delta": ""}})
+        res = {"conversation_id": session, "status": "SUCCESS", "response": text, "num_turns": 1,
+               "usage": {"input_tokens": 2000, "output_tokens": 300, "thinking_tokens": 100, "cache_read_tokens": 50000,
+                         "total_tokens": 2300}}
+        if text == "":
+            res["denied_actions"] = [{"action": "command", "display_name": "Bash"}]
+        emit({"event": "result", "result": res})
+
+    elif harness == "agy":  # --output-format json, as used before 2026-12-19
+        prompt = after(argv, "-p")
+        session = after(argv, "--conversation") or str(uuid.uuid4())
+        text = answer(harness, prompt, session, "--conversation" in argv)
+        if text is None:
+            sys.exit(1)
+        print("I1218 12:00:00.000000       1 server.go:1] fake log noise", file=sys.stderr)
+        data = {"conversation_id": session, "status": "SUCCESS", "response": text, "num_turns": 1}
+        if text == "":
+            data["denied_actions"] = [{"action": "command", "display_name": "Bash"}]
+        # real agy prints raw newlines inside the JSON string: reproduce that
+        print(json.dumps(data).replace("\\n", "\n"))
+
+    elif harness == "opencode":
+        prompt = argv[-1]
+        session = after(argv, "--session") or f"ses_{uuid.uuid4().hex[:20]}"
+        msg = f"msg_{uuid.uuid4().hex[:12]}"
+        ev = lambda t, part: print(json.dumps({"type": t, "sessionID": session, "part": {"sessionID": session, "messageID": msg, **part}}), flush=True)
+        ev("step_start", {"type": "step-start"})
+        if "AUTHERR" in prompt:  # real Copilot answer for an account without a licence
+            print(json.dumps({"type": "error", "sessionID": session, "error": {"type": "provider.auth",
+                  "message": "Provider request failed with HTTP 403: unauthorized: not licensed to use Copilot"}}))
+            return
+        text = answer(harness, prompt, session, "--session" in argv)
+        if text is None:
+            sys.exit(1)
+        ev("text", {"type": "text", "text": text})
+        ev("step_finish", {"type": "step-finish", "reason": "stop", "cost": 0.0012,
+                           "tokens": {"input": 700, "output": 40, "reasoning": 10, "cache": {"read": 3000, "write": 0}}})
+    elif harness == "claude":
+        prompt = after(argv, "-p")
+        session = after(argv, "--resume") or str(uuid.uuid4())
+        # stream-json (--verbose): init first, the answer last
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": session}), flush=True)
+        text = answer(harness, prompt, session, "--resume" in argv)
+        if text is None:
+            sys.exit(1)
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+            "five_hour": {"utilization": 0.05, "resetsAt": 4070908800, "status": "allowed"},
+            "seven_day": {"utilization": 0.11, "resetsAt": 4070908800, "status": "allowed"}}}}))
+        print(json.dumps({"type": "assistant", "session_id": session,
+                          "message": {"content": [{"type": "text", "text": text}]}}))
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text,
+                          "session_id": session, "total_cost_usd": 0.0032, "num_turns": 1, "permission_denials": [],
+                          "usage": {"input_tokens": 5, "cache_creation_input_tokens": 995, "cache_read_input_tokens": 9000,
+                                    "output_tokens": 80}}))
+    else:
+        sys.exit(f"unknown fake harness {harness}")
+
+
+if __name__ == "__main__":
+    main()

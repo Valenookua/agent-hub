@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run agent-hub tests.  bin/selftest          offline + contract (free, ~20 s)
+#                       bin/selftest --live   also the live memory test on agy, codex, opencode (cheap models)
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../tests"
+[[ "${1:-}" == "--live" ]] && export AGENT_HUB_LIVE=1
+PYTHONDONTWRITEBYTECODE=1 exec python3 -m unittest -v test_units test_server test_contract test_live

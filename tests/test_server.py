@@ -1,0 +1,1197 @@
+"""Offline tests of bin/agent with fake harnesses. Free and fast: python3 -m unittest discover ~/agent-hub/tests"""
+import json
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+import memory_challenge as mc
+from helpers import AGENT, Hub
+
+HARNESSES = ["codex", "agy", "opencode"]
+
+
+class ServerTest(unittest.TestCase):
+    def setUp(self):
+        self.h = Hub()
+        self.h.register()
+
+    def tearDown(self):
+        self.h.close()
+
+    # ------------------------------------------------------------ results and sessions
+
+    def test_each_harness_done_with_result_and_session(self):
+        self.h.start()
+        ids = {hn: self.h.delegate(harness=hn) for hn in HARNESSES}
+        self.assertEqual(self.h.wait(*ids.values()).returncode, 0)
+        for hn, i in ids.items():
+            with self.subTest(hn):
+                self.assertEqual(self.h.status(i), "done")
+                self.assertIn(f"fake {hn} result", self.h.result(i))
+                self.assertTrue(self.h.job(i)["session"], "session id not captured")
+                self.assertEqual(self.h.job(i)["turn"], 1)
+        self.assertEqual((self.h.job_dir(ids["opencode"]) / "cost").read_text(), "0.0012")
+
+    def test_reply_continues_the_same_session_memory_challenge(self):
+        self.h.start()
+        ch = {hn: mc.make() for hn in HARNESSES}
+        ids = {hn: self.h.delegate(harness=hn, task=mc.turn1_task(ch[hn])) for hn in HARNESSES}
+        self.assertEqual(self.h.wait(*ids.values()).returncode, 0)
+        first = {hn: self.h.job(i)["session"] for hn, i in ids.items()}
+        for hn, i in ids.items():
+            self.h.agent("reply", i, mc.turn2_message(ch[hn]))
+        self.assertEqual(self.h.wait(*ids.values()).returncode, 0)
+        for hn, i in ids.items():
+            with self.subTest(hn):
+                job = self.h.job(i)
+                self.assertEqual(job["turn"], 2)
+                self.assertEqual(job["session"], first[hn], "session changed between turns")
+                ok, why = mc.check(ch[hn], self.h.result(i))
+                self.assertTrue(ok, why)
+                hist = self.h.job_dir(i) / "history"
+                for f in ("turn-1-result.md", "turn-2-request.md", "turn-2-result.md"):
+                    self.assertTrue((hist / f).exists(), f)
+        # resume flags per harness
+        last = {hn: self.h.calls(hn)[-1]["argv"] for hn in HARNESSES}
+        self.assertEqual(last["codex"][:2], ["exec", "resume"])
+        self.assertIn(first["codex"], last["codex"])
+        self.assertTrue(any(a.startswith("sandbox_mode=") for a in last["codex"]))
+        self.assertEqual(last["agy"][last["agy"].index("--conversation") + 1], first["agy"])
+        self.assertEqual(last["opencode"][last["opencode"].index("--session") + 1], first["opencode"])
+        self.assertEqual((self.h.job_dir(ids["opencode"]) / "cost").read_text(), "0.0024")
+
+    def test_claude_code_roles_sandbox_and_resume(self):
+        local = json.loads((self.h.hub / "local.json").read_text())
+        cfg_dir = self.h.tmp / "claude-config"
+        (self.h.hub / "local.json").write_text(json.dumps({**local, "claude_config_dir": str(cfg_dir)}))
+        self.h.start()
+        ch = mc.make()
+        rev = self.h.delegate("reviewer", "claude-code", "claude-opus-5-5", mc.turn1_task(ch))
+        imp = self.h.delegate("implementer", "claude-code", "claude-sonnet-5-5", "do it", "--branch", "feat/x")
+        r = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", "claude-code", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("approved only for", r.stderr)
+        self.assertEqual(self.h.wait(rev, imp).returncode, 0)
+        calls = {c["argv"][c["argv"].index("--model") + 1]: c for c in self.h.calls("claude")}
+        ro, rw = calls["claude-opus-5-5"]["argv"], calls["claude-sonnet-5-5"]["argv"]
+        self.assertEqual(ro[ro.index("--permission-mode") + 1], "dontAsk")
+        self.assertIn("Edit", ro[ro.index("--disallowedTools"):])
+        self.assertEqual(rw[rw.index("--permission-mode") + 1], "acceptEdits")
+        self.assertTrue(json.loads(rw[rw.index("--settings") + 1])["sandbox"]["enabled"])
+        self.assertIn("--add-dir", rw)
+        self.assertEqual(calls["claude-opus-5-5"]["claude_config_dir"], str(cfg_dir))
+        first = self.h.job(rev)["session"]
+        self.assertTrue(first)
+        self.h.agent("reply", rev, mc.turn2_message(ch))
+        self.assertEqual(self.h.wait(rev).returncode, 0)
+        ok, why = mc.check(ch, self.h.result(rev))
+        self.assertTrue(ok, why)
+        last = self.h.calls("claude")[-1]["argv"]
+        self.assertEqual(last[last.index("--resume") + 1], first)
+        self.assertEqual((self.h.job_dir(rev) / "cost").read_text(), "0.0064")
+
+    # ------------------------------------------------------------ visibility
+
+    def test_wait_shows_orchestrator_progress_and_child_jobs(self):
+        self.h.start()
+        orch = self.h.delegate("orchestrator")
+        self.h.wait(orch)
+        child = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "agy", "--model", "m",
+                             "--task", "map audio", env={"AGENT_JOB_ID": orch}).stdout.strip()
+        self.h.wait(child)
+        (self.h.job_dir(orch) / "progress.md").write_text("10:00 spec — approved\n10:05 explore — 1 brief\n")
+        out = self.h.wait(orch).stdout
+        self.assertIn("progress:", out)
+        self.assertIn("10:05 explore — 1 brief", out)
+        self.assertIn(child, out.split("jobs:")[1])
+        self.assertIn("explorer", out.split("jobs:")[1])
+        self.assertTrue(self.h.job(child)["started"] and self.h.job(child)["finished"])
+        prompt = (self.h.job_dir(orch) / "prompt.md").read_text()
+        self.assertIn("progress.md", prompt)
+        self.assertIn("### Acceptance criteria", prompt)
+
+    def test_web_ui_is_read_only_local_and_validates_ids(self):
+        import socket
+        import urllib.error
+        import urllib.request
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
+        self.h.env["AGENT_UI_PORT"] = str(port)
+        self.h.start()
+        i = self.h.delegate()
+        self.h.wait(i)
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base + "/api/jobs", timeout=1); break
+            except OSError:
+                time.sleep(0.1)
+        get = lambda path, **h: urllib.request.urlopen(urllib.request.Request(base + path, headers=h), timeout=5)
+        self.assertIn(b"agent-hub", get("/").read())
+        jobs = json.loads(get("/api/jobs").read())
+        self.assertIn(i, [j["id"] for j in jobs["jobs"]])
+        det = json.loads(get(f"/api/job?project=repo&id={i}").read())
+        self.assertIn("fake codex result", det["result"])
+        self.assertTrue(det["activity"])
+        for bad in ("/api/job?project=..&id=" + i, "/api/job?project=repo&id=../../x"):
+            with self.subTest(bad), self.assertRaises(urllib.error.HTTPError) as e:
+                get(bad)
+            self.assertEqual(e.exception.code, 404)
+        tdir = self.h.hub / "logs" / "repo" / "tasks"; tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "2026-12-19-x.md").write_text("# Do X\nStatus: in-progress\n")
+        orch = self.h.delegate("orchestrator", "codex", "m", "t", "--inputs", str(tdir / "2026-12-19-x.md"))
+        self.h.wait(orch)
+        jobs = json.loads(get("/api/jobs").read())
+        self.assertIn({"project": "repo", "file": "2026-12-19-x.md", "title": "Do X", "status": "in-progress"},
+                      [{k: t[k] for k in ("project", "file", "title", "status")} for t in jobs["tasks"]])
+        self.assertEqual(next(j for j in jobs["jobs"] if j["id"] == orch)["task_file"], "2026-12-19-x.md")
+        self.assertIn("Do X", json.loads(get("/api/task?project=repo&name=2026-12-19-x.md").read())["text"])
+        for bad in ("/api/task?project=repo&name=../../x.md", "/api/task?project=..&name=2026-12-19-x.md"):
+            with self.subTest(bad), self.assertRaises(urllib.error.HTTPError) as e:
+                get(bad)
+            self.assertEqual(e.exception.code, 404)
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            get("/api/jobs", Host="evil.example")
+        self.assertEqual(e.exception.code, 403)
+
+    def test_reply_is_refused_while_running_or_without_session(self):
+        self.h.start()
+        slow = self.h.delegate(task="SLOWME")
+        self.assertTrue(self.h.wait_status(slow, "running"))
+        self.assertNotEqual(self.h.agent("reply", slow, "hi", check=False).returncode, 0)
+        self.h.agent("cancel", slow)
+        failed = self.h.delegate(task="NOSESSION")
+        self.h.wait(failed)
+        r = self.h.agent("reply", failed, "hi", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no saved agent session", r.stderr)
+
+    def test_logs_carry_summary_problem_and_facts(self):
+        self.h.start()
+        ok = self.h.delegate(harness="agy")
+        bad = self.h.delegate(harness="opencode", task="AUTHERR")
+        self.h.wait(ok, bad)
+        self.assertEqual(self.h.status(bad), "failed")
+        self.assertIn("not licensed to use Copilot", self.h.result(bad))
+        glog = (self.h.hub / "logs" / "repo" / "global_log.md").read_text()
+        self.assertIn("explorer: fake agy mapped 3 files [done", glog)
+        self.assertIn("PROBLEM: opencode error: Provider request failed with HTTP 403", glog)
+        daily = next((self.h.hub / "logs" / "repo").glob("*/explorer-agy-m.md")).read_text()
+        self.assertIn("Summary: fake agy mapped 3 files", daily)
+        self.assertIn("Notes: agy/m;", daily)
+        self.assertIn("Summary:", (self.h.job_dir(ok) / "prompt.md").read_text())
+
+    def test_tail_prints_readable_output_until_the_job_ends(self):
+        self.h.start()
+        i = self.h.delegate(harness="claude-code", role="reviewer")
+        self.h.wait(i)
+        out = self.h.agent("tail", i, "--no-color").stdout
+        self.assertIn("# session", out)
+        self.assertIn("» Summary: fake claude mapped 3 files", out)
+        self.assertIn("── job done ──", out)
+
+    def test_agy_streams_live_and_saves_its_session_early(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        self.h.start()
+        i = self.h.delegate(harness="agy", task="SLOWME")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        for _ in range(20):
+            if self.h.job(i).get("session"):
+                break
+            time.sleep(0.3)
+        self.assertTrue(self.h.job(i).get("session"), "agy session not saved while running")
+        self.assertIn("stream-json", self.h.job(i)["output_mode"])
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "done")
+        self.assertIn("fake agy mapped 3 files", self.h.result(i))
+        out = self.h.agent("tail", i, "--no-color").stdout
+        self.assertIn("$ ls", out)
+        self.assertIn("calc.py", out)
+        self.assertIn("» Summary: fake agy mapped 3 files", out)  # deltas merged into one message
+        self.assertIn("# result: SUCCESS", out)
+
+    def test_live_stream_sends_events_and_ends(self):
+        import socket
+        import urllib.request
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
+        self.h.env["AGENT_UI_PORT"] = str(port); self.h.env["FAKE_SLOW"] = "2"
+        self.h.start()
+        i = self.h.delegate(task="SLOWME")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs", timeout=1); break
+            except OSError:
+                time.sleep(0.1)
+        body = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stream?project=repo&id={i}", timeout=30).read().decode()
+        self.assertIn('"k": "info", "t": "session', body)
+        self.assertIn('"k": "msg"', body)
+        self.assertIn("event: end", body)
+        self.assertIn('"t": "done"', body)
+
+    # ------------------------------------------------------------ recovery after stop, crash, reboot
+
+    def crash_and_restart(self):
+        self.h.server.kill(); self.h.server.wait()
+        (self.h.hub / "state" / "run" / "server.pid").unlink(missing_ok=True)
+        self.h.start()
+
+    def stop_and_restart(self):
+        self.h.server.terminate(); self.h.server.wait()
+        self.h.start()
+
+    def server_log(self):
+        return (self.h.hub / "state" / "run" / "server.log").read_text()
+
+    def test_stop_interrupts_then_resumes_in_the_same_session(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        self.h.start()
+        i = self.h.delegate(task="SLOWME")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        for _ in range(20):  # the session id is saved while the job runs
+            if self.h.job(i).get("session"):
+                break
+            time.sleep(0.3)
+        sid = self.h.job(i)["session"]
+        self.assertTrue(sid)
+        self.h.server.terminate(); self.h.server.wait()
+        self.assertEqual(self.h.status(i), "interrupted")
+        self.h.start()
+        self.h.wait(i)
+        job = self.h.job(i)
+        self.assertEqual((self.h.status(i), job["turn"], job["session"], job["recoveries"]), ("done", 2, sid, 1))
+        req = (self.h.job_dir(i) / "history" / "turn-2-request.md").read_text()
+        self.assertIn("agent server restarted", req)
+        last = self.h.calls("codex")[-1]["argv"]
+        self.assertEqual(last[:2], ["exec", "resume"])
+        self.assertIn(sid, last)
+
+    def test_crash_adopts_the_running_harness(self):
+        self.h.env["FAKE_SLOW"] = "4"
+        self.h.start()
+        i = self.h.delegate(task="SLOWME")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        self.crash_and_restart()
+        self.h.wait(i)
+        self.assertEqual((self.h.status(i), self.h.job(i)["turn"]), ("done", 1))
+        self.assertIn(f"adopted {i}", self.server_log())
+        self.assertEqual(len(self.h.calls("codex")), 1, "the harness must not be started again")
+
+    def test_process_start_time_ignores_the_locale(self):
+        import os
+        import sys
+
+        from helpers import HUB_SRC
+        sys.path.insert(0, str(HUB_SRC / "lib"))
+        from agenthub import server as mod
+        old = {k: os.environ.get(k) for k in ("LANG", "LC_ALL")}
+        try:
+            os.environ.update(LANG="uk_UA.UTF-8", LC_ALL="uk_UA.UTF-8"); a = mod.proc_start(os.getpid())
+            os.environ.update(LANG="C", LC_ALL="C"); b = mod.proc_start(os.getpid())
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertTrue(a)
+        self.assertEqual(a, b)
+
+    def test_crash_after_the_harness_finished_collects_its_result(self):
+        self.h.env["FAKE_SLOW"] = "1"
+        self.h.start()
+        i = self.h.delegate(task="SLOWME")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        self.h.server.kill(); self.h.server.wait()
+        time.sleep(2.5)  # the harness finishes while no server runs
+        (self.h.hub / "state" / "run" / "server.pid").unlink(missing_ok=True)
+        self.h.start()
+        self.h.wait(i)
+        self.assertEqual((self.h.status(i), self.h.job(i)["turn"]), ("done", 1))
+        self.assertIn("fake codex result", self.h.result(i))
+        self.assertIn(f"collected {i}", self.server_log())
+
+    def test_interrupted_job_without_session_reruns_once_with_a_note(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        self.h.start()
+        i = self.h.delegate(task="LATESESSION")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        self.stop_and_restart()
+        self.h.wait(i)
+        job = self.h.job(i)
+        self.assertEqual((self.h.status(i), job["turn"], job.get("restarted")), ("done", 1, True))
+        self.assertIn("# Restart", (self.h.job_dir(i) / "prompt.md").read_text())
+        self.assertEqual(len(self.h.calls("codex")), 2)
+
+    def test_recoveries_are_limited(self):
+        self.h.env["FAKE_SLOW"] = "30"
+        self.h.start()
+        i = self.h.delegate(task="LATESESSION")
+        for _ in range(3):
+            self.assertTrue(self.h.wait_status(i, "running"))
+            self.stop_and_restart()
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "failed")
+        self.assertIn("interrupted 3 times", self.h.result(i))
+
+    def test_resumed_orchestrator_is_told_about_its_children(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        self.h.start()
+        orch = self.h.delegate("orchestrator", "codex", "m", "SLOWME")
+        self.assertTrue(self.h.wait_status(orch, "running"))
+        child = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "agy", "--model", "m",
+                             "--task", "map", env={"AGENT_JOB_ID": orch}).stdout.strip()
+        self.h.wait(child)
+        for _ in range(20):
+            if self.h.job(orch).get("session"):
+                break
+            time.sleep(0.3)
+        self.stop_and_restart()
+        self.h.wait(orch)
+        req = (self.h.job_dir(orch) / "history" / "turn-2-request.md").read_text()
+        self.assertIn(child, req)
+        self.assertIn("finished (done)", req)
+        self.assertEqual(self.h.status(orch), "done")
+
+    def test_drain_finishes_running_jobs_and_starts_nothing_new(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        cfg = self.h.hub / "config" / "projects" / "repo.json"
+        c = json.loads(cfg.read_text()); c["parallel"] = 1; cfg.write_text(json.dumps(c))
+        self.h.start()
+        a = self.h.delegate(task="SLOWME a")
+        self.assertTrue(self.h.wait_status(a, "running"))
+        b = self.h.delegate(task="b")
+        r = self.h.agent("server", "stop", "--drain", "--timeout", "30")
+        self.assertIn("drained and stopped", r.stdout)
+        self.h.server.wait(timeout=10)
+        self.assertEqual((self.h.status(a), self.h.status(b)), ("done", "queued"))
+        self.h.start()
+        self.h.wait(b)
+        self.assertEqual(self.h.status(b), "done")
+
+    # ------------------------------------------------------------ statuses
+
+    def test_statuses(self):
+        self.h.start()
+        cases = {
+            ("codex", "BLOCKME"): "blocked", ("agy", "BLOCKME"): "blocked", ("opencode", "BLOCKME"): "blocked",
+            ("codex", "FAILME"): "failed", ("agy", "FAILME"): "failed", ("opencode", "FAILME"): "failed",
+            ("agy", "EMPTYME"): "failed", ("codex", "EMPTYME"): "failed", ("opencode", "EMPTYME"): "failed",
+        }
+        ids = {k: self.h.delegate(harness=k[0], task=k[1]) for k in cases}
+        self.h.wait(*ids.values())
+        for k, want in cases.items():
+            with self.subTest(k):
+                self.assertEqual(self.h.status(ids[k]), want)
+        self.assertIn("denied: Bash", self.h.result(ids[("agy", "EMPTYME")]))
+
+    def test_read_only_role_that_changes_the_repo_fails(self):
+        self.h.start()
+        i = self.h.delegate(role="reviewer", harness="agy", task="WRITEME")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "failed")
+        self.assertIn("read-only role changed", self.h.result(i))
+
+    def test_read_only_role_that_edits_an_already_modified_file_fails(self):
+        with open(self.h.repo / "calc.py", "a") as f:
+            f.write("# the user's own unsaved work\n")
+        self.h.start()
+        i = self.h.delegate(role="reviewer", harness="agy", task="EDITCALC")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "failed")
+        self.assertIn("read-only role changed", self.h.result(i))
+
+    def test_a_broken_job_record_does_not_stop_the_queue(self):
+        bad = self.h.delegate(task="a")
+        (self.h.job_dir(bad) / "job.json").write_text("{")
+        good = self.h.delegate(task="b")
+        self.h.start()
+        self.h.wait(good)
+        self.assertEqual(self.h.status(good), "done")
+        self.assertEqual(self.h.status(bad), "rejected")
+        self.assertIsNone(self.h.server.poll())
+
+    def test_a_job_waiting_for_a_slot_stays_unrouted(self):
+        self.h.agent("project", "set", "repo", "--parallel", "1")
+        self.h.env["FAKE_SLOW"] = "5"
+        self.h.start()
+        busy = self.h.delegate(task="SLOWME")
+        self.h.wait_status(busy, "running")
+        waiting = self.h.route("explorer", "x")
+        time.sleep(1.5)  # several scheduling passes while the slot is taken
+        self.assertEqual(self.h.status(waiting), "queued")
+        self.assertEqual(self.h.job(waiting)["harness"], "auto")
+        self.assertNotIn("bound", self.h.job(waiting)["route"])
+        self.h.wait(busy, waiting)
+        self.assertEqual(self.h.status(waiting), "done")
+
+    def test_orchestrators_run_only_on_codex(self):
+        for h in ("agy", "opencode"):
+            r = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", h, "--model", "m",
+                             "--task", "t", check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"{h} cannot run an orchestrator", r.stderr)
+
+    def test_project_add_keeps_the_settings_it_is_given(self):
+        repo = self.h.make_repo("s")
+        self.h.agent("project", "add", repo, "--signing", "later", "--design-approval", "user",
+                     "--local-services", "on", "--parallel", "3")
+        cfg = json.loads((self.h.hub / "config" / "projects" / "s.json").read_text())
+        self.assertEqual((cfg["signing"], cfg["design_approval"], cfg["local_services"], cfg["parallel"]),
+                         ("later", "user", True, 3))
+
+    def test_quota_probe_uses_the_configured_claude_folder(self):
+        local = json.loads((self.h.hub / "local.json").read_text())
+        (self.h.hub / "local.json").write_text(json.dumps({**local, "claude_config_dir": str(self.h.tmp / "cc")}))
+        self.h.agent("quota", "--probe", check=False)
+        self.assertEqual(self.h.calls("claude")[-1]["claude_config_dir"], str(self.h.tmp / "cc"))
+
+    def test_policy_lists_must_be_lists(self):
+        (self.h.hub / "local.json").write_text(json.dumps({"work": {"forbidden_harnesses": "claude-code"}}))
+        r = self.h.agent("project", "list", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("work.forbidden_harnesses must be a list of strings", r.stderr)
+
+    def test_cancel_running_job(self):
+        self.h.start()
+        i = self.h.delegate(task="SLOWME")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        self.h.agent("cancel", i)
+        self.assertTrue(self.h.wait_status(i, "cancelled"))
+
+    # ------------------------------------------------------------ permissions per role
+
+    def test_codex_sandbox_per_role(self):
+        self.h.start()
+        exp = self.h.delegate(role="explorer")
+        orch = self.h.delegate(role="orchestrator")
+        impl = self.h.delegate("implementer", "codex", "m", "implement", "--branch", "feat/x")
+        self.h.wait(exp, orch, impl)
+        by_role = {}
+        for c in self.h.calls("codex"):
+            for role in ("explorer", "orchestrator", "implementer"):
+                if f"You are the **{role}**" in c["argv"][-1]:
+                    by_role[role] = c
+        self.assertEqual(by_role["explorer"]["argv"][by_role["explorer"]["argv"].index("-s") + 1], "read-only")
+        o = by_role["orchestrator"]["argv"]
+        self.assertEqual(o[o.index("-s") + 1], "workspace-write")
+        self.assertIn(str(self.h.hub / "state" / "jobs"), o)
+        self.assertIn(str(self.h.hub / "logs"), o)
+        im = by_role["implementer"]
+        wt = self.h.hub / "state" / "worktrees" / "repo" / "feat-x"
+        self.assertTrue(wt.exists(), "worktree not created")
+        self.assertEqual(im["cwd"], str(wt))
+        self.assertIn(str(self.h.repo / ".git"), im["argv"])  # commits land in the main repo's .git
+
+    # ------------------------------------------------------------ projects and safety
+
+    def test_unregistered_repo_is_refused(self):
+        other = self.h.make_repo("other")
+        r = self.h.agent("delegate", "explorer", "--repo", other, "--harness", "codex", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a registered project", r.stderr)
+
+    def test_work_repo_is_registered_but_claude_code_is_refused(self):
+        for remote in ("git@github.com:example-corp/x.git", "https://github.com/example-labs/y.git"):
+            with self.subTest(remote):
+                name = remote.split("/")[-1].replace(".git", "")
+                repo = self.h.make_repo(name, remote=remote)
+                r = self.h.agent("project", "add", repo)
+                self.assertIn("work repo", r.stdout)
+                r = self.h.agent("delegate", "explorer", "--repo", repo, "--harness", "claude-code", "--model", "m",
+                                 "--task", "t", check=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("claude-code may not work in work repositories", r.stderr)
+                r = self.h.agent("delegate", "explorer", "--repo", repo, "--harness", "codex", "--model", "m",
+                                 "--task", "t")
+                self.assertTrue(r.stdout.strip())
+
+    def test_forbidden_harnesses_for_work_repos_come_from_local_json(self):
+        """Not only Claude: whoever runs the hub lists what may not run in their work repositories."""
+        (self.h.hub / "local.json").write_text(json.dumps(
+            {"work": {"github_orgs": ["example-corp"], "paths": [], "forbidden_harnesses": ["agy"]}}))
+        repo = self.h.make_repo("z", remote="git@github.com:example-corp/z.git")
+        self.h.agent("project", "add", repo)
+        d = lambda h: self.h.agent("delegate", "explorer", "--repo", repo, "--harness", h, "--model", "m",
+                                   "--task", "t", check=False)
+        r = d("agy")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("agy may not work in work repositories", r.stderr)
+        self.assertEqual(d("claude-code").returncode, 0)  # not forbidden on this machine
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "agy", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertEqual(r.returncode, 0)  # personal repositories are not affected
+
+    def test_claude_keeps_its_default_config_dir_when_none_is_set(self):
+        self.h.start()
+        self.h.wait(self.h.delegate("reviewer", "claude-code", "claude-opus-5-5", "t"))
+        self.assertIsNone(self.h.calls("claude")[-1]["claude_config_dir"])
+
+    def test_unreadable_local_json_stops_instead_of_dropping_the_policy(self):
+        (self.h.hub / "local.json").write_text("{not json")
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("local.json", r.stderr)
+
+    def test_work_remote_with_a_port_is_a_work_repo(self):
+        repo = self.h.make_repo("p", remote="ssh://git@github.com:22/example-corp/p.git")
+        self.assertIn("work repo", self.h.agent("project", "add", repo).stdout)
+        r = self.h.agent("delegate", "explorer", "--repo", repo, "--harness", "claude-code", "--model", "m",
+                         "--task", "t", check=False)
+        self.assertIn("claude-code may not work in work repositories", r.stderr)
+
+    def test_branches_with_the_same_slug_get_their_own_worktrees(self):
+        self.h.register()
+        self.h.start()
+        a = self.h.delegate("explorer", "codex", "m", "t", "--branch", "feat/a-b")
+        self.h.wait(a)
+        b = self.h.delegate("explorer", "codex", "m", "t", "--branch", "feat/a/b")
+        self.h.wait(b)
+        wa, wb = Path(self.h.job(a)["workdir"]), Path(self.h.job(b)["workdir"])
+        self.assertNotEqual(wa, wb)
+        head = lambda w: subprocess.run(["git", "-C", str(w), "symbolic-ref", "--short", "HEAD"], capture_output=True,
+                                        text=True, env=self.h.git_env).stdout.strip()
+        self.assertEqual((head(wa), head(wb)), ("feat/a-b", "feat/a/b"))
+
+    def test_missing_harness_cli_fails_the_job_not_the_server(self):
+        self.h.register()
+        self.h.env["CLAUDE_BIN"] = str(self.h.tmp / "no-such-claude")
+        self.h.start()
+        i = self.h.delegate("explorer", "claude-code", "m", "t")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "failed")
+        self.assertIn("cannot run", self.h.result(i))
+        self.assertIsNone(self.h.server.poll())  # still serving
+        j = self.h.delegate("explorer", "codex", "m", "t")
+        self.h.wait(j)
+        self.assertEqual(self.h.status(j), "done")
+
+    def test_a_second_server_refuses_to_start(self):
+        self.h.start()
+        r = subprocess.run([sys.executable, str(AGENT), "server", "run"], env=self.h.env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("another server is running", r.stderr)
+        self.assertIsNone(self.h.server.poll())
+
+    def test_agent_commits_use_the_project_identity_not_the_global_profile(self):
+        import subprocess
+        g = lambda *x: subprocess.run(["git", "-C", str(self.h.repo), *x], check=True, capture_output=True, text=True,
+                                      env=self.h.git_env).stdout.strip()
+        # the repo's own config says somebody else (as after a GitKraken profile switch)
+        g("config", "user.email", "work@company.example"); g("config", "user.name", "Work Profile")
+        self.h.start()
+        imp = self.h.delegate("implementer", "codex", "m", "COMMITME", "--branch", "feat/id")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "done", self.h.result(imp))
+        self.assertEqual(g("log", "-1", "--format=%an <%ae> / %cn <%ce>", "feat/id"),
+                         "Project Agent <agent@project.example> / Project Agent <agent@project.example>")
+        # no address in the project: implementers are held, read-only roles run
+        cfg = self.h.hub / "config" / "projects" / "repo.json"
+        c = json.loads(cfg.read_text()); c.pop("git_email"); cfg.write_text(json.dumps(c))
+        imp2 = self.h.delegate("implementer", "codex", "m", "COMMITME", "--branch", "feat/id2")
+        exp = self.h.delegate("explorer")
+        self.h.wait(imp2, exp)
+        self.assertEqual((self.h.status(imp2), self.h.status(exp)), ("blocked", "done"))
+        self.assertIn("has no git_email", self.h.result(imp2))
+        self.assertIn("PROBLEM: git identity", (self.h.hub / "logs" / "repo" / "global_log.md").read_text())
+
+    def test_required_signing_blocks_unless_allowed(self):
+        import subprocess
+        subprocess.run(["git", "-C", str(self.h.repo), "config", "commit.gpgSign", "true"], check=True, env=self.h.git_env)
+        self.h.start()
+        imp = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/y")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "blocked")
+        self.assertIn("gpgSign", self.h.result(imp))
+        self.assertIn("--signing later", self.h.result(imp))
+        self.h.agent("project", "set", "repo", "--signing", "agent")
+        imp2 = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/z")
+        self.h.wait(imp2)
+        self.assertEqual(self.h.status(imp2), "done")
+
+    def test_a_reply_held_back_by_the_server_is_delivered_later(self):
+        import subprocess
+        cfg = lambda *x: subprocess.run(["git", "-C", str(self.h.repo), "config", *x], check=True, env=self.h.git_env)
+        self.h.start()
+        imp = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/q")
+        self.h.wait(imp)
+        cfg("commit.gpgSign", "true")
+        self.h.agent("reply", imp, "FIRST-MSG")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "blocked")  # held before the turn ran
+        self.assertTrue((self.h.job_dir(imp) / "pending_reply.json").exists())
+        cfg("--unset", "commit.gpgSign")
+        self.h.agent("reply", imp, "SECOND-MSG")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "done")
+        prompt = self.h.calls("codex")[-1]["argv"][-1]
+        self.assertIn("FIRST-MSG", prompt)
+        self.assertIn("SECOND-MSG", prompt)
+        self.assertEqual(len(list((self.h.job_dir(imp) / "history").glob("turn-*-request.md"))), 1)
+
+    def test_a_second_reply_before_the_first_ran_is_refused(self):
+        imp = self.h.delegate("explorer", "codex", "m", "x")
+        self.h.start(); self.h.wait(imp); self.h.stop()
+        self.h.agent("reply", imp, "one")
+        r = self.h.agent("reply", imp, "two", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("job is queued", r.stderr)
+
+    def test_status_comes_from_the_last_status_line(self):
+        self.h.start()
+        i = self.h.delegate(task="QUOTEBLOCK")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "done")
+
+    def test_an_old_signing_approval_survives_other_settings(self):
+        p = self.h.hub / "config" / "projects" / "repo.json"
+        cfg = json.loads(p.read_text())
+        cfg.pop("signing", None)
+        p.write_text(json.dumps({**cfg, "allow_signing": True}))
+        self.h.agent("project", "set", "repo", "--parallel", "3")
+        cfg = json.loads(p.read_text())
+        self.assertEqual((cfg.get("signing"), "allow_signing" in cfg), ("agent", False))
+
+    def test_broken_git_config_blocks_writing_jobs(self):
+        (self.h.tmp / "gitconfig").write_text("[gpg]\n\tformat = \n")  # what a GitKraken profile switch left
+        self.h.start()
+        imp = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/x")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "blocked")
+        self.assertIn("every commit would fail", self.h.result(imp))
+        self.assertIn("gpg.format", self.h.result(imp))
+
+    def test_read_only_check_ignores_changes_by_a_concurrent_writer(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        self.h.start()
+        rev = self.h.delegate("reviewer", "codex", "m", "SLOWME")  # read-only, in the repo itself
+        self.assertTrue(self.h.wait_status(rev, "running"))
+        imp = self.h.delegate("implementer", "agy", "m", "WRITEME")  # writes in the same directory
+        self.h.wait(rev, imp)
+        self.assertEqual((self.h.status(imp), self.h.status(rev)), ("done", "done"))
+        self.assertNotIn("read-only role changed", self.h.result(rev))
+
+    def test_tracker_role_only_for_work_projects_and_the_project_owner(self):
+        r = self.h.agent("delegate", "tracker", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
+                         "--task", "pull ABC-1", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("work projects only", r.stderr)
+        work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
+        self.h.agent("project", "add", work)
+        self.h.start()
+        ok = self.h.agent("delegate", "tracker", "--repo", work, "--harness", "codex", "--model", "m",
+                          "--task", "pull ABC-1").stdout.strip()
+        self.h.wait(ok)
+        self.assertEqual(self.h.status(ok), "done")
+        self.assertIn("# Skill", (self.h.job_dir(ok) / "prompt.md").read_text())
+        self.assertIn("Atlassian MCP", (self.h.job_dir(ok) / "prompt.md").read_text())
+        r = self.h.agent("delegate", "tracker", "--repo", work, "--harness", "codex", "--model", "m",
+                         "--task", "pull ABC-1", check=False, env={"AGENT_JOB_ID": ok})
+        self.assertIn("project-owner only", r.stderr)
+        r = self.h.agent("delegate", "tracker", "--repo", work, "--harness", "claude-code", "--model", "m",
+                         "--task", "pull ABC-1", check=False)
+        self.assertIn("work repositories", r.stderr)
+
+    def test_job_held_before_start_resumes_with_reply(self):
+        (self.h.tmp / "gitconfig").write_text("[gpg]\n\tformat = \n")
+        self.h.start()
+        imp = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/x")
+        self.h.wait(imp)
+        self.assertEqual((self.h.status(imp), self.h.job(imp)["turn"]), ("blocked", 0))
+        (self.h.tmp / "gitconfig").write_text("")  # the user fixed the profile
+        self.h.agent("reply", imp, "Git config repaired, go on.")
+        self.h.wait(imp)
+        job = self.h.job(imp)
+        self.assertEqual((self.h.status(imp), job["turn"], job["not_started"]), ("done", 1, False))
+        prompt = (self.h.job_dir(imp) / "prompt.md").read_text()
+        self.assertIn("# Task", prompt.replace("## Task", "# Task"))
+        self.assertIn("Git config repaired, go on.", prompt)
+        argv = [c["argv"] for c in self.h.calls("codex")][-1]
+        self.assertNotIn("resume", argv[:2])
+
+    def ssh_signing_repo(self, repo):
+        import subprocess
+        key = self.h.tmp / "signkey"
+        if not key.exists():
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        for k, v in (("gpg.format", "ssh"), ("user.signingkey", str(key)), ("commit.gpgSign", "true")):
+            subprocess.run(["git", "-C", str(repo), "config", k, v], check=True, env=self.h.git_env)
+
+    def test_signing_later_lets_agents_commit_unsigned(self):
+        import subprocess
+        self.ssh_signing_repo(self.h.repo)
+        subprocess.run(["git", "-C", str(self.h.repo), "config", "gpg.ssh.program", "/usr/bin/false"], check=True,
+                       env=self.h.git_env)  # any attempt to sign fails
+        self.h.agent("project", "set", "repo", "--signing", "later")
+        self.h.start()
+        imp = self.h.delegate("implementer", "codex", "m", "COMMITME", "--branch", "feat/x")
+        self.h.wait(imp)
+        self.assertEqual(self.h.status(imp), "done", self.h.result(imp))
+        self.assertIn("commit exit 0", self.h.result(imp))
+        self.assertIn("# Commit signing", (self.h.job_dir(imp) / "prompt.md").read_text())
+        call = [c for c in self.h.calls("codex") if "COMMITME" in " ".join(c["argv"])][-1]
+        self.assertEqual(call["git_config_count"], "3")
+        body = subprocess.run(["git", "-C", str(self.h.repo), "cat-file", "commit", "feat/x"], capture_output=True,
+                              text=True, env=self.h.git_env).stdout
+        self.assertNotIn("gpgsig", body)
+        orch = self.h.delegate("orchestrator")
+        self.h.wait(orch)
+        self.assertIn("agent resign repo --branch", (self.h.job_dir(orch) / "prompt.md").read_text())
+
+    def test_resign_signs_unpushed_commits_and_refuses_pushed_ones(self):
+        import subprocess
+        g = lambda *a, cwd=self.h.repo: subprocess.run(["git", "-C", str(cwd), *a], check=True, capture_output=True,
+                                                       text=True, env=self.h.git_env).stdout.strip()
+        base = g("rev-parse", "--abbrev-ref", "HEAD")
+        g("checkout", "-qb", "feat/s")
+        for n in (1, 2):
+            (self.h.repo / f"f{n}.txt").write_text(str(n)); g("add", "."); g("commit", "-qm", f"feat: {n}")
+        g("checkout", "-q", base)
+        self.ssh_signing_repo(self.h.repo)
+        r = self.h.agent("resign", "repo", "--branch", "feat/s", "--onto", base, "--yes")
+        self.assertIn("re-signed feat/s", r.stdout)
+        for rev in ("feat/s", "feat/s~1"):
+            self.assertIn("gpgsig", g("cat-file", "commit", rev))
+        self.assertEqual(g("rev-list", "--count", f"{base}..feat/s"), "2")
+        remote = self.h.tmp / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, env=self.h.git_env)
+        g("remote", "add", "origin", str(remote)); g("push", "-q", "origin", "feat/s")
+        r = self.h.agent("resign", "repo", "--branch", "feat/s", "--onto", base, "--yes", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already on a remote", r.stderr)
+
+    def test_commit_messages_are_checked_for_body_and_attribution(self):
+        self.h.start()
+        ids = {k: self.h.delegate("implementer", "codex", "m", k, "--branch", f"feat/{k.lower()}")
+               for k in ("COMMITME-BODY", "COMMITME-ATTR", "COMMITME")}
+        self.h.wait(*ids.values())
+        self.assertNotIn("SERVER:", self.h.result(ids["COMMITME-BODY"]))
+        self.assertIn("attribution lines", self.h.result(ids["COMMITME-ATTR"]))
+        self.assertIn("without a description body", self.h.result(ids["COMMITME"]))
+        self.assertTrue(all(self.h.status(i) == "done" for i in ids.values()))
+        imp = self.h.delegate("implementer", "claude-code", "sonnet", "x", "--branch", "feat/c")
+        self.h.wait(imp)
+        argv = [c["argv"] for c in self.h.calls("claude")][-1]
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual((settings["includeCoAuthoredBy"], settings["attribution"]), (False, {"commit": "", "pr": ""}))
+
+    def test_routing_picks_by_priority_and_falls_back_on_quota(self):
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        j = self.h.job(e1)
+        self.assertEqual((j["harness"], j["model"], self.h.status(e1)), ("claude-code", "claude-sonnet-5-5", "done"))
+        self.h.harness_down("claude")
+        e2 = self.h.route("explorer")
+        self.h.wait(e2)
+        j = self.h.job(e2)
+        self.assertEqual((j["harness"], j["model"], self.h.status(e2)), ("agy", "gemini-4-hydrogen-high", "done"))
+        self.assertIn("SERVER: routed after harness failures", self.h.result(e2))
+        self.assertIn("quota", self.h.result(e2))
+        self.assertTrue(list((self.h.job_dir(e2) / "history").glob("fallback1-*")))
+        shown = self.h.agent("routing").stdout
+        self.assertIn("claude-code", shown.split("Down now:")[1])
+        n = len(self.h.calls("claude"))
+        e3 = self.h.route("explorer")  # claude-code is marked down: straight to agy, no claude call
+        self.h.wait(e3)
+        self.assertEqual((self.h.job(e3)["harness"], len(self.h.calls("claude"))), ("agy", n))
+        self.assertIn("cleared 1", self.h.agent("routing", "clear", "claude-code").stdout)
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "agy", "--task", "x", check=False)
+        self.assertIn("both --harness and --model", r.stderr)
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--slot", "helper", "--task", "x", check=False)
+        self.assertIn("no slot helper", r.stderr)
+
+    def test_quota_from_runs_and_agy(self):
+        self.h.start()
+        a = self.h.delegate("explorer", "claude-code", "sonnet", "x")
+        b = self.h.delegate("explorer", "codex", "m", "x")
+        self.h.wait(a, b)
+        q = json.loads(self.h.agent("quota", "--json").stdout)
+        self.assertEqual((q["claude-code"]["windows"]["5h"]["used"], q["claude-code"]["windows"]["7d"]["used"]), (5.0, 11.0))
+        self.assertEqual((q["codex"]["windows"]["7d"]["used"], "5h" in q["codex"]["windows"]), (3.0, False))
+        self.assertEqual((q["agy"]["windows"]["7d"]["used"], q["agy"]["windows"]["5h"]["used"]), (8.0, 0.0))
+        self.assertIn("| claude-code | 5%", self.h.agent("quota").stdout)
+
+    def test_routing_skips_a_harness_with_little_quota_left(self):
+        run = self.h.hub / "state" / "run"
+        run.mkdir(parents=True, exist_ok=True)
+        far = "2099-01-01T00:00:00+00:00"
+        (run / "quota.json").write_text(json.dumps({"claude-code": {"as_of": "2026-12-19T10:00:00", "source": "test",
+            "windows": {"5h": {"used": 95.0, "resets": far, "status": "allowed"}}}}))
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        self.assertEqual((self.h.job(e1)["harness"], self.h.calls("claude")), ("agy", []))
+        # a window whose reset time has passed counts as fresh again
+        (run / "quota.json").write_text(json.dumps({"claude-code": {"as_of": "2026-12-19T10:00:00", "source": "test",
+            "windows": {"5h": {"used": 95.0, "resets": "2020-01-01T00:00:00+00:00", "status": "allowed"}}}}))
+        e2 = self.h.route("explorer")
+        self.h.wait(e2)
+        self.assertEqual(self.h.job(e2)["harness"], "claude-code")
+
+    def test_researcher_pair(self):
+        work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
+        self.h.register(work)
+        self.h.start()
+        pairs = []
+        for repo in (self.h.repo, work):  # personal: Opus + Carbon; work repo (no Claude): Astra + Carbon
+            m = self.h.route("researcher", "x", "--branch", "docs/r", repo=repo)
+            self.h.wait(m)
+            hp = self.h.route("researcher", "x", "--branch", "docs/r", "--slot", "helper", repo=repo)
+            self.h.wait(hp)
+            pairs.append(tuple(self.h.job(i)["model"] for i in (m, hp)))
+            self.assertEqual([self.h.status(i) for i in (m, hp)], ["done", "done"])
+        self.assertEqual(pairs, [("claude-opus-5-5", "gemini-4-carbon-high"), ("gpt-6.3-astra", "gemini-4-carbon-high")])
+        self.assertIn("research", (self.h.job_dir(m) / "prompt.md").read_text())
+
+    def test_routing_respects_work_repos_and_review_family(self):
+        work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
+        self.h.register(work)
+        self.h.start()
+        imp = self.h.route("implementer", "x", "--branch", "feat/w", repo=work)
+        self.h.wait(imp)
+        helper = self.h.route("implementer", "x", "--branch", "feat/w", "--slot", "helper", repo=work)
+        self.h.wait(helper)  # Opus first, but Claude never runs in a work repo → Sol
+        self.assertEqual([(self.h.job(i)["harness"], self.h.job(i)["model"]) for i in (imp, helper)],
+                         [("agy", "gemini-4-neon-high"), ("codex", "gpt-6.2-sol")])
+        self.assertFalse(self.h.calls("claude"))
+        ex = self.h.route("explorer", "x", repo=work)  # Sonnet first, refused here → agy
+        self.h.wait(ex)
+        self.assertEqual(self.h.job(ex)["harness"], "agy")
+        # implementer on a Gemini model: the second reviewer must not be Gemini (Hydrogen) → next candidate
+        imp2 = self.h.delegate("implementer", "agy", "gemini-4-neon-high", "x", "--branch", "feat/r")
+        self.h.wait(imp2)
+        rv = self.h.route("reviewer", "x", "--branch", "feat/r", "--slot", "second")
+        self.h.wait(rv)
+        self.assertEqual(self.h.job(rv)["model"], "claude-opus-5-5")
+        # nothing usable at all → blocked with the reasons, no harness started
+        self.h.harness_down("codex"); self.h.harness_down("agy"); self.h.harness_down("opencode")
+        tr = self.h.route("tracker", "pull X-1", repo=work)
+        self.h.wait(tr, timeout=60)
+        self.assertEqual(self.h.status(tr), "blocked")
+        self.assertIn("no usable candidate", self.h.result(tr))
+        self.assertEqual(len(self.h.job(tr)["route"]["fallbacks"]), 3)  # codex quota → agy quota → opencode licence
+
+    def test_orchestrator_pipeline_reaches_the_prompt(self):
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--track", "light")
+        o2 = self.h.delegate("orchestrator", "codex", "m", "deliver")
+        o3 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--pipeline", "explore:2>design:pair > implement > review:triple > fix:3")
+        self.h.wait(o, o2, o3)
+        p1, p2, p3 = ((self.h.job_dir(i) / "prompt.md").read_text() for i in (o, o2, o3))
+        self.assertIn("`implement:single > review:pair > fix:1` — forced by the project-owner", p1)
+        self.assertIn("compose one for this task from the blocks", p2)
+        self.assertIn("`explore:2 > design:pair > implement:pair > review:triple > fix:3` — forced", p3)
+        self.assertIn("## Pipelines", p1)
+        self.assertEqual((self.h.job(o3)["pipeline"], self.h.job(o3)["track"], self.h.job(o)["track"]),
+                         ("explore:2 > design:pair > implement:pair > review:triple > fix:3", None, "light"))
+        for bad, why in (("implement > fix:1", "followed by a review"), ("review > fix:5", "allowed"),
+                         ("explore:2 > deploy", "unknown block"), ("research:pair", "followed by a review")):
+            r = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
+                             "--pipeline", bad, "--task", "x", check=False)
+            self.assertIn(why, r.stderr, bad)
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--track", "light", "--task", "x", check=False)
+        self.assertIn("are for orchestrator jobs", r.stderr)
+
+    def test_server_flags_unreviewed_work(self):
+        self.h.env["FAKE_SLOW"] = "6"  # the orchestrator outlives its children
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "SLOWME deliver")
+        env = dict(self.h.env, AGENT_JOB_ID=o)
+        imp = self.h.agent("delegate", "implementer", "--repo", self.h.repo, "--branch", "feat/a", "--harness", "agy",
+                           "--model", "gemini-4-neon-high", "--task", "x", env=env).stdout.strip()
+        rs = self.h.agent("delegate", "researcher", "--repo", self.h.repo, "--branch", "docs/b", "--harness", "agy",
+                          "--model", "gemini-4-carbon-high", "--task", "x", env=env).stdout.strip()
+        self.h.wait(imp, rs)
+        rv = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "docs/b", "--harness", "agy",
+                          "--model", "gemini-4-hydrogen-xhigh", "--task", "x", env=env).stdout.strip()
+        one = self.h.agent("delegate", "implementer", "--repo", self.h.repo, "--branch", "feat/c", "--harness", "agy",
+                           "--model", "gemini-4-neon-high", "--task", "x", env=env).stdout.strip()
+        self.h.wait(one)
+        solo = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "feat/c", "--harness", "codex",
+                            "--model", "gpt-6.2-sol", "--task", "x", env=env).stdout.strip()  # one foreign reviewer
+        self.h.wait(solo)
+        bad = self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", "feat/a", "--harness", "codex",
+                           "--model", "m", "--task", "FAILME", env=env).stdout.strip()  # a failed review does not count
+        self.h.wait(rv, bad)
+        self.h.wait(o, timeout=90)
+        res = self.h.result(o)
+        self.assertEqual(self.h.status(bad), "failed")
+        self.assertIn(f"implementer {one} on feat/c was reviewed by 1 model(s) of another family", res)
+        self.assertIn(f"SERVER: pipeline rule: implementer {imp} on feat/a has no successful review after its last turn",
+                      res)
+        self.assertIn(f"researcher {rs} on docs/b was reviewed by 0 model(s) of another family than its own (google); "
+                      "at least 2 are required", res)
+
+    def test_large_change_needs_three_reviewers(self):
+        self.h.register()
+        self.h.env["FAKE_SLOW"] = "8"  # the orchestrators outlive their children
+        self.h.start()
+        results = {}
+        for n, slots in ((2, ("main", "second")), (3, ("main", "second", "third"))):
+            o = self.h.delegate("orchestrator", "codex", "m", "SLOWME deliver")
+            env = dict(self.h.env, AGENT_JOB_ID=o)
+            br = f"feat/big{n}"
+            imp = self.h.agent("delegate", "implementer", "--repo", self.h.repo, "--branch", br, "--harness", "codex",
+                               "--model", "gpt-6.2-sol", "--task", "BIGCOMMIT", env=env).stdout.strip()
+            self.h.wait(imp)
+            rv = [self.h.agent("delegate", "reviewer", "--repo", self.h.repo, "--branch", br, "--slot", s,
+                               "--task", "x", env=env).stdout.strip() for s in slots]
+            self.h.wait(*rv)
+            self.h.wait(o, timeout=90)
+            results[n] = (self.h.result(o), {self.h.job(i)["model"] for i in rv})
+        self.assertIn("is a large change (16 files", results[2][0])
+        self.assertNotIn("is a large change", results[3][0])
+        self.assertEqual(len(results[3][1]), 3)  # three different models
+
+    def test_task_usage_per_provider_and_role(self):
+        tasks = self.h.hub / "logs" / "repo" / "tasks"
+        tasks.mkdir(parents=True)
+        tf = tasks / "2026-12-19-x.md"; tf.write_text("# x\n")
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--inputs", tf)
+        self.h.wait(o)
+        env = {"AGENT_JOB_ID": o}
+        ids = [self.h.agent("delegate", r, "--repo", self.h.repo, "--harness", h, "--model", m, "--task", "x",
+                            env=env).stdout.strip()
+               for r, h, m in (("explorer", "agy", "gemini-4-hydrogen-high"), ("reviewer", "claude-code", "claude-opus-5-5"),
+                               ("reviewer", "opencode", "mai-code-2"))]
+        self.h.wait(*ids)
+        self.h.agent("reply", o, "go on"); self.h.wait(o)
+        runs = self.h.job(o)["runs"]
+        self.assertEqual([r["turn"] for r in runs], [1, 2])
+        self.assertEqual((runs[0]["input"], runs[0]["cached"], runs[0]["output"]), (100, 1000, 5))
+        s = json.loads(self.h.agent("usage", o, "--json").stdout)
+        by = {p["harness"]: p for p in s["by_provider"]}
+        self.assertEqual(set(by), {"codex", "agy", "claude-code", "opencode"})
+        self.assertEqual((by["codex"]["runs"], by["agy"]["cached"], by["opencode"]["output"]), (2, 50000, 50))
+        self.assertEqual((by["claude-code"]["input"], by["opencode"]["cost_usd"]), (1000, 0.0012))
+        self.assertEqual({(r["role"], r["runs"]) for r in s["by_role"]},
+                         {("orchestrator", 2), ("explorer", 1), ("reviewer", 1)} | {("reviewer", 1)})
+        same = json.loads(self.h.agent("usage", tf.name, "--json").stdout)
+        self.assertEqual(same["runs"], s["runs"])
+        self.assertIn("SERVER: usage of this task", self.h.result(o))
+        self.assertIn("| opencode — GitHub Copilot (metered) | 1 |", self.h.result(o))
+
+    def test_ui_data_commits_findings_and_status_line(self):
+        import subprocess
+        import sys
+
+        from helpers import HUB_SRC
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver")
+        self.h.wait(o)
+        env = {"AGENT_JOB_ID": o}
+        dl = lambda *x: self.h.agent("delegate", *x, "--repo", self.h.repo, env=env).stdout.strip()
+        imp = dl("implementer", "--harness", "agy", "--model", "gemini-4-neon-high", "--branch", "feat/c", "--task", "COMMITME-BODY")
+        self.h.wait(imp)
+        rv = dl("reviewer", "--harness", "codex", "--model", "gpt-6.2-sol", "--branch", "feat/c", "--task", "FINDINGS")
+        self.h.wait(rv)
+        head = subprocess.run(["git", "-C", str(self.h.repo), "rev-parse", "--short", "feat/c"], capture_output=True,
+                              text=True).stdout.strip()
+        (self.h.job_dir(o) / "outcomes.jsonl").write_text("".join(json.dumps(x) + "\n" for x in (
+            {"ref": f"{rv}#F2", "outcome": "rejected", "note": "fine"},
+            {"ref": f"{rv}#F1", "outcome": "fixed", "by": imp, "commits": [head, "--output=/tmp/x"]},  # named commit
+            {"ref": f"{rv}#C1", "outcome": "fixed", "by": imp})))  # only the fixer job: its commits
+        b = self.h.delegate("explorer", "codex", "m", "BLOCKME")
+        self.h.wait(b)
+        code = (f"import sys,json; sys.path.insert(0,{str(HUB_SRC / 'lib')!r}); from agenthub import web, stats, usage, jobs, config; "
+                f"p='repo'; print(json.dumps({{'c': web.job_detail(p, {imp!r})['commits'], "
+                f"'f': stats.task_findings(p, usage.task_jobs(p, root={o!r})), "
+                f"'s': jobs.job_summary(config.JOBS / p / {b!r})['status_line'], 'br': jobs.job_summary(config.JOBS / p / {b!r})['branch']}}))")
+        out = json.loads(subprocess.run([sys.executable, "-c", code], env=self.h.env, capture_output=True, text=True).stdout)
+        self.assertIn("feat: fake commit", out["c"])
+        self.assertIn("committed.txt", out["c"])
+        f = {x["ref"]: x for x in out["f"]}
+        self.assertEqual((f["F1"]["severity"], f["F1"]["text"], f["F1"]["outcome"]), ("major", "`calc.py:2` — wrong sum", "fixed"))
+        self.assertEqual((f["F1"]["commits"], f["F1"]["commits_exact"]), ([{"sha": head, "subject": "feat: fake commit"}], True))
+        self.assertEqual(([c["subject"] for c in f["C1"]["commits"]], f["C1"]["commits_exact"]), (["feat: fake commit"], False))
+        self.assertEqual(f["F3"]["commits"], [])
+        self.assertEqual((f["F2"]["outcome"], f["F2"]["note"], f["F3"]["severity"], f["C1"]["role"]), ("rejected", "fine", "nit", "reviewer"))
+        self.assertEqual(out["s"], "STATUS: blocked — fake question")
+        cur = subprocess.run(["git", "-C", str(self.h.repo), "symbolic-ref", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(out["br"], cur)  # no --branch: the checked-out branch is shown
+
+    def test_role_stats_from_numbered_findings_and_outcomes(self):
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver")
+        self.h.wait(o)
+        env = {"AGENT_JOB_ID": o}
+        dl = lambda *x: self.h.agent("delegate", *x, "--repo", self.h.repo, env=env).stdout.strip()
+        imp = dl("implementer", "--harness", "agy", "--model", "gemini-4-neon-high", "--branch", "feat/s", "--task", "x")
+        self.h.wait(imp)
+        r1 = dl("reviewer", "--harness", "codex", "--model", "gpt-6.2-sol", "--branch", "feat/s", "--task", "FINDINGS")
+        r2 = dl("reviewer", "--harness", "agy", "--model", "gemini-4-hydrogen-xhigh", "--branch", "feat/s", "--task", "FINDINGS")
+        self.h.wait(r1, r2)
+        led = self.h.job_dir(o) / "outcomes.jsonl"
+        led.write_text("\n".join(json.dumps(x) for x in [
+            {"ref": f"{r1}#F1", "outcome": "fixed", "by": imp},
+            {"ref": f"{r1}#F2", "outcome": "rejected", "note": "naming is fine"},
+            {"ref": f"{r1}#F3", "outcome": "deferred"},
+            {"ref": f"{r2}#F1", "outcome": "duplicate", "same_as": f"{r1}#F1"},
+        ]) + "\n")
+        rows = {(r["role"], r["model"]): r for r in json.loads(self.h.agent("stats", "--json").stdout)}
+        sol = rows[("reviewer", "codex/gpt-6.2-sol")]
+        self.assertEqual((sol["raised"], sol["valid"], sol["rejected"], sol["unresolved"]),
+                         ({"blocker": 0, "major": 2, "minor": 1, "nit": 1}, 2, 1, 1))
+        hyd = rows[("reviewer", "agy/gemini-4-hydrogen-xhigh")]
+        self.assertEqual((hyd["valid"], hyd["confirmed"], hyd["unresolved"]), (1, 1, 3))
+        neon = rows[("implementer", "agy/gemini-4-neon-high")]
+        self.assertEqual((neon["against"]["major"], neon["against_valid"]), (3, 2))
+        text = self.h.agent("stats").stdout
+        self.assertIn("| reviewer | codex/gpt-6.2-sol | 0/2/1/1 | 2 | 1 | 67% |", text)
+        self.assertIn("outcomes.jsonl", (self.h.job_dir(o) / "prompt.md").read_text())
+
+    def test_local_services_open_loopback_for_codex(self):
+        self.h.agent("project", "set", "repo", "--local-services", "on")
+        self.assertIn("local-services=on", self.h.agent("project", "list").stdout)
+        self.h.start()
+        j = self.h.delegate("implementer", "codex", "m", "do it")
+        self.h.wait(j)
+        d = self.h.job_dir(j)
+        self.assertIn("sandbox_workspace_write.network_access=true", json.dumps(self.h.calls("codex")))
+        self.assertIn("# Local services", (d / "prompt.md").read_text())
+
+    def test_reply_works_where_ps_is_forbidden(self):
+        """Orchestrators run `agent reply` inside a harness sandbox that refuses ps; it used to crash there."""
+        import os
+        import sys
+        self.h.start()
+        j = self.h.delegate("implementer", "codex", "m", "do it", "--branch", "feat/r")
+        self.h.wait(j)
+        jail = self.h.tmp / "jail"
+        jail.mkdir()
+        (jail / "ps").write_text("#!/bin/sh\n")  # not executable: running it raises PermissionError
+        for tool in ("git", "sh", "env"):
+            src = next((Path(x) / tool for x in os.environ["PATH"].split(":") if (Path(x) / tool).exists()), None)
+            if src:
+                (jail / tool).symlink_to(src)
+        r = self.h.agent("reply", j, "fix the findings", env={"PATH": str(jail)})
+        self.assertIn("queued for turn 2", r.stdout)
+        self.h.wait(j)
+        self.assertEqual((self.h.job(j)["turn"], self.h.status(j)), (2, "done"))
+        from helpers import HUB_SRC
+        code = (f"import sys,json; sys.path.insert(0,{str(HUB_SRC / 'lib')!r}); from agenthub import jobs, config; "
+                f"print(json.dumps(jobs.job_summary(config.JOBS / 'repo' / {j!r})['turns']))")
+        turns = json.loads(subprocess.run([sys.executable, "-c", code], env=self.h.env, capture_output=True, text=True).stdout)
+        self.assertEqual([(x["n"], x["status"]) for x in turns], [(1, "done"), (2, "done")])  # the UI draws one node per turn
+        self.assertLessEqual(turns[0]["start"], turns[1]["start"])
+        runs = self.h.job(j)["runs"]  # each turn shows its own tokens, not the whole job's
+        self.assertEqual([x["tokens"] for x in turns],
+                         [sum(sum(r.get(k) or 0 for k in ("input", "cached", "output")) for r in runs if r["turn"] == n)
+                          for n in (1, 2)])
+
+    def test_task_status_survives_appended_status_lines(self):
+        import sys
+
+        from helpers import HUB_SRC
+        sys.path.insert(0, str(HUB_SRC / "lib"))
+        from agenthub.web import task_status
+        self.assertEqual(task_status("# T\nStatus: in-progress\n\nStatus: escalated\n\nStatus: in-progress\n"), "in-progress")
+        self.assertEqual(task_status("# T\nStatus: in-progress\n\nStatus: escalated\n"), "escalated")
+        self.assertEqual(task_status("# T\nStatus: done\n\nStatus: in-progress\n"), "done")
+        self.assertIsNone(task_status("# T\n"))
+
+    def test_ui_shows_the_pipeline_of_a_task(self):
+        import subprocess
+        import sys
+
+        from helpers import HUB_SRC
+        tasks = self.h.hub / "logs" / "repo" / "tasks"; tasks.mkdir(parents=True)
+        (tasks / "2026-12-19-a.md").write_text("# A\nTrack: light\n## Report\n")
+        (tasks / "2026-12-19-b.md").write_text("# B\n")
+        (tasks / "2026-12-19-c.md").write_text("# C\n")
+        (tasks / "2026-12-19-d.md").write_text("# D\n## Brief\nx\n### Pipeline\nPipeline: `research:single > review:single` — a"
+                                               " short calculation\nPipeline: research:pair > review:pair > fix:1 — numbers disagree\n")
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--track", "heavy", "--inputs", tasks / "2026-12-19-c.md")
+        self.h.wait(o)
+        code = (f"import sys,json; sys.path.insert(0,{str(HUB_SRC / 'lib')!r}); from agenthub import web; "
+                "print(json.dumps({t['file']: [t['preset'], t['how'], t['changed']] for t in web.all_tasks()}))")
+        out = json.loads(subprocess.run([sys.executable, "-c", code], env=self.h.env, capture_output=True, text=True).stdout)
+        self.assertEqual(out, {"2026-12-19-a.md": ["light", "forced in the brief", False],
+                               "2026-12-19-b.md": [None, "not chosen yet", False],
+                               "2026-12-19-c.md": ["heavy", "forced by project-owner", False],
+                               "2026-12-19-d.md": ["research", "chosen by the orchestrator", True]})
+
+    def test_orchestrator_has_its_own_timeout(self):
+        import sys
+
+        from helpers import HUB_SRC
+        sys.path.insert(0, str(HUB_SRC / "lib"))
+        from agenthub.projects import job_timeout
+        cfg = {"timeout_min": 120}
+        self.assertEqual((job_timeout(cfg, {"role": "orchestrator"}), job_timeout(cfg, {"role": "implementer"})), (21600, 7200))
+        self.assertEqual(job_timeout({**cfg, "orchestrator_timeout_min": 200}, {"role": "orchestrator"}), 12000)
+        self.h.agent("project", "set", "repo", "--timeout", "1", "--orchestrator-timeout", "5")
+        self.assertIn("timeout=1m orchestrator-timeout=5m", self.h.agent("project", "list").stdout)
+
+    def test_design_approval_reaches_the_orchestrator(self):
+        self.h.agent("project", "set", "repo", "--design-approval", "owner")
+        self.assertIn("design-approval=owner", self.h.agent("project", "list").stdout)
+        self.h.start()
+        o1 = self.h.delegate("orchestrator", "codex", "m", "deliver")
+        o2 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--design-approval", "user")
+        self.h.wait(o1, o2)
+        self.assertIn("if it has one, else `owner` (project default)", (self.h.job_dir(o1) / "prompt.md").read_text())
+        self.assertIn("`user` (set for this job)", (self.h.job_dir(o2) / "prompt.md").read_text())
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--design-approval", "user", "--task", "x", check=False)
+        self.assertIn("are for orchestrator jobs", r.stderr)
+
+    def test_project_add_is_idempotent(self):
+        r = self.h.agent("project", "add", self.h.repo)
+        self.assertIn("already registered", r.stdout)
+
+    def test_forged_job_is_rejected(self):
+        i = self.h.delegate()
+        p = self.h.job_dir(i) / "job.json"
+        job = json.loads(p.read_text())
+        job["repo"] = "/tmp/somewhere-else"
+        p.write_text(json.dumps(job))
+        self.h.start()
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "rejected")
+        self.assertEqual(self.h.calls(), [], "a rejected job must not start a harness")
+
+    def test_pause_and_resume(self):
+        self.h.agent("project", "pause", "repo")
+        self.h.start()
+        i = self.h.delegate()
+        time.sleep(1)
+        self.assertEqual(self.h.status(i), "queued")
+        self.h.agent("project", "resume", "repo")
+        self.assertEqual(self.h.wait(i).returncode, 0)
+        self.assertEqual(self.h.status(i), "done")
+
+    def test_project_parallel_limit(self):
+        self.h.agent("project", "remove", "repo")
+        self.h.register(None, "--parallel", "1")
+        self.h.start()
+        jobs = [self.h.delegate(task="SLOWME a"), self.h.delegate(task="SLOWME b")]
+        end = time.time() + 15
+        while time.time() < end and "running" not in [self.h.status(j) for j in jobs]:
+            time.sleep(0.1)
+        time.sleep(1)
+        st = {j: self.h.status(j) for j in jobs}
+        self.assertEqual(sorted(st.values()), ["queued", "running"], st)
+        first = next(j for j, v in st.items() if v == "running")
+        second = next(j for j in jobs if j != first)
+        self.h.agent("cancel", first)
+        self.assertTrue(self.h.wait_status(second, "running"))
+        self.h.agent("cancel", second)
+
+    def test_logs_are_written(self):
+        self.h.start()
+        i = self.h.delegate()
+        self.h.wait(i)
+        log = (self.h.hub / "logs" / "repo" / "global_log.md").read_text()
+        self.assertIn(i, log)
+        self.assertTrue(list((self.h.hub / "logs" / "repo").glob("*/explorer-codex-m.md")))
+
+
+if __name__ == "__main__":
+    unittest.main()
