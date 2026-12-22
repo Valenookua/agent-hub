@@ -255,7 +255,7 @@ class Units(unittest.TestCase):
         self.assertIn("no usable candidate", self._route_with(rules(), j)[1])
         self.assertEqual(set(j["route"]), {"slot", "tried"})
 
-    def test_a_busy_harness_never_hands_the_job_to_an_avoided_family(self):
+    def test_a_busy_harness_reaches_an_avoided_family_last(self):
         c = lambda h, m: {"harness": h, "model": m}
         rules = {"when_busy": "next_subscription", "roles": {"implementer": {"main": [
             c("claude-code", "claude-opus-5-5"), c("agy", "gemini-4-neon-high"), c("codex", "gpt-6.2-sol")]}}}
@@ -263,7 +263,47 @@ class Units(unittest.TestCase):
         job = lambda fam: {"id": "j", "project": "u", "role": "implementer", "families": fam, "route": {"slot": "main"}}
         self.assertEqual(self._route_with(dict(rules), job(None), busy)[0]["harness"], "agy")
         self.assertEqual(self._route_with(dict(rules), job({"avoid": {"*": ["google"]}}), busy)[0]["harness"], "codex")
-        self.assertEqual(self._route_with(dict(rules), job({"avoid": {"*": ["google", "openai"]}}), busy), (None, None))
+        # nothing else idle: next_subscription still takes the avoided family as the last fallback, and says why
+        j = job({"avoid": {"*": ["google", "openai"]}})
+        self.assertEqual(self._route_with(dict(rules), j, busy)[0]["harness"], "agy")
+        self.assertEqual(j["route"]["preference_note"], "avoid google, openai not honoured for implementer.main: "
+                         "claude-code/claude-opus-5-5 (busy)")
+        # with when_busy wait the job waits for the busy Claude instead
+        self.assertEqual(self._route_with({**rules, "when_busy": "wait"}, job({"avoid": {"*": ["google", "openai"]}}),
+                                          busy), (None, None))
+
+    def test_a_blocked_job_names_the_preference_a_rule_kept(self):
+        c = lambda h, m, e=None: {"harness": h, "model": m, **({"effort": e} if e else {})}
+        second = [c("agy", "gemini-4-hydrogen-xhigh"), c("claude-code", "claude-opus-5-5", "high"),
+                  c("codex", "gpt-6.2-sol", "high")]
+        rules = lambda: {"roles": {"reviewer": {"second": second}}, "_bound": {("implementer", "main"): {"claude-opus-5-5"}},
+                         "constraints": {"reviewer.second": {"other_family_than": "implementer.main"}}}
+        job = lambda fam: {"id": "j", "project": "u", "role": "reviewer", "families": fam,
+                           "route": {"slot": "second", "tried": ["agy/gemini-4-hydrogen-xhigh", "codex/gpt-6.2-sol/high"]}}
+        c_, never = self._route_with(rules(), job({"prefer": {"reviewer": ["anthropic"]}}))
+        self.assertIsNone(c_)
+        self.assertTrue(never.startswith("no usable candidate: agy/gemini-4-hydrogen-xhigh (tried); "), never)
+        self.assertTrue(never.endswith("; family preference prefer anthropic not honoured for reviewer.second: "
+                                       "claude-code/claude-opus-5-5/high (same model family as implementer.main)"), never)
+        self.assertNotIn("family preference", self._route_with(rules(), job(None))[1])
+
+    def test_stats_count_a_preference_pick_on_the_attempt_that_started_it(self):
+        run = lambda h, m, t, **k: {"turn": t, "harness": h, "model": m, "seconds": 1, "status": "done", **k}
+        # Claude picked by preference failed on quota; the fallback to Gemini was normal routing
+        self._job_dir("pf", "j1", {"id": "j1", "role": "implementer", "harness": "agy", "model": "g", "project": "pf",
+                                   "created": "2026-12-23T10:00:00", "turn": 1, "route": {"slot": "main"},
+                                   "runs": [run("claude-code", "c", 1, status="failed", by_preference=True),
+                                            run("agy", "g", 1)]}, "done")
+        # two turns of one attempt are one pick
+        self._job_dir("pf", "j2", {"id": "j2", "role": "implementer", "harness": "codex", "model": "x", "project": "pf",
+                                   "created": "2026-12-23T10:00:00", "turn": 2, "route": {"slot": "main", "by_preference": True},
+                                   "runs": [run("codex", "x", 1, by_preference=True), run("codex", "x", 2, by_preference=True)]},
+                      "done")
+        rows = {r["model"]: r["by_preference"] for r in stats.collect(["pf"])}
+        self.assertEqual(rows, {"claude-code/c": 1, "agy/g": 0, "codex/x": 1})
+        job = {"turn": 1, "harness": "codex", "model": "x", "started": "2026-12-23T10:00:00", "route": {"by_preference": True}}
+        self.assertTrue(usage.run_record(self.d, job, "done")["by_preference"])
+        self.assertNotIn("by_preference", usage.run_record(self.d, {**job, "route": {}}, "done"))
 
     def test_by_preference_tracks_changes_to_busy_routing(self):
         claude = {"harness": "claude-code", "model": "claude-opus-5-5"}
@@ -307,6 +347,7 @@ class Units(unittest.TestCase):
         saved = jobs.load_job(self.d)
         self.assertEqual((saved["harness"], saved["families"]), ("auto", families))
         self.assertEqual(set(saved["route"]), {"slot", "tried", "fallbacks"})
+        self.assertTrue(saved["runs"][0]["by_preference"])  # the failed attempt keeps its attribution for stats
 
     def test_allowed_quota_telemetry_is_not_a_quota_error(self):
         (self.d / "stdout.log").write_text(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
