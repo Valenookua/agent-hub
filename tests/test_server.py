@@ -1142,9 +1142,10 @@ class ServerTest(unittest.TestCase):
         sol = rows[("reviewer", "codex/gpt-6.2-sol")]
         self.assertEqual((sol["raised"], sol["valid"], sol["rejected"], sol["unresolved"]),
                          ({"blocker": 0, "major": 2, "minor": 1, "nit": 1}, 2, 1, 1))
-        hyd = rows[("reviewer", "agy/gemini-4-hydrogen-xhigh")]
+        hyd = rows[("reviewer", "agy/gemini-4-hydrogen")]  # canonical model: the effort suffix is not a model
         self.assertEqual((hyd["valid"], hyd["confirmed"], hyd["unresolved"]), (1, 1, 3))
-        neon = rows[("implementer", "agy/gemini-4-neon-high")]
+        self.assertEqual(hyd["ids"], ["gemini-4-hydrogen-xhigh"])
+        neon = rows[("implementer", "agy/gemini-4-neon")]
         self.assertEqual((neon["against"]["major"], neon["against_valid"]), (3, 2))
         text = self.h.agent("stats").stdout
         self.assertIn("| reviewer | codex/gpt-6.2-sol | 0/2/1/1 | 2 | 1 | 67% |", text)

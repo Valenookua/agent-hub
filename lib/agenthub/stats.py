@@ -123,12 +123,23 @@ def since_ok(job, days):
         return False
 
 
-def new_row(rows, role, model):
-    return rows.setdefault((role, model), {
-        "role": role, "model": model, "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0,
-        "turns": 0, "fallbacks": 0, "seconds": 0, "tokens": 0, "cost_usd": 0.0,
+def new_row(rows, role, key):
+    """One row per role and model (usage.model_key): job counters, plus runs, time, tokens and cost accounted the
+    way agent usage does (add_part)."""
+    return rows.setdefault((role, key), {
+        **model_row(key), "role": role, "model": model_label(key), "key": list(key),
+        "jobs": 0, "done": 0, "blocked": 0, "failed": 0, "running": 0, "turns": 0, "fallbacks": 0,
         "raised": {s: 0 for s in SEVERITIES}, "valid": 0, "rejected": 0, "deferred": 0, "unresolved": 0,
         "confirmed": 0, "against": {s: 0 for s in SEVERITIES}, "against_valid": 0})
+
+
+def per_model(rows):
+    """Role rows summed per model (harness, provider, model): agent stats' per-model table."""
+    out = {}
+    for r in rows:
+        if r["runs"]:
+            add_part(out.setdefault(tuple(r["key"]), model_row(tuple(r["key"]))), r, runs=r["runs"])
+    return by_model_order(out.values())
 
 
 def collect(projects, days=None):
@@ -147,23 +158,20 @@ def collect(projects, days=None):
             status = read(d / "status").strip()
             slot = (j.get("route") or {}).get("slot", "main")
             role = j.get("role") + ("" if slot == "main" else f".{slot}")
-            model = f"{j.get('harness')}/{j.get('model')}"
-            row = new_row(rows, role, model)
+            row = new_row(rows, role, model_key(j.get("harness"), j.get("model")))
             row["jobs"] += 1
             key = {"done": "done", "blocked": "blocked", "running": "running", "queued": "running",
                    "interrupted": "running"}.get(status, "failed")
             row[key] += 1
             row["turns"] += j.get("turn") or 0
             row["fallbacks"] += len((j.get("route") or {}).get("fallbacks") or [])
-            for r in job_runs(d, j, status):  # each run on the harness/model it ran on (fallbacks ran elsewhere)
-                rr = new_row(rows, role, f"{r.get('harness')}/{r.get('model')}") if r.get("harness") else row
-                rr["seconds"] += r.get("seconds") or 0
-                rr["tokens"] += sum(r.get(k) or 0 for k in TOKENS)
-                rr["cost_usd"] = round(rr["cost_usd"] + (r.get("cost_usd") or 0), 4)
+            for r in job_runs(d, j, status):  # each run on the model(s) it ran on (fallbacks ran elsewhere), as in usage
+                for key, p in run_parts(r, j):
+                    add_part(new_row(rows, role, key), p)
             items = job_items(d) if j.get("role") in ("reviewer", "architect", "implementer", "researcher") else {}
             target = None
             if j.get("role") == "reviewer" and j.get("branch"):  # findings count against the branch's main implementer
-                target = next(((o["role"], f"{o.get('harness')}/{o.get('model')}") for _, (od, o) in sorted(jobs.items(), reverse=True)
+                target = next(((o["role"], model_key(o.get("harness"), o.get("model"))) for _, (od, o) in sorted(jobs.items(), reverse=True)
                                if o.get("role") in ("implementer", "researcher") and o.get("branch") == j["branch"]
                                and (o.get("route") or {}).get("slot", "main") == "main"
                                and (o.get("created") or "") <= (j.get("created") or "")), None)
@@ -184,7 +192,7 @@ def collect(projects, days=None):
                 if o.get("same_as") and out != "duplicate":
                     row["confirmed"] += 1
                 if target and out not in ("rejected", "duplicate"):  # the same problem counts once
-                    t = rows.setdefault(target, None)
+                    t = rows.get(target)
                     if t is not None:
                         t["against"][sev] += 1
                         t["against_valid"] += out in VALID
@@ -195,7 +203,8 @@ def pct(a, b):
     return f"{100 * a / b:.0f}%" if b else "—"
 
 
-def stats_text(rows, title):
+def stats_text(rows, title, models=True):
+    """models: include the per-model table (the web UI shows it as its own collapsible table)."""
     if not rows:
         return "no jobs"
     out = [f"# Role statistics — {title}", "",
@@ -206,6 +215,9 @@ def stats_text(rows, title):
         out.append(f"| {r['role']} | {r['model']} | {r['jobs']} | {pct(r['done'], fin)} | {pct(r['blocked'], fin)} "
                    f"| {pct(r['failed'], fin)} | {r['fallbacks']} | {'%.1f' % (r['turns'] / r['jobs']) if r['jobs'] else '—'} | {fmt_secs(r['seconds'])} "
                    f"| {fmt_tokens(r['tokens'])} | {'$%.2f' % r['cost_usd'] if r['cost_usd'] else '—'} |")
+    if models:
+        out += ["", "## Per model (all roles)", f"Accounted as in `agent usage`; {TIME_SPLIT_NOTE}.", "",
+                *model_table(per_model(rows))]
     finders = [r for r in rows if sum(r["raised"].values())]
     if finders:
         out += ["", "## Findings and corrections (reviewers, helpers)",

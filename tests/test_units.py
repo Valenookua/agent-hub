@@ -273,6 +273,26 @@ class Units(unittest.TestCase):
         self.assertIn(usage.TIME_SPLIT_NOTE, text)
         self.assertIn("| reviewer | opencode/mai-code-2 | 2 | 1m40s |", text)
 
+    def test_stats_account_per_model_as_usage_does(self):
+        from unittest import mock
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            self._per_model_task("ps")
+            s = usage.summarize(usage.task_jobs("ps", root="o"))
+            rows = stats.collect(["ps"])
+            text, per = stats.stats_text(rows, "ps"), stats.per_model(rows)
+        pick = lambda ms: {m["label"]: (m["runs"], m["seconds"], m["tokens"], m["cost_usd"], m["billed_usd"],
+                                        m["plan_usd"], sorted(m["ids"])) for m in ms}
+        self.assertEqual(pick(per), pick(s["by_model"]))
+        self.assertIn("\n".join(usage.model_table(s["by_model"])), text)
+        by = {(r["role"], r["model"]): r for r in rows}
+        self.assertEqual((by[("reviewer", "opencode/grok-4.7")]["cost_usd"],
+                          by[("reviewer.second", "opencode/mai-code-2")]["seconds"]), (0.5, 100))
+        haiku = by[("implementer", "claude-code/claude-haiku-4.5")]  # ran inside the Opus job: time, no job
+        self.assertEqual((haiku["jobs"], haiku["seconds"], by[("implementer", "claude-code/claude-opus-5.5")]["jobs"]),
+                         (0, 25, 1))
+        self.assertNotIn("## Per model", stats.stats_text(rows, "ps", models=False))
+
     def test_pair_families_hold_whichever_half_is_routed_first(self):
         rules = {"constraints": {"architect.helper": {"other_family_than": "architect.main"},
                                  "reviewer.second": {"other_family_than": "implementer.main"}}}
