@@ -778,15 +778,33 @@ class Units(unittest.TestCase):
         (config.JOBS / P / "r5" / "status").write_text("failed")
         self.assertIn("was reviewed by 1 model(s) of another family than its own (openai)", problems())
 
-    def test_reviewer_identity_uses_the_route_for_unnamed_runs_and_skips_prior_efforts(self):
+    def test_a_job_counts_as_its_latest_successful_run(self):
         job = {"harness": "opencode", "model": "mai-code-2", "effort": "high"}
-        named = {**job, "models": [{"model": "gpt-6.2-sol"}]}
-        self.assertEqual(routing.job_model({**job, "runs": [named]}), "gpt-6.2-sol")
-        named["models"][0]["output"] = 2
-        unnamed = {**job, "output": 25}
-        self.assertEqual(routing.job_model({**job, "runs": [named, unnamed]}), "mai-code-2")
-        prior = {**job, "effort": "medium", "models": [{"model": "grok-4.7", "output": 200}]}
-        self.assertEqual(routing.job_model({**job, "runs": [prior, named]}), "gpt-6.2-sol")
+        run = lambda turn, status, *models, **k: {**self._ran("opencode", "mai-code-2", *models)[0], "effort": "high",
+                                                  "turn": turn, "status": status, **k}
+        sol = run(1, "done", ("gpt-6.2-sol", 900))
+        jm = lambda *runs: routing.job_model({**job, "runs": list(runs)})
+        self.assertEqual(jm(sol), "gpt-6.2-sol")
+        # the latest successful run decides, however much an older turn did
+        self.assertEqual(jm(sol, run(2, "done")), "mai-code-2")  # it named no model: the route
+        self.assertEqual(jm(sol, run(2, "done", ("kimi-k3.1-pro", 0))), "kimi-k3.1-pro")  # named, even without tokens
+        self.assertEqual(jm(sol, run(2, "failed", ("grok-4.7", 5)), run(3, "interrupted", ("grok-4.7", 5))), "gpt-6.2-sol")
+        self.assertEqual(jm(run(1, "done", ("gpt-6.2-sol", 2), (None, 25))), "mai-code-2")  # steps that named none
+        self.assertEqual(jm(run(1, "done", ("grok-4.7", 200), effort="medium")), "mai-code-2")  # an earlier candidate
+        self.assertEqual(jm(), "mai-code-2")
+        # the pipeline: a re-review after the final write counts as what that turn ran, not as the longer first turn
+        P = "latest"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", "parent": "o", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00", parent=None)
+        mk("w", role="implementer", harness="claude-code", model="claude-opus-5-5", started="2026-12-22T10:01:00",
+           finished="2026-12-22T10:20:00")
+        rv = lambda i, h, m, runs, **k: mk(i, role="reviewer", harness=h, model=m, runs=runs, started="2026-12-22T10:21:00",
+                                           finished="2026-12-22T10:25:00", **k)
+        rv("a", "opencode", "mai-code-2", [sol, run(2, "done", ("mai-code-2", 30))], effort="high", turn=2)
+        rv("b", "opencode", "mai-code-2", [run(1, "done")], effort="high")
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        rv("c", "codex", "gpt-6.2-sol", [])
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"
@@ -808,7 +826,13 @@ class Units(unittest.TestCase):
                              "same model family as implementer.main")  # the writer ran Opus, not Grok
             self.assertIsNone(routing.route_problems(main, {"model": "grok-4.7"}))
             self.assertEqual(routing.route_problems(second, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
-            self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}))  # its route, not what it ran
+            # main runs its turn 2 on its route, or waits to: MAI is held too, whatever turn 1 ran
+            for status in ("running", "queued", "interrupted"):
+                (config.JOBS / P / "r1" / "status").write_text(status)
+                self.assertEqual(routing.route_problems(second, {"model": "mai-code-2"}), "same model as reviewer.main")
+            (config.JOBS / P / "r1" / "status").write_text("done")  # finished: only what it ran
+            self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}))
+            self.assertEqual(routing.route_problems(second, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
         finally:
             routing.routing = old
 
