@@ -844,17 +844,77 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "out=d.rows.map(m=>[cliSecs(m.seconds),cliTok(m.tokens),m.billed_usd?usd(m.billed_usd):'—',"
             "m.plan_usd?'≈'+usd(m.plan_usd):'—'])", rows=ui_task["usage"]["by_model"]), rows)
 
-    def _ui_render(self, expr, **data):
-        """Evaluate expr (setting `out`) with the UI's number formatters under node, on data `d`; skips without node."""
+    def _ui_render(self, expr, prelude="", **data):
+        """Evaluate expr (setting `out`) with the UI's number formatters and branch projection under node, on data
+        `d`; skips without node."""
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok|tagMatch)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
-        p = subprocess.run(["node", "-e", js + "\nconst d=JSON.parse(require('fs').readFileSync(0,'utf8'));let out;"
+        names = "dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|rootFn|neutral|jobOn|branchView|bTasks|branchList|histOn"
+        js = "\n".join([*re.findall(rf"^function (?:{names})\([^\n]*(?:\n [^\n]*)*", ui, re.M),
+                        *re.findall(r"^const NOB=.*$", ui, re.M)])
+        p = subprocess.run(["node", "-e", "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));" + prelude + js + "\nlet out;"
                             + expr + ";process.stdout.write(JSON.stringify(out))"],
                            input=json.dumps(data), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
+
+    def test_the_ui_shows_a_branch_only_what_ran_on_it(self):
+        """Branch A selected after B finished: a fallback shows A's attempt only, a reply only its turn on A, an
+        orchestrator that ran elsewhere is a neutral node, history only A's files."""
+        T = "2026-12-22T10:00:00"
+        view = lambda n, h, m, st, s, cost, first="", last=False: {"n": n, "harness": h, "model": m, "effort": None,
+                                                                   "status": st, "seconds": s, "tokens": s, "cost": cost,
+                                                                   "first": first, "last": last, "start": T, "by_preference": False}
+        job = lambda i, role, parent, on, **k: {"id": i, "project": "p", "role": role, "parent": parent, "created": T,
+                                               "branches": list(on), "latest": list(on)[-1], "on": on, "turns": [],
+                                               "status": "done", "harness": "agy", "model": "m2", "first": "B's summary",
+                                               "status_line": "STATUS: done", "cost": "9.0000", "seconds": 99, **k}
+        jobs = [job("o", "orchestrator", None, {"A": [view(1, "codex", "o", "done", 5, 0)]}, task_file="t.md"),
+                job("i", "implementer", "o", {"A": [view(1, "codex", "m1", "failed", 10, 0.5)],
+                                              "B": [view(1, "agy", "m2", "done", 20, 0, "B's summary", True)]}),
+                job("x", "reviewer", "o", {"A": [view(1, "codex", "r", "done", 3, 0, "turn 1")],
+                                           "B": [view(2, "codex", "r", "done", 4, 0, "turn 2", True)]}, turn=2,
+                    turns=[{"n": 1, "status": "done", "first": "turn 1", "start": T}, {"n": 2, "status": "done", "first": "turn 2", "start": T}]),
+                job("o2", "orchestrator", None, {"B": [view(1, "codex", "o2", "done", 5, 0)]}, task_file="u.md"),
+                job("r2", "reviewer", "o2", {"A": [view(1, "codex", "r2", "running", 1, 0, "", True)]}),
+                job("q", "explorer", None, {"(unknown)": [view(1, "codex", "q", "done", 1, 0, "", True)]}),
+                job("n", "explorer", None, {"(no branch)": [view(1, "codex", "n", "done", 1, 0, "", True)]}),
+                {**job("never", "explorer", None, {"Z": []}), "branches": [], "on": {}, "latest": None}]
+        hist = [{"name": "fallback1-result.md", "branch": "A"}, {"name": "turn-1-result.md", "branch": "B"}]
+        got = self._ui_render(
+            "const A=branchView(d.jobs,'A'),pick=j=>[j.id,j.model,j.status,j.cost,j.first,j.status_line];"
+            "out={ids:A.map(j=>j.id),i:pick(jobOn(d.jobs[1],'A')),"
+            "steps:stepsOf(A,'o','A').map(s=>s.jobs.map(j=>[j.id,j.model,j.status,j._t,j.first])),"
+            "all:stepsOf(d.jobs,'o','').map(s=>s.jobs.map(j=>[j.id,j._t])),"
+            "neutral:pick(A.find(j=>j.id==='o2')),r2:stepsOf(A,'o2','A').map(s=>s.jobs.map(j=>j.id)),"
+            "hist:histOn(d.hist,'A').map(h=>h.name),"
+            "unk:[branchView(d.jobs,'(unknown)').map(j=>j.id),branchView(d.jobs,NOB).map(j=>j.id)],"
+            "never:['A','B','(unknown)',NOB].map(b=>branchView(d.jobs,b).some(j=>j.id==='never')),"
+            "list:branchList(d.jobs).map(b=>[bLabel(b.branch),b.tasks]),tasks:[...bTasks(d.jobs,'A')]}",
+            jobs=jobs, hist=hist)
+        self.assertEqual(got["ids"], ["o", "i", "x", "o2", "r2"])
+        self.assertEqual(got["i"], ["i", "m1", "failed", "0.5000", "", ""])  # nothing of B's attempt
+        self.assertEqual(got["steps"], [[["i", "m1", "failed", 1, ""]], [["x", "r", "done", 1, "turn 1"]]])
+        self.assertEqual(got["all"], [[["i", 1]], [["x", 1], ["x", 2]]])  # unfiltered: as before, a row per turn
+        self.assertEqual(got["neutral"], ["o2", "", "other branch", None, "", ""])
+        self.assertEqual((got["r2"], got["hist"]), ([["r2"]], ["fallback1-result.md"]))
+        self.assertEqual(got["unk"], [["q"], ["n"]])  # a branch named "(unknown)" and no record: two buckets
+        self.assertEqual(got["never"], [False] * 4)  # never started: under no branch
+        self.assertEqual(got["list"], [["(unknown)", 0], ["A", 2], ["B", 2], ["unknown", 0]])
+        self.assertEqual(got["tasks"], ["t.md", "u.md"])
+
+    def test_the_ui_branch_and_period_survive_a_reload(self):
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        restore = "\n".join(re.findall(r"^(?:const F=Object\.assign\(.*|if\(!(?:Array\.isArray\(F\.tags\)|F\.branch).*)$", ui, re.M))
+        self.assertEqual(restore.count("\n"), 2, restore)
+        stub = "const localStorage={getItem:k=>d[k]||null};"
+        got = self._ui_render("out=[F.branch]", prelude=stub + restore + "\n",
+                              **{"agenthub.filters": json.dumps({"branch": {"p": "(unknown)", "q": "(no branch)"}})})
+        self.assertEqual(got, [{"p": "(unknown)", "q": "(no branch)"}])
+        bad = self._ui_render("out=F.branch", prelude=stub + restore + "\n",
+                              **{"agenthub.filters": json.dumps({"branch": ["x"]})})
+        self.assertEqual(bad, {})
 
     def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
         self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"
