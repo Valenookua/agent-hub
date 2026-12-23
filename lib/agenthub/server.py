@@ -35,14 +35,14 @@ def start_job(d, job, cfg):
                 f"\n\n# Message from {msg['from']}\nThis job was held by the server before it started; it is starting "
                 f"now. {msg['message']}" + "".join(f"\n- input: {i}" for i in msg["inputs"]))
             (d / "prompt.md").write_text(prompt)
-            cmd = harness_cmd(job, prompt, workdir, d, inputs=msg["inputs"])
+            cmd = harness_cmd(job, prompt, workdir, d)
         elif pending.exists():
             msg = json.loads(read(pending))
             turn = job.get("turn", 1) + 1
             workdir = workdir_for(job)  # recomputed from the validated repo and branch: job.json is editable
             prompt = build_reply_prompt(job, msg, turn)
             request = (d / "history" / f"turn-{turn}-request.md", prompt)
-            cmd = harness_cmd(job, prompt, workdir, d, session=job["session"], inputs=msg["inputs"])
+            cmd = harness_cmd(job, prompt, workdir, d, session=job["session"])
         else:
             turn = 1
             workdir = workdir_for(job)

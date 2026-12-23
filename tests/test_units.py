@@ -788,26 +788,6 @@ class Units(unittest.TestCase):
         self.assertEqual(check("Pipeline: light"), (0, []))  # no Size line
         self.assertEqual(check("Size: small"), (0, []))  # no line count in it
 
-    def test_agy_may_read_its_inputs_logs_and_job_folder(self):
-        P = "agyroots"
-        logs, d = config.LOGS / P, self.d / "job"
-        a, b, c = (self.d / n for n in ("a", "b", "c"))
-        for x in (logs, d, a, b, c):
-            x.mkdir(parents=True, exist_ok=True)
-        (a / "spec.md").write_text("s"); (c / "findings.md").write_text("f")
-        job = {"harness": "agy", "model": "gemini-4-neon-high", "role": "reviewer", "project": P,
-               "inputs": [str(a / "spec.md"), str(b), str(a / "plan.md"), str(self.d / "missing" / "x.md")]}
-        dirs = lambda cmd: [cmd[i + 1] for i, x in enumerate(cmd) if x == "--add-dir"]
-        # a file's folder, a folder itself, each once; a folder that does not exist is left out
-        self.assertEqual(dirs(server.harness_cmd(job, "p", self.d, d)), [str(logs), str(d), str(a), str(b)])
-        resumed = server.harness_cmd(job, "p", self.d, d, session="s1", inputs=[str(c / "findings.md")])
-        self.assertEqual(dirs(resumed), [str(logs), str(d), str(a), str(b), str(c)])  # a reply's inputs too
-        self.assertEqual(resumed[-2:], ["--conversation", "s1"])
-        wt = self.d / "wt"
-        subprocess.run(["git", "init", "-q", str(wt)], check=True)
-        writer = dirs(server.harness_cmd({**job, "role": "implementer", "inputs": []}, "p", wt, d))
-        self.assertEqual(writer, [str(logs), str(d), str((wt / ".git").resolve())])  # the git dir as before
-
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model
         self.assertEqual({c("gemini-4-neon-high"), c("github-copilot/gemini-4-neon"), c("gemini-4-neon#high"),

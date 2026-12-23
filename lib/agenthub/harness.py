@@ -31,9 +31,8 @@ def workdir_for(job):
     return wt
 
 
-def harness_cmd(job, prompt, workdir, d, session=None, inputs=()):
-    """argv for a new run, or for one more turn in `session` (`inputs`: files a reply adds for this turn). Results
-    are parsed per harness in collect_result."""
+def harness_cmd(job, prompt, workdir, d, session=None):
+    """argv for a new run, or for one more turn in `session`. Results are parsed per harness in collect_result."""
     h, model, effort = job["harness"], job["model"], job.get("effort")
     writes = ROLES[job["role"]][1]
     orch = job["role"] == "orchestrator"
@@ -56,14 +55,10 @@ def harness_cmd(job, prompt, workdir, d, session=None, inputs=()):
         return cmd + tail + [prompt]
     if h == "agy":
         # plan mode only writes plans, so every role runs in auto mode inside agy's sandbox (writes limited to
-        # the work directory and --add-dir); read-only roles are checked with git_state after the run. The sandbox
-        # also denies reads outside them and headless agy aborts the whole run on one denial: add the inputs'
-        # folders, the project's log folder and the job folder; only folders that exist
-        files = [Path(i) for i in [*(job.get("inputs") or []), *inputs]]
-        roots = [str(LOGS / job["project"]), str(d)] + [str(p if p.is_dir() else p.parent) for p in files] + gitdirs
+        # the work directory and --add-dir); read-only roles are checked with git_state after the run
         cmd = [AGY, "-p", prompt, "--model", model, "--mode", "auto", "--sandbox", "--output-format", "stream-json"]
-        for r in dict.fromkeys(r for r in roots if Path(r).is_dir()):
-            cmd += ["--add-dir", r]
+        for g in gitdirs:
+            cmd += ["--add-dir", g]
         return cmd + (["--conversation", session] if session else [])
     if h == "opencode":
         prov = OPENCODE.get("default_provider")
