@@ -25,6 +25,7 @@ os.environ["AGENT_HUB"] = str(TMP / "hub")
 (TMP / "hub" / "local.json").write_text("{}")  # no work repositories (without the file nothing may start)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
+import helpers  # noqa: E402
 from agenthub import cli, config, jobs, live, pipeline, projects, quota, report, routing, server, stats, usage, web  # noqa: E402
 
 
@@ -3319,67 +3320,14 @@ class Reports(unittest.TestCase):
 
     # ------------------------------------------------------------ restricted builds and publication
 
-    # Test doubles, written at test time (never in production): sandbox-exec that records its profile and runs node,
-    # optionally with a preload standing in for the kernel's network denial; a node that records its calls.
-    SBX = """#!{PY} -I
-import json, os, sys
-with open({CALLS!r}, "a") as f:
-    f.write(json.dumps(sys.argv[1:3]) + "\\n")
-node, *rest = sys.argv[3:]
-pre = {PRE!r}
-os.execv(node, [node, *(["--allow-fs-read=" + pre, "--require", pre] if pre else []), *rest])
-"""
-    NET = {"deny": "require('net').Server.prototype.listen=function(){process.nextTick(()=>this.emit('error',"
-                   "Object.assign(new Error('listen EPERM'),{code:'EPERM'})));return this}",
-           "allow": "require('net').Server.prototype.listen=function(...a){const cb=a.find(x=>typeof x==='function');"
-                    "process.nextTick(()=>cb&&cb());return this}"}
-    NODE = """#!{PY} -I
-import json, os, sys, time
-from pathlib import Path
-state = Path({STATE!r})
-with open(state / "calls.jsonl", "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")
-flag = lambda n: (state / n).exists()
-a = sys.argv[5:]
-if a[0] == "-e":
-    print("network allowed" if flag("probe-bad") else "probe-ok")
-    sys.exit(1 if flag("probe-bad") else 0)
-if flag("sleep"):
-    time.sleep(30)
-if flag("flood"):
-    sys.stdout.write("x" * (10 << 20))
-    sys.exit(0)
-doc = json.loads(Path("review.json").read_text())
-if "--check" in a:
-    print(f"review.json: block C1 is broken in {os.getcwd()}" if flag("check-fail") else "ok")
-    sys.exit(1 if flag("check-fail") else 0)
-out = Path(a[a.index("--out") + 1])
-out.mkdir(parents=True)
-page = "<title>" + doc["title"].replace("<", "&lt;") + "</title><script>" + json.dumps(doc).replace("<", "\\\\u003c")
-(out / "index.html").write_text(page + "</script>" + (os.getcwd() if flag("leak") else ""))
-(out / "model.json").write_text(json.dumps({"root": os.getcwd()}))
-(out / "split.html").write_text("x")
-print(out.resolve() / "index.html")
-"""
-
     def _renderer(self, script=b"// renderer\n"):
         data, _ = self._pin(script)
         self.assertTrue(report.install_renderer(fetch=lambda url: data)[0])
 
     def _doubles(self, net=None, node=None):
-        """Patch report.SANDBOX_EXEC and report.node_path with the doubles: the fake state folder."""
-        st = self.d / "fake"
-        st.mkdir(exist_ok=True)
-        pre = None
-        if net:
-            (self.d / "net.js").write_text(self.NET[net])
-            pre = str(self.d / "net.js")
-        for name, text in (("sandbox-exec", self.SBX), ("node", self.NODE)):
-            (self.d / name).write_text(text.replace("{PY}", sys.executable).replace("{CALLS!r}", repr(str(st / "sbx.jsonl")))
-                                       .replace("{PRE!r}", repr(pre)).replace("{STATE!r}", repr(str(st))))
-            (self.d / name).chmod(0o755)
-        for p in (patch.object(report, "SANDBOX_EXEC", str(self.d / "sandbox-exec")),
-                  patch.object(report, "node_path", lambda: node or str(self.d / "node"))):
+        """Patch report.SANDBOX_EXEC and report.node_path with the test doubles (helpers.py): their state folder."""
+        sbx, fake, st = helpers.write_doubles(self.d, net)
+        for p in (patch.object(report, "SANDBOX_EXEC", str(sbx)), patch.object(report, "node_path", lambda: node or str(fake))):
             p.start()
             self.addCleanup(p.stop)
         return st
@@ -3475,7 +3423,7 @@ print(out.resolve() / "index.html")
         self.assertIn("block C1 is broken in <stage>/en", msg)
         (st / "check-fail").unlink()
         with patch.object(report, "RUN_SECS", 1):
-            (st / "sleep").write_text("x")
+            (st / "sleep").write_text("30")
             status, msg = self._publish(*self._reporter(cfg, rec, "20261224-000010-reporter-00d0", self._src()))
             self.assertEqual(status, "blocked")
             self.assertIn("[killed", msg)
@@ -3513,11 +3461,44 @@ print(out.resolve() / "index.html")
         self.assertIn("sandbox probe", msg)
         self.assertIn("cannot run", msg)
 
+    def test_agent_report_needs_a_renderer_and_routing_and_takes_an_orchestrator_id(self):
+        cfg, rec, _ = self._inputs("ar1")
+        orch, imp = "20261224-000000-orchestrator-00b7", "20261224-000100-implementer-00b7"
+        common = {"project": "ar1", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        self._job_dir("ar1", orch, {"id": orch, "role": "orchestrator", **common}, "done")
+        self._job_dir("ar1", imp, {"id": imp, "role": "implementer", "parent": orch, "branch": "feat/sum", **common}, "done")
+        a = argparse.Namespace(target=orch)
+        self._pin()
+        with self.assertRaises(SystemExit) as cm:
+            cli.cmd_report(a)
+        self.assertIn("renderer not installed", str(cm.exception))
+        self._renderer()
+        shared = (Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text()
+        local = json.loads(shared)
+        del local["roles"]["reporter"]
+        config.ROUTING_LOCAL_FILE.write_text(json.dumps(local))  # a machine's routing.local.json without the role
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        with self.assertRaises(SystemExit) as cm:
+            cli.cmd_report(a)
+        self.assertIn("no candidates for reporter.main", str(cm.exception))
+        config.ROUTING_LOCAL_FILE.write_text(shared)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(a)
+        rid = out.getvalue().strip()
+        req = json.loads((config.REPORTS / "ar1" / "requests" / f"{rid}.json").read_text())
+        self.assertEqual(req, {**rec, "root": orch, "created": req["created"]})
+        facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text())
+        self.assertEqual((facts["branch"], facts["head"], facts["findings"]), ("feat/sum", rec["head"], []))
+        self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
+            cli.cmd_report(argparse.Namespace(target="feat/sum"))  # the same head, still queued: the same job
+        self.assertEqual(out.getvalue().strip(), rid)
+
     def test_a_cancel_kills_the_build_and_publishes_nothing(self):
         self._renderer()
         st = self._doubles()
         cfg, rec, _ = self._inputs("pb4")
-        (st / "sleep").write_text("x")
+        (st / "sleep").write_text("30")
         b = report.ReportBuild(*self._reporter(cfg, rec, "20261224-000000-reporter-00a4", self._src()))
         b.start()
         for _ in range(100):

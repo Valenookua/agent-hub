@@ -19,6 +19,7 @@ Commands:
   agent reply <id> "message"       continue a finished/blocked job in the same agent session (keeps its context)
   agent jobs [--project P]         list jobs
   agent cancel <id>                cancel a queued or running job
+  agent report <orch-id|branch>    Canvas report of an accepted branch (project-owner); prints the job id
   agent check <orchestrator-id>    pipeline rules the server checks on the result (reviews, size budget)
 Only the Python standard library is used.
 """
@@ -320,6 +321,56 @@ def reply_locked(a, d):
     write_atomic(d / "pending_reply.json", json.dumps(msg, indent=2))
     (d / "status").write_text("queued")
     print(f"{a.id} queued for turn {job.get('turn', 1) + 1}; wait on the same id")
+
+
+def cmd_report(a):
+    """Queue a reporter for a branch's head (one version per head) with its provenance record and facts.json."""
+    if os.environ.get("AGENT_JOB_ID"):
+        sys.exit("refused: `agent report` is run by the project-owner, not by a job")
+    d = find_job(a.target) if JOB_ID.fullmatch(a.target) else None
+    root = load_job(d) if d else None
+    if JOB_ID.fullmatch(a.target) and (root or {}).get("role") != "orchestrator":
+        sys.exit("give an orchestrator id, or a branch of the project in the current folder")
+    cfg = load_project(d.parent.name) if d else project_for_path(Path.cwd())
+    if not cfg:
+        sys.exit("the current folder is not a registered project")
+    p, repo = cfg["name"], cfg["repo"]
+    branches = {j["branch"] for _, j in task_jobs(p, root=root["id"]) if j.get("branch")} if root else {a.target}
+    branch = branches.pop() if len(branches) == 1 else None
+    head = valid_branch(branch) and git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}").stdout.strip()
+    base = head and branch_base(repo, branch)
+    why = (not PROJ.fullmatch(p) and "reports need a project name of a-z, 0-9, '.' and '-'") or \
+        (not base and f"no local branch of {a.target} with a base branch") or check_revs(repo, base, head) or \
+        verified_renderer()[1] or (not candidates("reporter", "main", p) and "routing has no candidates for reporter.main")
+    if why:
+        sys.exit(f"cannot report: {why}")
+    reqs = REPORTS / p / "requests"
+    for f in sorted(reqs.glob("*.json")):
+        rec = report_record(p, f.stem)
+        if rec and (rec["branch"], rec["head"]) == (branch, head):
+            if os.path.lexists(REPORTS / p / f.stem):
+                return print(f"already published for {head[:12]}: {report_url(p, f.stem)}")
+            if read(JOBS / p / f.stem / "status").strip() not in ("failed", "cancelled", "timeout", "rejected", ""):
+                return print(f.stem)
+    rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
+    rec, d = {"branch": branch, "base": base, "head": head, "created": created, "root": root and root["id"]}, JOBS / p / rid
+    pairs = branch_jobs(p, rec)
+    d.mkdir(parents=True)
+    (d / "facts.json").write_text(json.dumps({**rec, "findings": [
+        {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
+                                                              "commits", "commits_exact")}} for f in task_findings(p, pairs)],
+        "tasks": sorted({str(LOGS / p / "tasks" / t) for _, j in pairs for t in job_task_files(p, j)}),
+        "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
+        indent=1, ensure_ascii=False))
+    reqs.mkdir(parents=True, exist_ok=True)
+    write_atomic(reqs / f"{rid}.json", json.dumps(rec))
+    (d / "job.json").write_text(json.dumps({
+        "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
+        "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch, "inputs": [str(d / "facts.json")],
+        "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); your only input is facts.json.",
+        "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
+    (d / "status").write_text("queued")
+    print(rid)
 
 
 def cmd_jobs(a):
@@ -771,6 +822,8 @@ def main():
     s = sub.add_parser("jobs"); s.add_argument("--project"); s.add_argument("--last", type=int, default=20)
     s.set_defaults(fn=cmd_jobs)
     s = sub.add_parser("cancel"); s.add_argument("id"); s.set_defaults(fn=cmd_cancel)
+    s = sub.add_parser("report", help="Canvas report of an accepted branch (project-owner): orchestrator id or branch")
+    s.add_argument("target"); s.set_defaults(fn=cmd_report)
     s = sub.add_parser("resign", help="re-sign the unpushed commits of a branch (signing: later projects); run by the user")
     s.add_argument("project"); s.add_argument("--branch"); s.add_argument("--onto", help="base, default origin/HEAD")
     s.add_argument("--yes", action="store_true"); s.set_defaults(fn=cmd_resign)
@@ -799,7 +852,7 @@ def main():
     a = ap.parse_args()
     problem = work_policy()["problem"]
     if problem:  # nothing that starts work or classifies a project; reading, stopping and cancelling still work
-        if a.fn in (cmd_delegate, cmd_reply) or (a.fn is cmd_project and (
+        if a.fn in (cmd_delegate, cmd_reply, cmd_report) or (a.fn is cmd_project and (
                 a.action == "add" or (a.action == "set" and (a.tags is not None or a.add_tag or a.remove_tag)))):
             sys.exit(f"refused: {problem}")
         print(f"warning: {problem}; jobs are blocked until it is fixed", file=sys.stderr)
