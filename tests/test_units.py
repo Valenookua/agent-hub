@@ -709,6 +709,72 @@ class Units(unittest.TestCase):
            started="2026-12-22T10:09:30", finished="2026-12-22T10:12:00")  # the helper committed after the review
         self.assertIn("has no successful review after its last turn", " ".join(server.pipeline_problems(P, "o")))
 
+    def test_size_budget_comes_from_the_task_files_size_line(self):
+        b = server.size_budget
+        self.assertEqual(b("# T\nSize: small — about 150 lines of code plus tests; the rest is text.\n"), 150)
+        self.assertEqual(b("- **Size:** about 300–500 lines\n"), 500)
+        self.assertEqual(b("Size: 2 files, 1,200 to 1,500 lines\nSize: 10 lines\n"), 1500)  # the first Size line
+        for text in ("# T\nno size\n", "Size: small\n", "Size: 3 files\n", "Resize: 100 lines\n", "", None):
+            self.assertIsNone(b(text), text)
+        self.assertEqual([server.line_kind(p) for p in ("lib/a.py", "tests/helpers.py", "src/x.test.ts", "pkg/x_test.go",
+                                                         "test_y.py", "README.md", "docs/guide.html", "config/a.md")],
+                         ["code", "tests", "tests", "tests", "tests", "docs", "docs", "docs"])
+
+    def test_a_branch_over_the_size_budget_is_flagged(self):
+        P = "sized"
+        repo = self.d / "repo"
+        repo.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=str(self.d / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+                                      env=env).stdout.strip()
+        g("init", "-q", "-b", "main"); g("config", "user.name", "t"); g("config", "user.email", "t@example.invalid")
+        g("config", "commit.gpgsign", "false")
+        (repo / "lib").mkdir()
+        (repo / "a.py").write_text("x = 1\n")
+        (repo / "lib" / "helper.py").write_text("".join(f"h{i} = {i}\n" for i in range(10)))
+        g("add", "."); g("commit", "-qm", "base")
+        base = g("rev-parse", "HEAD")
+        g("checkout", "-qb", "feat/s")
+        (repo / "a.py").write_text("x = 1\n" + "".join(f"y{i} = {i}\n" for i in range(21)))  # 21 lines of code
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_a.py").write_text("t\n" * 100)
+        (repo / "README.md").write_text("d\n" * 100)
+        g("mv", "lib/helper.py", "tests/helper.py")  # numstat names it {lib => tests}/helper.py: one line of tests
+        with (repo / "tests" / "helper.py").open("a") as f:
+            f.write("h10 = 10\n")
+        g("add", "."); g("commit", "-qm", "work")
+        tf = config.LOGS / P / "tasks" / "2026-12-23-s.md"
+        tf.parent.mkdir(parents=True)
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/s", "repo": str(repo), **k},
+                                          "done")
+        mk("so", role="orchestrator", harness="codex", model="m", inputs=[str(tf)], started="2026-12-22T10:00:00")
+        mk("sw", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high", head_first=base,
+           started="2026-12-22T10:01:00", finished="2026-12-22T10:05:00")
+        mk("sw2", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high",  # a later fix job
+           head_first=g("rev-parse", "HEAD"), started="2026-12-22T10:05:10", finished="2026-12-22T10:05:30")
+        for i, m in (("sr1", "gpt-6.2-sol"), ("sr2", "mai-code-2")):
+            mk(i, role="reviewer", parent="so", harness="x", model=m, started="2026-12-22T10:06:00",
+               finished="2026-12-22T10:09:00")
+
+        def check(size):
+            tf.write_text(f"# S\nStatus: in-progress\n## Brief (project-owner)\nGoal: x\n{size}\n")
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as ex:
+                cli.cmd_check(argparse.Namespace(id="so"))
+            self.assertEqual(out.getvalue().strip().splitlines(),
+                             [f"pipeline rule: {p}" for p in server.pipeline_problems(P, "so")]
+                             or ["no pipeline-rule problems"])
+            return ex.exception.code, server.pipeline_problems(P, "so")
+
+        code, over = check("Size: small — about 10–13 lines of code plus tests; the rest is text.")
+        self.assertEqual((code, len(over)), (1, 1))  # once per branch, from the first writer's base
+        self.assertEqual(over[0], "implementer sw on feat/s is over the size budget: 21 changed lines of code "
+                                  "(added + deleted; tests 101 and docs 100 not counted) > 19 = 1.5 × 13 from the task "
+                                  "file's `Size:` line; escalate to the project-owner before reporting")
+        self.assertEqual(check("Size: about 14 lines"), (0, []))  # 21 ≤ 1.5 × 14
+        self.assertEqual(check("Pipeline: light"), (0, []))  # no Size line
+        self.assertEqual(check("Size: small"), (0, []))  # no line count in it
+
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model
         self.assertEqual({c("gemini-4-neon-high"), c("github-copilot/gemini-4-neon"), c("gemini-4-neon#high"),

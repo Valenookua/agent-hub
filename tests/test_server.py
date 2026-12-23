@@ -1099,6 +1099,7 @@ class ServerTest(unittest.TestCase):
         self.assertIn("compose one for this task from the blocks", p2)
         self.assertIn("`explore:2 > design:pair > implement:pair > conform > review:triple > fix:3` — forced", p3)
         self.assertIn("## Pipelines", p1)
+        self.assertIn(f" check {o}`: it prints the pipeline-rule problems", p1)
         self.assertEqual((self.h.job(o3)["pipeline"], self.h.job(o3)["track"], self.h.job(o)["track"]),
                          ("explore:2 > design:pair > implement:pair > conform > review:triple > fix:3", None, "light"))
         for bad, why in (("implement > fix:1", "followed by a review"), ("review > fix:5", "allowed"),

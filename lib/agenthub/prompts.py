@@ -131,6 +131,9 @@ def build_prompt(job, d, workdir):
             "`HH:MM <stage> — <outcome in one sentence>`, e.g. `14:05 explore — 2 briefs, audio_manager.gd owns pools`. "
             "The project-owner and the UI read this while you run. Do not write global_log.md.\n\n"
             "# Final report\n"
+            f"Before it, run `{SELF} check {job['id']}`: it prints the pipeline-rule problems the server will flag on "
+            "your result (missing reviews, a branch over the task file's `Size:` budget). Fix them; a size-budget flag "
+            "is escalated to the project-owner, never reported as done.\n"
             "Your final message is the report the project-owner accepts or rejects; also append it under `## Report` "
             "in the task file. Use exactly this structure, keep each section short, write `none` where empty:\n"
             + REPORT_TEMPLATE

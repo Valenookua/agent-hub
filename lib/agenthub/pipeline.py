@@ -6,7 +6,9 @@ Presets (the former tracks) are names for common pipelines. Rules every pipeline
     than the writer (both reviewer.main and reviewer.second are routed that way);
   - conform (the architect's plan-conformance check of the diff) comes after an implement block;
   - at most MAX_FIX fix rounds, at most MAX_EXPLORE explorers; no empty pipeline;
-  - a large change (LARGE_CHANGE_*) is reviewed by at least 3 different models (checked on the result).
+  - a large change (LARGE_CHANGE_*) is reviewed by at least 3 different models (checked on the result);
+  - an implementer branch whose code lines (tests and docs not counted) exceed SIZE_BUDGET_FACTOR × the upper bound
+    of the task file's `Size:` line is flagged; the orchestrator escalates it (checked on the result).
 """
 import re
 
@@ -25,6 +27,7 @@ MAX_FIX, MAX_EXPLORE = 3, 4
 MIN_FOREIGN_REVIEWERS = 2  # reviewers of another model family than the writer, checked on the result
 # a large change gets at least 3 reviewers (different models find different problems); the server checks it
 LARGE_CHANGE_LINES, LARGE_CHANGE_FILES, LARGE_CHANGE_REVIEWERS = 400, 15, 3
+SIZE_BUDGET_FACTOR = 1.5  # a branch may grow to 1.5 × the brief's `Size:` bound before the server flags it
 PRESETS = {
     "light": "implement:single > conform > review:pair > fix:1",
     "standard": "explore:1 > design:single > implement:pair > conform > review:pair > fix:2",

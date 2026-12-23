@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import *  # noqa: F401,F403
 from .harness import *  # noqa: F401,F403
@@ -155,16 +155,68 @@ def change_size(w):
     return (n[0], sum(n[1:])) if n else (0, 0)
 
 
+def line_kind(path):
+    """How a changed file counts against a size budget: tests, docs or code."""
+    p = PurePosixPath(path.lower())
+    dirs = set(p.parts[:-1])
+    if dirs & {"test", "tests", "__tests__", "spec", "specs"} or p.name.startswith("test_") \
+            or re.search(r"[._](test|spec)\.\w+$", p.name):
+        return "tests"
+    return "docs" if p.suffix in (".md", ".rst", ".adoc") or dirs & {"doc", "docs"} else "code"
+
+
+def branch_lines(w):
+    """Added + deleted lines of a writer's branch since the job started, per kind (code, tests, docs), or None."""
+    base = w.get("head_first") or w.get("head_before")
+    if not base or not w.get("branch"):
+        return None
+    r = git(w["repo"], "diff", "--numstat", base, w["branch"])
+    if r.returncode != 0:
+        return None
+    out = {"code": 0, "tests": 0, "docs": 0}
+    for l in r.stdout.splitlines():
+        added, deleted, path = (l.split("\t", 2) + ["", ""])[:3]
+        if added.isdigit() and deleted.isdigit():  # binary files show "-"
+            path = re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", path).split(" => ")[-1].replace("//", "/")  # renames
+            out[line_kind(path)] += int(added) + int(deleted)
+    return out
+
+
+def size_budget(text):
+    """Upper bound in lines from the task file's first `Size:` line ("about 300–500 lines" → 500); None without
+    such a line or without a line count in it."""
+    m = re.search(r"^[*_ \t-]*Size[*_]*:(.*)$", text or "", re.M | re.I)
+    n = m and re.search(r"(\d[\d,]*)(?:\s*(?:[–—-]|to)\s*(\d[\d,]*))?\s*(?:lines?|loc)\b", m.group(1), re.I)
+    return int((n.group(2) or n.group(1)).replace(",", "")) if n else None
+
+
+def task_size_budget(project, root):
+    """The size budget of the task file the root job was given, or None."""
+    tasks_dir = LOGS / project / "tasks"
+    inputs = (load_job(JOBS / project / root) or {}).get("inputs") or []
+    tf = next((Path(i) for i in inputs if Path(i).parent == tasks_dir), None)
+    return size_budget(read(tf)) if tf else None
+
+
 def pipeline_problems(project, root):
     """Rules every pipeline keeps, checked on the jobs that ran: work on a branch that no reviewer from another
-    model family checked afterwards."""
+    model family checked afterwards, and an implementer branch over the task's size budget."""
     jobs = [j for _, j in task_jobs(project, root=root) if j.get("id") != root]
     out = []
+    budget, budgeted = task_size_budget(project, root), set()
     for w in jobs:
         if w.get("role") not in ("implementer", "researcher") or (w.get("route") or {}).get("slot", "main") != "main":
             continue
         if read(JOBS / project / w["id"] / "status").strip() != "done" or not w.get("branch"):
             continue
+        if budget and w["role"] == "implementer" and w["branch"] not in budgeted:
+            budgeted.add(w["branch"])  # the first writer's base covers the whole branch: fix rounds, helpers
+            n, limit = branch_lines(w), int(budget * SIZE_BUDGET_FACTOR)
+            if n and n["code"] > limit:
+                out.append(f"implementer {w['id']} on {w['branch']} is over the size budget: {n['code']} changed lines "
+                           f"of code (added + deleted; tests {n['tests']} and docs {n['docs']} not counted) > {limit} "
+                           f"= {SIZE_BUDGET_FACTOR} × {budget} from the task file's `Size:` line; escalate to the "
+                           "project-owner before reporting")
         # a review counts only if it succeeded and its last turn started after every writer on the branch (main,
         # helper, fix rounds) had finished: it saw the final revision
         last_write = max((o.get("finished") or "" for o in jobs if o.get("role") in ("implementer", "researcher")
