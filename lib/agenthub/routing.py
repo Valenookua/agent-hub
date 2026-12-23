@@ -1,5 +1,7 @@
-"""config/routing.json: candidates per role and slot, harnesses marked down, failure classification."""
+"""config/routing.json (or the machine-local routing.local.json): candidates per role and slot, harnesses marked
+down, failure classification."""
 import json
+import math
 import re
 import time
 
@@ -96,15 +98,145 @@ def family_pref(job):
     return prefer, avoid - prefer
 
 
-def routing():
+def default_routing():
     try:
         return json.loads(read(ROUTING_FILE, "{}") or "{}")
     except ValueError as e:
         raise SystemExit(f"config/routing.json is not valid JSON: {e}") from e
 
 
-def candidates(role, slot, project=None):
-    r = routing()
+def _number(v, low, high, above=False):
+    """A JSON number, not a boolean, NaN or infinite, in [low, high] (low itself excluded when above)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) \
+        and (v > low if above else v >= low) and v <= high
+
+
+def candidate_problem(c):
+    if not isinstance(c, dict):
+        return "a candidate must be an object"
+    h, provider = c.get("harness"), c.get("provider")
+    if not isinstance(h, str) or h not in OUTPUT_MODES:
+        return f"unknown harness {h!r} (one of {', '.join(OUTPUT_MODES)})"
+    if not isinstance(c.get("model"), str) or not c["model"].strip():
+        return "model must be a non-empty string"
+    if c.get("effort") is not None and not isinstance(c["effort"], str):
+        return "effort must be a string or null"
+    if "provider" in c and h not in MULTI_PROVIDER:
+        return f"{h} has one provider: \"provider\" is for {', '.join(sorted(MULTI_PROVIDER))}"
+    if "provider" in c and not (isinstance(provider, str) and re.fullmatch(r"[^\s/@#]+", provider)):
+        return f"provider {provider!r} must be a provider id (no spaces, '/', '@' or '#')"
+    return None
+
+
+def routing_problem(r):
+    """Why a routing file cannot be used, or None (routing.local.json is checked; config/routing.json is trusted).
+    Every value's type is checked before it is used, so no file content can raise here or later in the server."""
+    if not isinstance(r, dict):
+        return "expected a JSON object"
+    unknown = sorted(k for k in r if k not in ROUTING_KEYS and not k.startswith("_"))
+    if unknown:
+        return f"unknown key {', '.join(unknown)} (known: {', '.join(sorted(ROUTING_KEYS))}; comments start with _)"
+    if not isinstance(r.get("roles"), dict) or not r["roles"]:
+        return "roles must be a non-empty object: {\"<role>\": {\"<slot>\": [candidates]}}"
+    if not isinstance(r.get("projects") or {}, dict):
+        return "projects must be an object: {\"<project>\": {\"<role>\": {\"<slot>\": [candidates]}}}"
+    lists = [(f"roles.{role}", role, slots) for role, slots in r["roles"].items()]
+    for name, over in (r.get("projects") or {}).items():
+        if not isinstance(over, dict):
+            return f"projects.{name} must be an object of roles"
+        lists += [(f"projects.{name}.{role}", role, slots) for role, slots in over.items()]
+    for where, role, slots in lists:
+        if role not in ROLES:
+            return f"{where}: unknown role (one of {', '.join(ROLES)})"
+        if not isinstance(slots, dict):
+            return f"{where} must be an object of slots"
+        for slot, cs in slots.items():
+            if not isinstance(cs, list):
+                return f"{where}.{slot} must be a list of candidates"
+            for i, c in enumerate(cs):
+                why = candidate_problem(c)
+                if why:
+                    return f"{where}.{slot}[{i}]: {why}"
+    if not isinstance(r.get("constraints") or {}, dict):
+        return "constraints must be an object: {\"<role>.<slot>\": {\"other_family_than\": …}}"
+    for k, rule in (r.get("constraints") or {}).items():
+        if not isinstance(rule, dict):
+            return f"constraints.{k} must be an object"
+        for x in ("other_family_than", "not_same_model_as"):
+            v = rule.get(x, [])
+            if not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(y, str) for y in v)):
+                return f"constraints.{k}.{x} must be a \"<role>.<slot>\" or a list of them"
+    minutes = r.get("down_minutes") or {}
+    if not isinstance(minutes, dict) or not all(_number(v, 0, 525600, above=True) for v in minutes.values()):
+        return "down_minutes must map kinds (quota, auth, model) to minutes, 0 < minutes <= 525600"
+    if "quota_min_remaining_pct" in r and not _number(r["quota_min_remaining_pct"], 0, 100):
+        return "quota_min_remaining_pct must be a number from 0 to 100"
+    if r.get("when_busy") not in (None, "wait", "next_subscription"):
+        return "when_busy must be \"wait\" or \"next_subscription\""
+    return None
+
+
+def local_routing():
+    """(rules, None) from routing.local.json, (None, problem) when it cannot be used, (None, None) without one.
+    Never raises and never logs: the server logs changes (note_routing_change), `agent routing` shows them."""
+    try:
+        r = json.loads(ROUTING_LOCAL_FILE.read_text())
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError, RecursionError) as e:
+        return None, f"{ROUTING_LOCAL_FILE} is not usable: {e}"
+    why = routing_problem(r)
+    return (None, f"{ROUTING_LOCAL_FILE} is not usable: {why}") if why else (r, None)
+
+
+def routing():
+    """The routing in effect: routing.local.json when it is usable (it replaces config/routing.json as a whole),
+    else config/routing.json. Read on every call, so the server follows edits without a restart."""
+    return local_routing()[0] or default_routing()
+
+
+def active_routing_file():
+    return ROUTING_LOCAL_FILE if local_routing()[0] else ROUTING_FILE
+
+
+def routing_gaps(local, default):
+    """What a machine-local routing lacks that the default has: roles, slots, constraint entries and their rules,
+    settings. Warnings only: a missing role cannot be routed, missing settings take the code defaults."""
+    out, roles, rules = [], local.get("roles") or {}, local.get("constraints") or {}
+    for role, slots in (default.get("roles") or {}).items():
+        if role not in roles:
+            out.append(f"no role {role}: routed {role} jobs cannot start")
+            continue
+        out += [f"no slot {role}.{s}" for s in slots if s not in roles[role]]
+    for k, rule in (default.get("constraints") or {}).items():
+        if k not in rules:
+            out.append(f"no constraints entry {k}")
+            continue
+        out += [f"constraints.{k} has no {x}" for x in rule if x not in rules[k]]
+    out += [f"no {k}: the code default applies" for k in ("down_minutes", "quota_min_remaining_pct", "when_busy")
+            if k in default and k not in local]
+    if isinstance(local.get("down_minutes"), dict):
+        out += [f"down_minutes has no {k}: 60 minutes apply" for k in default.get("down_minutes") or {}
+                if k not in local["down_minutes"]]
+    return out
+
+
+_routing_noted = [(False, None)]  # (routing.local.json in use, its problem) as this process last logged it
+
+
+def note_routing_change():
+    """One server log line whenever the routing file in effect, or the problem of routing.local.json, changes (the
+    server calls this every tick). Silent while there is no local file."""
+    rules, problem = local_routing()
+    state = (rules is not None, problem)
+    if state != _routing_noted[0]:
+        _routing_noted[0] = state
+        log(f"routing: {problem}; using {ROUTING_FILE}" if problem
+            else f"routing: using {ROUTING_LOCAL_FILE if rules is not None else ROUTING_FILE}")
+
+
+def candidates(role, slot, project=None, rules=None):
+    r = routing() if rules is None else rules
     over = ((r.get("projects") or {}).get(project or "") or {}).get(role, {})
     return list(over.get(slot) or (r.get("roles") or {}).get(role, {}).get(slot) or [])
 

@@ -103,7 +103,7 @@ def build_prompt(job, d, workdir):
         parts.append(
             "# How to delegate\n"
             f"Run roles with the agent command `{SELF}`. Do not pass --harness/--model: the server picks them from "
-            f"{ROUTING_FILE} (priority lists per role and slot, availability, quota fallback). Pairs, always both: architect "
+            f"{active_routing_file()} (priority lists per role and slot, availability, quota fallback). Pairs, always both: architect "
             "main + `--slot helper` (corrects the options; main answers each correction), implementer main then "
             "`--slot helper` on the same branch (checks and corrects the commits; main fixes the rest), researcher the same "
             "for document deliverables (analysis, research, plans), reviewer main + "

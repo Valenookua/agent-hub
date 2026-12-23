@@ -1185,6 +1185,91 @@ class ServerTest(unittest.TestCase):
         self.h.wait(e2)
         self.assertEqual(self.h.job(e2)["harness"], "claude-code")
 
+    # ------------------------------------------------------------ machine-local routing.local.json
+
+    def test_routing_output_is_unchanged_without_a_local_file(self):
+        """models.md holds `agent routing --markdown` byte for byte (install.sh writes it); the plain table keeps the
+        base format, written out here independently of the code that prints it; a local file only adds its header."""
+        import re
+
+        from helpers import HUB_SRC
+        block = re.search(r"<!-- routing:begin -->\n(.*?)<!-- routing:end -->",
+                          (HUB_SRC / "config" / "models.md").read_text(), re.S).group(1)
+        r = json.loads((HUB_SRC / "config" / "routing.json").read_text())
+        plain = "".join(f"{role + '.' + slot:<20} " + "  →  ".join(
+            f"{c['harness']}/{c['model']}" + (f"/{c['effort']}" if c.get("effort") else "") for c in cs) + "\n"
+            for role, slots in r["roles"].items() for slot, cs in slots.items())
+        out = self.h.agent("routing")
+        self.assertEqual((out.stdout, out.stderr), (plain, ""))
+        self.assertEqual(self.h.agent("routing", "--markdown").stdout, block)
+        local = self.h.hub / "routing.local.json"
+        local.write_text(json.dumps(r))  # an exact copy: the header line, no warnings
+        self.assertEqual(self.h.agent("routing").stdout,
+                         f"Routing: {local} (machine-local; replaces {self.h.hub / 'config' / 'routing.json'})\n{plain}")
+        r["roles"]["explorer"]["main"].reverse()
+        local.write_text(json.dumps(r))
+        self.assertEqual(self.h.agent("routing", "--markdown").stdout, block)  # models.md never shows the local file
+
+    def test_a_local_routing_is_followed_within_the_server_rules(self):
+        """routing.local.json replaces routing.json; work-repository bans and quota still apply to its candidates."""
+        work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
+        self.h.register(work)
+        local = self.h.hub / "routing.local.json"
+        r = json.loads((self.h.hub / "config" / "routing.json").read_text())
+        luna, sonnet = {"harness": "codex", "model": "gpt-6-luna"}, {"harness": "claude-code", "model": "claude-sonnet-5-5"}
+        r["roles"]["explorer"]["main"] = [luna, sonnet]
+        del r["roles"]["tracker"], r["constraints"]["reviewer.third"]
+        local.write_text(json.dumps(r))
+        shown = self.h.agent("routing").stdout
+        self.assertTrue(shown.startswith(f"Routing: {local} (machine-local;"), shown)
+        self.assertIn("  warning: no role tracker: routed tracker jobs cannot start\n", shown)
+        self.assertIn("  warning: no constraints entry reviewer.third\n", shown)
+        self.assertIn("explorer.main        codex/gpt-6-luna  →  claude-code/claude-sonnet-5-5\n", shown)
+        self.h.start()
+        e1 = self.h.route("explorer")  # the default lists Sonnet first
+        self.h.wait(e1)
+        self.assertEqual((self.h.job(e1)["harness"], self.h.status(e1)), ("codex", "done"))
+        r["roles"]["explorer"]["main"] = [sonnet, luna]
+        local.write_text(json.dumps(r))
+        e2 = self.h.route("explorer", repo=work)  # claude-code first in the local file, but never in a work repository
+        self.h.wait(e2)
+        self.assertEqual((self.h.job(e2)["harness"], self.h.status(e2), self.h.calls("claude")), ("codex", "done", []))
+        run = self.h.hub / "state" / "run"
+        (run / "quota.json").write_text(json.dumps({"claude-code": {"as_of": "2026-12-19T10:00:00", "source": "test",
+            "windows": {"5h": {"used": 95.0, "resets": "2099-01-01T00:00:00+00:00", "status": "allowed"}}}}))
+        e3 = self.h.route("explorer")  # personal repository, but Claude's quota is nearly used up
+        self.h.wait(e3)
+        self.assertEqual((self.h.job(e3)["harness"], self.h.calls("claude")), ("codex", []))
+        (run / "quota.json").unlink()
+        e4 = self.h.route("explorer")
+        self.h.wait(e4)
+        self.assertEqual(self.h.job(e4)["harness"], "claude-code")
+
+    def test_a_broken_local_routing_never_stops_the_server(self):
+        local = self.h.hub / "routing.local.json"
+        default_table = self.h.agent("routing").stdout
+        for broken, why in (("{", "Expecting property name"),
+                            (json.dumps({"roles": {"explorer": {"main": [{"harness": "codex"}]}}}),
+                             "roles.explorer.main[0]: model must be a non-empty string")):
+            local.write_text(broken)
+            out = self.h.agent("routing", check=False)
+            self.assertEqual((out.returncode, out.stdout), (1, default_table))
+            self.assertIn(f"routing: {local} is not usable: {why}", out.stderr)
+        local.write_text("{")
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        self.assertEqual((self.h.job(e1)["harness"], self.h.status(e1)), ("claude-code", "done"))  # the default
+        log = lambda: (self.h.hub / "state" / "run" / "server.log").read_text()
+        self.assertEqual(log().count(f"routing: {local} is not usable"), 1)
+        r = json.loads((self.h.hub / "config" / "routing.json").read_text())
+        r["roles"]["explorer"]["main"] = [{"harness": "agy", "model": "gemini-4-hydrogen-high"}]
+        local.write_text(json.dumps(r))  # fixed: followed from the next job on, no restart
+        e2 = self.h.route("explorer")
+        self.h.wait(e2)
+        self.assertEqual((self.h.job(e2)["harness"], self.h.status(e2)), ("agy", "done"))
+        self.assertIn(f"routing: using {local}", log())
+
     def test_researcher_pair(self):
         work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
         self.h.register(work)

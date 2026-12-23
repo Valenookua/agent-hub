@@ -678,6 +678,7 @@ def serve():
             agy_next[0] = time.time() + AGY_REFRESH
             import threading
             threading.Thread(target=refresh_agy, daemon=True).start()
+        note_routing_change()  # routing.local.json is read on every routing decision: log when that changes
         if DRAIN.exists():
             if not running:
                 log("drained: no running jobs")

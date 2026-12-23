@@ -1040,6 +1040,128 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         finally:
             routing.routing, routing.sibling_models, routing.down_marks, routing.quota_low = old
 
+    # ------------------------------------------------------------ machine-local routing.local.json
+
+    def _local_routing(self, data):
+        """routing.local.json for one test: a dict as JSON, a str as written."""
+        config.ROUTING_LOCAL_FILE.write_text(data if isinstance(data, str) else json.dumps(data))
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+
+    def test_routing_problem_accepts_the_shared_file_and_names_each_bad_shape(self):
+        shared = json.loads((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.assertIsNone(routing.routing_problem(shared))
+        c = {"harness": "codex", "model": "m"}
+        one = lambda cand=None, **k: {"roles": {"explorer": {"main": [{**c, **(cand or {})}]}}, **k}
+        nan, inf = float("nan"), float("inf")
+        bad = {
+            "expected a JSON object": [[], "x", None],
+            "unknown key rolez": [one(rolez={})],
+            "roles must be a non-empty object": [{}, {"roles": {}}, {"roles": [c]}],
+            "unknown role": [{"roles": {"coder": {"main": [c]}}}, one(projects={"p": {"coder": {"main": [c]}}})],
+            "must be an object of slots": [{"roles": {"explorer": [c]}}],
+            "must be a list of candidates": [{"roles": {"explorer": {"main": c}}}],
+            "a candidate must be an object": [{"roles": {"explorer": {"main": ["codex/m"]}}}],
+            "model must be a non-empty string": [one({"model": ""}), one({"model": ["m"]}),
+                                                 {"roles": {"explorer": {"main": [{"harness": "codex"}]}}}],
+            "unknown harness": [one({"harness": "cursor"}), one({"harness": ["codex"]})],
+            "effort must be a string or null": [one({"effort": 3})],
+            "codex has one provider": [one({"provider": "local"})],
+            "must be a provider id": [one({"harness": "opencode", "provider": p}) for p in ("a/b", "", ["local"], "a b", 1)],
+            "constraints must be an object": [one(constraints=[1])],
+            "constraints.reviewer.main must be an object": [one(constraints={"reviewer.main": "implementer.main"})],
+            "other_family_than must be": [one(constraints={"reviewer.main": {"other_family_than": [1]}})],
+            "projects must be an object": [one(projects=[1])],
+            "projects.p must be an object of roles": [one(projects={"p": ["explorer"]})],
+            "down_minutes must map": [one(down_minutes=v) for v in ([5], {"model": True}, {"model": nan}, {"model": 0},
+                                                                    {"model": 525601}, {"model": "60"}, {"model": inf})],
+            "quota_min_remaining_pct must be": [one(quota_min_remaining_pct=v) for v in (True, -1, 101, None, nan, "10")],
+            "when_busy must be": [one(when_busy="x"), one(when_busy=["wait"])],
+        }
+        for why, cases in bad.items():
+            for r in cases:
+                with self.subTest(why=why, r=r):
+                    self.assertIn(why, routing.routing_problem(r) or "")
+        for r in (one({"harness": "opencode", "provider": "local", "effort": None}),
+                  one({"harness": "opencode", "provider": "llama.cpp", "model": "x-ai/grok-4.7"}),
+                  one(down_minutes={"model": 525600, "quota": 0.5}, quota_min_remaining_pct=0, _doc="x"),
+                  one(quota_min_remaining_pct=100, when_busy="next_subscription", projects=None, constraints={}),
+                  one(constraints={"reviewer.main": {"other_family_than": "implementer.main"}})):
+            with self.subTest(ok=r):
+                self.assertIsNone(routing.routing_problem(r))
+
+    def test_a_usable_local_routing_replaces_the_default_whole_and_a_broken_one_is_ignored(self):
+        shared = {"roles": {"explorer": {"main": [{"harness": "codex", "model": "a"}]},
+                            "tracker": {"main": [{"harness": "codex", "model": "a"}]}}}
+        local = {"roles": {"explorer": {"main": [{"harness": "agy", "model": "b"}]}}, "down_minutes": {"model": 5}}
+        with patch.object(routing, "default_routing", lambda: shared):
+            self.assertEqual((routing.routing(), routing.local_routing()), (shared, (None, None)))  # no file
+            self.assertEqual(routing.active_routing_file(), config.ROUTING_FILE)
+            self._local_routing(local)
+            self.assertEqual((routing.routing(), routing.active_routing_file()), (local, config.ROUTING_LOCAL_FILE))
+            self.assertEqual((routing.candidates("tracker", "main"), routing.slots_of("tracker")), ([], []))  # no merge
+            self.assertEqual(routing.candidates("tracker", "main", rules=shared), shared["roles"]["tracker"]["main"])
+            for broken in ("{", "[]", "NaN", json.dumps({"roles": {"explorer": {"main": [{"harness": "codex"}]}}}),
+                           '{"roles": {"explorer": {"main": []}}, "down_minutes": {"model": NaN}}', "[" * 100000):
+                with self.subTest(broken=broken[:60]):
+                    self._local_routing(broken)
+                    rules, problem = routing.local_routing()
+                    self.assertIsNone(rules)
+                    self.assertIn(f"{config.ROUTING_LOCAL_FILE} is not usable: ", problem)
+                    self.assertEqual((routing.routing(), routing.active_routing_file()), (shared, config.ROUTING_FILE))
+            config.ROUTING_LOCAL_FILE.write_bytes(b"\xff{")  # not UTF-8
+            self.assertIn("is not usable", routing.local_routing()[1])
+            config.ROUTING_LOCAL_FILE.unlink()
+            config.ROUTING_LOCAL_FILE.mkdir()  # unreadable
+            try:
+                self.assertIn("is not usable", routing.local_routing()[1])
+                self.assertEqual(routing.routing(), shared)
+            finally:
+                config.ROUTING_LOCAL_FILE.rmdir()
+
+    def test_routing_gaps_lists_what_the_local_file_lacks(self):
+        default = {"roles": {"explorer": {"main": []}, "reviewer": {"main": [], "third": []}, "tracker": {"main": []}},
+                   "constraints": {"reviewer.second": {"other_family_than": "implementer.main",
+                                                       "not_same_model_as": "reviewer.main"},
+                                   "reviewer.third": {"not_same_model_as": "reviewer.main"}},
+                   "down_minutes": {"quota": 60, "model": 1440}, "quota_min_remaining_pct": 10, "when_busy": "wait"}
+        local = {"roles": {"explorer": {"main": []}, "reviewer": {"main": []}},
+                 "constraints": {"reviewer.second": {"other_family_than": "implementer.main"}},
+                 "down_minutes": {"quota": 30}, "when_busy": "wait"}
+        self.assertEqual(routing.routing_gaps(local, default), [
+            "no slot reviewer.third", "no role tracker: routed tracker jobs cannot start",
+            "constraints.reviewer.second has no not_same_model_as", "no constraints entry reviewer.third",
+            "no quota_min_remaining_pct: the code default applies", "down_minutes has no model: 60 minutes apply"])
+        self.assertEqual(routing.routing_gaps(default, default), [])
+
+    def test_the_server_logs_each_routing_change_once(self):
+        logged = lambda: [l.split(" routing: ", 1)[1] for l in
+                          (config.SERVER_LOG.read_text() if config.SERVER_LOG.exists() else "").splitlines()
+                          if " routing: " in l]
+        before = len(logged())
+        routing._routing_noted[0] = (False, None)
+        routing.note_routing_change(); routing.note_routing_change()  # no local file: silent
+        self._local_routing("{")
+        for _ in range(3):
+            routing.note_routing_change()
+        self._local_routing({"roles": {"explorer": {"main": [{"harness": "codex", "model": "m"}]}}})
+        routing.note_routing_change(); routing.note_routing_change()
+        config.ROUTING_LOCAL_FILE.unlink()
+        routing.note_routing_change()
+        new = logged()[before:]
+        self.assertEqual(len(new), 3, new)
+        self.assertTrue(new[0].startswith(f"{config.ROUTING_LOCAL_FILE} is not usable: "), new[0])
+        self.assertTrue(new[0].endswith(f"; using {config.ROUTING_FILE}"), new[0])
+        self.assertEqual(new[1:], [f"using {config.ROUTING_LOCAL_FILE}", f"using {config.ROUTING_FILE}"])
+
+    def test_a_local_routing_read_by_the_real_loader_keeps_the_harness_limits(self):
+        luna = {"harness": "codex", "model": "gpt-6-luna"}
+        self._local_routing({"roles": {"explorer": {"main": [luna]}}})
+        job = {"id": "j", "project": "u", "role": "explorer", "route": {"slot": "main"}}
+        busy = [{"job": {"harness": "codex", "role": "explorer"}}] * projects.harness_limit("codex")
+        with patch.object(routing, "down_marks", dict), patch.object(routing, "quota_low", lambda c: None):
+            self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, busy), (None, None))  # waits
+            self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, []), (luna, None))
+
     def test_preference_reorders_only_usable_candidates_and_keeps_the_rules(self):
         c = lambda h, m: {"harness": h, "model": m}
         impl = [c("agy", "gemini-4-neon-high"), c("claude-code", "claude-opus-5-5"), c("codex", "gpt-6.2-sol"),

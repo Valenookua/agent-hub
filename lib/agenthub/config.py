@@ -174,6 +174,16 @@ CLAUDE_CONFIG_DIR = (os.environ.get("CLAUDE_CONFIG_DIR")
 ROUTING_FILE = CONFIG / "routing.json"
 
 
+# Machine-local routing (never in the repository): when present and valid it replaces ROUTING_FILE as a whole.
+ROUTING_LOCAL_FILE = HOME / "routing.local.json"
+
+
+ROUTING_KEYS = {"roles", "constraints", "projects", "down_minutes", "quota_min_remaining_pct", "when_busy"}
+
+
+MULTI_PROVIDER = {"opencode"}  # harnesses whose candidates may name a "provider"
+
+
 DOWN_FILE = RUN / "harness_down.json"
 
 
