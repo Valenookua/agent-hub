@@ -165,12 +165,15 @@ def line_kind(path):
     return "docs" if p.suffix in (".md", ".rst", ".adoc") or dirs & {"doc", "docs"} else "code"
 
 
-def branch_lines(w):
-    """Added + deleted lines of a writer's branch since the job started, per kind (code, tests, docs), or None."""
-    base = w.get("head_first") or w.get("head_before")
-    if not base or not w.get("branch"):
+def branch_lines(repo, branch):
+    """Added + deleted lines of a whole branch since it left the base branch (local main, else master, else the
+    remote's default; diff from their merge-base), per kind (code, tests, docs), or None if unknown."""
+    ref = next((b for b in ("refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD")
+                if git(repo, "rev-parse", "--verify", "--quiet", b).returncode == 0), None)
+    base = ref and git(repo, "merge-base", ref, branch).stdout.strip()
+    if not base:
         return None
-    r = git(w["repo"], "diff", "--numstat", base, w["branch"])
+    r = git(repo, "diff", "--numstat", base, branch)
     if r.returncode != 0:
         return None
     out = {"code": 0, "tests": 0, "docs": 0}
@@ -205,18 +208,15 @@ def pipeline_problems(project, root):
     out = []
     budget = task_size_budget(project, root)
     if budget:
-        # measured from the earliest implementer start on the branch, whatever its slot or final status: commits of
-        # a blocked, failed or replaced writer count too
-        first = {}
-        for w in sorted(jobs, key=lambda j: j.get("started") or j.get("created") or ""):
-            if w.get("role") == "implementer" and w.get("branch") and (w.get("head_first") or w.get("head_before")):
-                first.setdefault(w["branch"], w)
+        # every implementer branch of the task, measured whole (not per writer job): no job order or run times
+        branches = {w["branch"]: w["repo"] for w in jobs if w.get("role") == "implementer" and w.get("branch")
+                    and w.get("repo")}
         limit = int(budget * SIZE_BUDGET_FACTOR)
-        for w in first.values():
-            n = branch_lines(w)
+        for branch, repo in branches.items():
+            n = branch_lines(repo, branch)
             if n and n["code"] > limit:
-                out.append(f"implementer {w['id']} on {w['branch']} is over the size budget: {n['code']} changed lines "
-                           f"of code (added + deleted; tests {n['tests']} and docs {n['docs']} not counted) > {limit} "
+                out.append(f"branch {branch} is over the size budget: {n['code']} changed lines of code since the base "
+                           f"branch (added + deleted; tests {n['tests']} and docs {n['docs']} not counted) > {limit} "
                            f"= {SIZE_BUDGET_FACTOR} × {budget} from the task file's `Size:` line; escalate to the "
                            "project-owner before reporting")
     for w in jobs:

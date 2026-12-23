@@ -747,22 +747,28 @@ class Units(unittest.TestCase):
         g("mv", "lib/helper.py", "tests/helper.py")  # numstat names it {lib => tests}/helper.py: one line of tests
         with (repo / "tests" / "helper.py").open("a") as f:
             f.write("h10 = 10\n")
-        g("add", "."); g("commit", "-qm", "work")
+        g("add", "."); g("commit", "-qm", "main implementer, first turn")
+        after_main = g("rev-parse", "HEAD")
+        g("commit", "-q", "--allow-empty", "-m", "helper")
+        g("commit", "-q", "--allow-empty", "-m", "main implementer, resumed after its helper")
+        g("checkout", "-q", "main")  # main moves on after the branch left it: not part of the branch
+        (repo / "late.py").write_text("z = 0\n" * 50)
+        g("add", "."); g("commit", "-qm", "later on main")
+        g("checkout", "-q", "feat/s")
         tf = config.LOGS / P / "tasks" / "2026-12-23-s.md"
         tf.parent.mkdir(parents=True)
         def mk(i, st="done", **k):
             self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/s", "repo": str(repo), **k}, st)
 
         mk("so", role="orchestrator", harness="codex", model="m", inputs=[str(tf)], started="2026-12-22T10:00:00")
-        mk("sw0", "cancelled", role="implementer", parent="so", harness="auto", model="implementer.main")  # no base
-        # the writer that made every commit stopped on a plan gap; its replacement finished without a change
-        mk("sw", "blocked", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high", head_first=base,
-           started="2026-12-22T10:01:00", finished="2026-12-22T10:05:00")
-        mk("sw2", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high",
-           head_first=g("rev-parse", "HEAD"), started="2026-12-22T10:05:10", finished="2026-12-22T10:05:30")
+        # the main implementer resumed after its helper: its `started` is its last turn, later than the helper's
+        mk("sm", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high", head_first=base,
+           started="2026-12-22T10:20:00", finished="2026-12-22T10:25:00")
+        mk("sh", role="implementer", parent="so", harness="codex", model="gpt-6.2-sol", route={"slot": "helper"},
+           head_first=after_main, started="2026-12-22T10:10:00", finished="2026-12-22T10:15:00")
         for i, m in (("sr1", "gpt-6.2-sol"), ("sr2", "mai-code-2")):
-            mk(i, role="reviewer", parent="so", harness="x", model=m, started="2026-12-22T10:06:00",
-               finished="2026-12-22T10:09:00")
+            mk(i, role="reviewer", parent="so", harness="x", model=m, started="2026-12-22T10:26:00",
+               finished="2026-12-22T10:29:00")
 
         def check(size):
             tf.write_text(f"# S\nStatus: in-progress\n## Brief (project-owner)\nGoal: x\n{size}\n")
@@ -774,11 +780,11 @@ class Units(unittest.TestCase):
             return ex.exception.code, server.pipeline_problems(P, "so")
 
         code, over = check("Size: small — about 10–13 lines of code plus tests; the rest is text.")
-        self.assertEqual((code, len(over)), (1, 1))  # once per branch, from the earliest implementer base
-        self.assertEqual(over[0], "implementer sw on feat/s is over the size budget: 21 changed lines of code "
-                                  "(added + deleted; tests 101 and docs 100 not counted) > 19 = 1.5 × 13 from the task "
-                                  "file's `Size:` line; escalate to the project-owner before reporting")
-        self.assertEqual(check("Size: about 14 lines"), (0, []))  # 21 ≤ 1.5 × 14
+        self.assertEqual((code, len(over)), (1, 1))  # once per branch, the whole branch since it left main
+        self.assertEqual(over[0], "branch feat/s is over the size budget: 21 changed lines of code since the base "
+                                  "branch (added + deleted; tests 101 and docs 100 not counted) > 19 = 1.5 × 13 from "
+                                  "the task file's `Size:` line; escalate to the project-owner before reporting")
+        self.assertEqual(check("Size: about 14 lines"), (0, []))  # 21 ≤ 1.5 × 14; main's later 50 lines not counted
         self.assertEqual(check("Pipeline: light"), (0, []))  # no Size line
         self.assertEqual(check("Size: small"), (0, []))  # no line count in it
 
