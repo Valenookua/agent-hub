@@ -196,7 +196,7 @@ def quota_view():
     out = {}
     for h in (*QUOTA_HARNESSES, *sorted(k for k in q if "@" in k)):
         e = q.get(h)
-        if not e or not isinstance(e, dict):
+        if not e:
             continue
         ws = {}
         for k, w in (e.get("windows") or {}).items():
