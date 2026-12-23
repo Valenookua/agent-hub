@@ -547,7 +547,7 @@ const OVF=Object.assign({days:''},JSON.parse(localStorage.getItem('agenthub.over
 function openOverview(n){liveClose();sel={project:n,overview:true};render();loadDetail(true)}
 async function loadOverview(force,request){const p=sel.project,b=F.branch[p]||'',pj=(data?data.jobs:[]).filter(j=>j.project===p);
  const key=[p,OVF.days,b,$('#raw').checked,pj.map(j=>j.id+j.status+j.tokens).join()].join('|');
- if(!force&&key===ovKey&&Date.now()-ovAt<30000)return;
+ if(!force&&lastDraw==='o'&&key===ovKey&&Date.now()-ovAt<30000)return;  // only while this overview is drawn
  const r=await fetch('/api/overview?project='+encodeURIComponent(p)+'&days='+encodeURIComponent(OVF.days)+(b?'&branch='+encodeURIComponent(b):''));
  if(!r.ok)return;const o=await r.json();if(request!==detailRequest||!sel)return;ovKey=key;ovAt=Date.now();lastDraw='o';
  const D=$('#detail'),keepY=D.scrollTop;D.textContent='';const bar=el('div','statsbar');

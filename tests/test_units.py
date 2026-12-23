@@ -982,6 +982,10 @@ const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,jso
  answer('/api/overview?project=p&days=7&branch=B',overview(7));await week;
  answer('/api/overview?project=p&days=&branch=B',overview(30));await oldPeriod;
  assert.match($('#detail').textContent,/7 tasks/);
+ sel={project:'p',id:'a'};const shown=loadDetail();answer('/api/job?project=p&id=a',a);await shown;
+ openOverview('p');const tick=loadDetail();  // reopened within 30 s: the tick supersedes the forced request, so it fetches
+ answer('/api/overview?project=p&days=7&branch=B',overview(8));await tick;
+ assert.match($('#detail').textContent,/8 tasks/);
  sel={project:'p',id:'a'};const oldJob=loadDetail();
  sel={project:'p',id:'b'};const newJob=loadDetail();
  answer('/api/job?project=p&id=b',b);await newJob;
