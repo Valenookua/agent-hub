@@ -638,6 +638,70 @@ class ServerTest(unittest.TestCase):
                          check=False)
         return r.stderr.strip() if r.returncode else None
 
+    def test_tags_are_set_added_removed_and_listed(self):
+        self.h.agent("project", "set", "repo", "--tags", "Client-A, personal")
+        self.assertEqual(self._settings("repo")["tags"], ["client-a", "personal"])
+        self.h.agent("project", "set", "repo", "--add-tag", "game", "--add-tag", "x,y")
+        self.h.agent("project", "set", "repo", "--remove-tag", "personal,x")
+        self.assertEqual(self._settings("repo")["tags"], ["client-a", "game", "y"])
+        other = self.h.make_repo("other")
+        self.h.register(other, "--tags", "solo")
+        listed = self.h.agent("project", "list").stdout
+        self.assertIn("tags=client-a,game,y", listed)
+        self.assertIn("tags=solo", listed)
+        only = self.h.agent("project", "list", "--tag", "game", "--tag", "nothing").stdout
+        self.assertEqual([l.split()[0] for l in only.splitlines()], ["repo"])  # any of the given tags
+        self.assertEqual(self.h.agent("project", "list", "--tag", "nothing").stdout, "")
+        r = self.h.agent("project", "set", "repo", "--add-tag", "bad tag", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("invalid tag", r.stderr)
+        self.assertNotEqual(self.h.agent("project", "set", "repo", "--tag", "x", check=False).returncode, 0)
+        self.h.agent("project", "set", "repo", "--tags", "")
+        self.assertEqual(self._settings("repo")["tags"], [])
+        self.assertIn("tags=none", self.h.agent("project", "list").stdout)
+
+    def test_a_work_repository_always_keeps_the_work_tag(self):
+        repo = self.h.make_repo("w", remote="git@github.com:example-corp/w.git")
+        self.assertIn("work repo; tags work; no claude-code", self.h.agent("project", "add", repo).stdout)
+        self.assertEqual(self._settings("w")["tags"], ["work"])
+        for args in (["--remove-tag", "work"], ["--tags", "client"], ["--tags", ""]):
+            with self.subTest(args):
+                r = self.h.agent("project", "set", "w", *args, check=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("the tag work cannot be removed", r.stderr)
+        self.assertEqual(self._settings("w")["tags"], ["work"])
+        self.h.agent("project", "set", "w", "--add-tag", "client")
+        self.assertEqual(self._settings("w")["tags"], ["client", "work"])
+        # a settings file that lost the tag (edited by hand, or local.json named the repo later) still refuses
+        cfg = self._settings("w")
+        (self.h.hub / "config" / "projects" / "w.json").write_text(json.dumps({**cfg, "tags": ["client"]}))
+        self.assertIn("claude-code may not work in work repositories", self._refused(repo, "claude-code"))
+        self.assertIn("tags=client,work", self.h.agent("project", "list", "--tag", "work").stdout)
+        self.h.agent("project", "set", "w", "--add-tag", "z")  # any later set writes it back
+        self.assertEqual(self._settings("w")["tags"], ["client", "work", "z"])
+
+    def test_removing_a_policy_tag_lifts_only_that_tags_policy(self):
+        (self.h.hub / "local.json").write_text(json.dumps(
+            {"work": {"github_orgs": ["example-corp"], "paths": [], "forbidden_harnesses": ["agy"]},
+             "tag_policies": {"_doc": "comment", "work": {"forbidden_harnesses": ["claude-code"]},
+                              "client": {"_doc": "c", "forbidden_harnesses": ["opencode", "claude-code"]}}}))
+        self.h.agent("project", "set", "repo", "--tags", "work,client")
+        self.assertEqual({h: bool(self._refused(self.h.repo, h)) for h in ("codex", "agy", "opencode", "claude-code")},
+                         {"codex": False, "agy": True, "opencode": True, "claude-code": True})  # bans add up
+        self.assertIn("projects tagged client", self._refused(self.h.repo, "opencode"))
+        self.h.agent("project", "set", "repo", "--remove-tag", "client")
+        self.assertEqual({h: bool(self._refused(self.h.repo, h)) for h in ("agy", "opencode", "claude-code")},
+                         {"agy": True, "opencode": False, "claude-code": True})  # work's bans stay
+        self.h.agent("project", "set", "repo", "--remove-tag", "work")  # not a work repository by local.json
+        self.assertEqual({h: bool(self._refused(self.h.repo, h)) for h in ("agy", "opencode", "claude-code")},
+                         {"agy": False, "opencode": False, "claude-code": False})
+        work = self.h.make_repo("wk", remote="git@github.com:example-corp/wk.git")
+        self.h.agent("project", "add", work, "--tags", "client")
+        self.assertEqual(self._settings("wk")["tags"], ["client", "work"])
+        self.h.agent("project", "set", "wk", "--remove-tag", "client")
+        self.assertEqual({h: bool(self._refused(work, h)) for h in ("agy", "opencode", "claude-code")},
+                         {"agy": True, "opencode": False, "claude-code": True})
+
     def test_tag_policies_refuse_as_the_work_flag_did(self):
         """Today's local.json (forbidden_harnesses under work, no tag_policies) and the three kinds of registered
         project: personal, work by its remote, work by the old flag only. Same refusals as before tags."""
@@ -662,6 +726,11 @@ class ServerTest(unittest.TestCase):
         listed = self.h.agent("project", "list").stdout
         self.assertIn("byflag  tags=work", listed)
         self.assertRegex(listed, r"repo  tags=none")
+        # the old flag on a repository local.json does not name can be dropped, which lifts the ban
+        self.h.agent("project", "set", "byflag", "--remove-tag", "work")
+        self.assertNotIn("work", self._settings("byflag"))
+        self.assertEqual(self._settings("byflag")["tags"], [])
+        self.assertIsNone(self._refused(by_flag, "claude-code"))
         # any save writes the old flag as the tag
         self.h.agent("project", "pause", "byremote")
         self.assertEqual((self._settings("byremote")["tags"], "work" in self._settings("byremote")), (["work"], False))
@@ -719,7 +788,8 @@ class ServerTest(unittest.TestCase):
                     r = self.h.agent("delegate", "explorer", "--repo", repo, "--task", "t", check=False)  # routed
                     self.assertNotEqual(r.returncode, 0)
                     self.assertIn(self.UNUSABLE, r.stderr)
-                for args in (["reply", i, "more"], ["project", "add", new]):
+                for args in (["reply", i, "more"], ["project", "add", new], ["project", "set", "repo", "--add-tag", "x"],
+                             ["project", "set", "w", "--remove-tag", "work"], ["project", "set", "repo", "--tags", ""]):
                     r = self.h.agent(*args, check=False)
                     self.assertNotEqual(r.returncode, 0, args)
                     self.assertIn(f"refused: {self.UNUSABLE}", r.stderr)
@@ -729,7 +799,7 @@ class ServerTest(unittest.TestCase):
                     r = self.h.agent(*args, check=False)
                     self.assertEqual(r.returncode, 0, (args, r.stderr))
                     self.assertIn(f"warning: {self.UNUSABLE}", r.stderr)
-                self.assertEqual(self._settings("w")["tags"], ["work"])
+                self.assertEqual((self._settings("w")["tags"], self._settings("repo")["tags"]), (["work"], []))
                 self.assertFalse((self.h.hub / "config" / "projects" / "new.json").exists())
                 local.unlink(missing_ok=True)
                 local.write_text(good)
