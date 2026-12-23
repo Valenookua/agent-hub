@@ -104,6 +104,8 @@ class Units(unittest.TestCase):
         self.assertEqual(jb(workdir=str(wt / f"feat-a-b-{sha('feat/a/b')}")), "feat/a/b")  # the hashed folder
         self.assertEqual(jb(workdir="/elsewhere/feat-solo"), jobs.NO_BRANCH)
         self.assertEqual(jb(inputs=[str(tasks / "t.md")]), "feat/from-task")
+        self.assertEqual(jobs.job_branch(P, {"turn": 1, "inputs": [str(tasks / "t.md")]}), "feat/from-task")
+        self.assertEqual(jobs.job_branch(P, {"checkout_branch": "main"}), "main")
         self.assertEqual(jb(inputs=[str(tasks / "tpl.md")]), jobs.NO_BRANCH)  # the brief template's placeholder
         self.assertEqual(jb(), jobs.NO_BRANCH)  # no evidence
         # never started, with or without --branch: on no branch; a requeued fallback (started cleared) keeps its own
@@ -773,6 +775,27 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "out=d.rows.map(m=>[cliSecs(m.seconds),cliTok(m.tokens),m.billed_usd?usd(m.billed_usd):'—',"
             "m.plan_usd?'≈'+usd(m.plan_usd):'—'])", rows=ui_task["usage"]["by_model"]), rows)
 
+    def test_b2_read_paths_skip_unusable_job_records(self):
+        project = "malformed"
+        tasks = config.LOGS / project / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "t.md").write_text("# Task\n")
+        valid = "20261222-100000-reviewer-0000"
+        self._job_dir(project, valid, {"id": valid, "project": project, "role": "reviewer", "harness": "codex",
+                                        "model": "m", "started": "2026-12-22T10:00:00", "finished": "2026-12-22T10:01:00",
+                                        "inputs": [str(tasks / "t.md")], "checkout_branch": "main"}, "done")
+        handler = web.make_ui_handler(8765)
+        for i, body in enumerate(("", "{}", "null", "[]"), start=1):
+            jid = f"20261222-100000-reviewer-{i:04}"
+            d = self._job_dir(project, jid, {}, "done")
+            (d / "job.json").write_text(body)
+            self.assertEqual(self._http_get(handler, f"/api/job?project={project}&id={jid}")[0], 404)
+        self.assertEqual([j["id"] for j in web.all_jobs() if j["project"] == project], [valid])
+        self.assertEqual(web.job_detail(project, valid)["ran_on"], "main")
+        for url in (f"/api/overview?project={project}&branch=main", f"/api/task?project={project}&name=t.md&branch=main"):
+            code, _, body = self._http_get(handler, url)
+            self.assertEqual((code, json.loads(body)["usage"]["runs"]), (200, 1))
+
     def _ui_render(self, expr, prelude="", **data):
         """Evaluate expr (setting `out`) with the UI's number formatters and branch projection under node, on data
         `d`; skips without node."""
@@ -911,7 +934,14 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
  const text=$('#detail').textContent;assert.match(text,/first turn/);assert.match(text,/the reply/);
  for(const t of ['Live','Result','Turns','Prompt','Run log'])assert(text.includes(t),t);
  tab='live';const live=loadDetail(true);answer('/api/job?project=p&id=a',two);await live;
- await loadDetail();assert.equal(sources.length,1);assert(!sources[0].closed);liveClose();tab='result';
+ await loadDetail();assert.equal(sources.length,1);assert(!sources[0].closed);
+ const picker=branchSel('p',data.jobs).lastChild;picker.value='B';picker.onchange();
+ assert(sources[0].closed);const hidden=loadDetail();answer('/api/job?project=p&id=a',two);await hidden;
+ assert.match($('#detail').textContent,/did not run on B/);
+ assert.doesNotMatch($('#detail').textContent,/first turn|its result|Run log/);assert.equal(sources.length,1);
+ F.branch.p='A';tab='result';sel={project:'p',id:'never'};
+ const never=loadDetail(true);answer('/api/job?project=p&id=never',{...job('never',null,null),result:'held before start'});await never;
+ assert.match($('#detail').textContent,/did not run on A/);assert.doesNotMatch($('#detail').textContent,/held before start/);
  const root={...job('root',null,'B'),role:'orchestrator'},middle={...job('middle','root','B'),model:'other-model'};
  const child={...job('child','middle','A'),model:'nested'};
  data.jobs=[root,middle,child,job('direct','root','A')];

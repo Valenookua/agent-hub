@@ -899,6 +899,14 @@ class ServerTest(unittest.TestCase):
         self.h.wait(c)
         self.assertEqual((self.h.job(c)["turn"], self.h.job(c)["checkout_branch"], head(self.h.repo)), (2, first, "feat/later"))
         self.assertTrue(first)
+        # A pre-recording job still has its earlier run but no saved checkout. Its reply must not invent one.
+        legacy = self.h.job(c)
+        legacy.pop("checkout_branch")
+        (self.h.job_dir(c) / "job.json").write_text(json.dumps(legacy))
+        self.h.agent("reply", c, "continue the legacy job")
+        self.h.wait(c)
+        self.assertEqual(self.h.job(c)["turn"], 3)
+        self.assertNotIn("checkout_branch", self.h.job(c))
 
     def test_missing_harness_cli_fails_the_job_not_the_server(self):
         self.h.register()

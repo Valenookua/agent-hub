@@ -49,11 +49,16 @@ def worktree_branch(project, job):
     return hits[0] if len(hits) == 1 else None
 
 
+def has_started(job):
+    """Recognize older jobs that have a turn or checkout record, and requeued jobs with recorded runs."""
+    return bool(job.get("started") or job.get("runs") or job.get("turn") or "checkout_branch" in job)
+
+
 def job_branch(project, job):
     """The one branch a job counts on, all its turns and attempts: --branch, else the checkout recorded at its first
     start (None there: detached HEAD, unknown); older jobs without that record: the worktree, the task file's branch
     line, else NO_BRANCH. None for a job that never started. No git calls: today's checkout says nothing of old jobs."""
-    if not (job.get("started") or job.get("runs")):
+    if not has_started(job):
         return None
     if job.get("branch"):
         return job["branch"]
@@ -67,8 +72,9 @@ def on_branch(d, job, branch):
     return branch is None or job_branch(d.parent.name, job) == branch
 
 
-def job_summary(d):
-    job = json.loads(read(d / "job.json", "{}"))
+def job_summary(d, job=None):
+    if job is None:
+        job = json.loads(read(d / "job.json", "{}"))
     status = read(d / "status").strip()
     t0, t1 = job.get("started") or job.get("created"), job.get("finished")
     secs = None
@@ -158,7 +164,7 @@ def problem_line(text, status):
 
 def children(d):
     return sorted((c for c in d.parent.iterdir() if c.is_dir() and
-                   json.loads(read(c / "job.json", "{}")).get("parent") == d.name), key=lambda c: c.name)
+                   (load_job(c) or {}).get("parent") == d.name), key=lambda c: c.name)
 
 
 def jobs_table(d):

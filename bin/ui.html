@@ -492,11 +492,12 @@ function liveOpen(j,D){const key=j.project+'/'+j.id;const bar=el('div','termbar'
 async function loadDetail(force){if(force)lastDraw='';const request=++detailRequest;if(!sel)return;if(sel.overview){liveClose();return loadOverview(force,request)}
  if(sel.task){liveClose();return loadTask(request)}
  if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id)return;  // keep the live stream; do not re-render
- if(tab!=='live')liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));
+ liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));
  if(!r.ok)return;const j=await r.json();if(request!==detailRequest||!sel)return;const D=$('#detail');
- const sig='j'+tab+$('#raw').checked+JSON.stringify(j)+(tab==='graph'?JSON.stringify((data?data.jobs:[]).filter(x=>x.project===j.project)):'');if(sig===lastDraw)return;lastDraw=sig;
+ const b=F.branch[j.project]||'',sig='j'+tab+$('#raw').checked+JSON.stringify([b,j])+(tab==='graph'?JSON.stringify((data?data.jobs:[]).filter(x=>x.project===j.project)):'');if(sig===lastDraw)return;lastDraw=sig;
  const keepY=D.scrollTop,keepX=gScroll(D);D.textContent='';
  if(tab==='graph'&&j.role!=='orchestrator')tab='result';D.append(el('h2','',j.role+' · '+j.id));
+ if(b&&!onB(j,b)){D.append(view('(did not run on '+bLabel(b)+')'));return}
  const m=el('div','meta');const add=(k,v)=>{if(v){m.append(el('div','',k),el('div','',v))}};
  add('status',j.status+(j.turn?' (turn '+j.turn+')':''));add('harness',j.harness+' / '+j.model+(j.effort?' · '+j.effort:''));
  add('families',j.families?j.families+(j.by_preference?' — this pick came from it':''):'');add('not honoured',j.preference_note);
@@ -509,7 +510,7 @@ async function loadDetail(force){if(force)lastDraw='';const request=++detailRequ
  if(tab==='live'){liveOpen(j,D);return}
  if(tab==='commits'&&j.commits==null)tab='result';
  if(tab==='commits'){D.append(el('pre','',j.commits));D.scrollTop=keepY;gRestore(D,keepX);return}
- if(tab==='graph'){const pj=branchView((data?data.jobs:[]).filter(x=>x.project===j.project),F.branch[j.project]),root=pj.find(x=>x.id===j.id);if(root)D.append(pipelineBar(pipeOf(root),root,pj),flowGraph(root,pj));else D.append(view('(not in the list)'));D.scrollTop=keepY;gRestore(D,keepX);return}
+ if(tab==='graph'){const pj=branchView((data?data.jobs:[]).filter(x=>x.project===j.project),b),root=pj.find(x=>x.id===j.id);if(root)D.append(pipelineBar(pipeOf(root),root,pj),flowGraph(root,pj));else D.append(view('(not in the list)'));D.scrollTop=keepY;gRestore(D,keepX);return}
  if(tab==='activity'||tab==='log'){const pre=el('pre','tail',tab==='activity'?(j.activity.join('\n')||'(no activity)'):(j.run_log||'(empty)'));
   D.append(pre);pre.scrollTop=pre.scrollHeight}
  else if(tab==='history'){if(!j.history.length)D.append(view('(single turn)'));

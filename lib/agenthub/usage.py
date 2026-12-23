@@ -169,13 +169,8 @@ def job_runs(d, job, status):
 
 
 def _load(project):
-    jobs = {}
-    for f in sorted((JOBS / project).glob("*/job.json")):
-        try:
-            jobs[f.parent.name] = json.loads(f.read_text())
-        except ValueError:
-            pass
-    return jobs
+    return {f.parent.name: job for f in sorted((JOBS / project).glob("*/job.json"))
+            if (job := load_job(f.parent)) is not None}
 
 
 def task_groups(project):

@@ -19,15 +19,19 @@ from .usage import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
 
 
+def job_view(d, job):
+    return {**job_summary(d, job), "ran_on": job_branch(d.parent.name, job)}
+
+
 def job_detail(project, job_id):
     if not JOB_ID.match(job_id or "") or "/" in project or project.startswith("."):
         return None
     d = JOBS / project / job_id
-    if not (d / "job.json").exists():
+    job = load_job(d)
+    if job is None:
         return None
-    job = json.loads(read(d / "job.json", "{}"))
     hist = sorted((d / "history").glob("turn-*.md"), key=lambda f: (int(f.name.split("-")[1]), f.name))
-    return {**job_summary(d), "job": job, "prompt": read(d / "prompt.md")[:200000],
+    return {**job_view(d, job), "job": job, "prompt": read(d / "prompt.md")[:200000],
             "result": read(d / "result.md")[:200000], "progress": read(d / "progress.md")[-20000:],
             "history": [{"name": f.name, "text": read(f)[:100000]} for f in hist],
             "run_log": tail(d / "run.log"), "activity": activity(d, job),
@@ -127,9 +131,8 @@ def project_overview(project, days=None, branch=None):
             "findings_md": "\n".join(findings_table(collect([project], days, branch)))}
 
 
-def all_jobs():  # ran_on: the one branch the UI's branch filter shows the job on (job_branch)
-    return sorted(({**job_summary(d), "ran_on": job_branch(d.parent.name, load_job(d) or {})}
-                   for d in JOBS.glob("*/*") if (d / "job.json").exists()),
+def all_jobs():
+    return sorted((job_view(d, job) for d in JOBS.glob("*/*") if (job := load_job(d)) is not None),
                   key=lambda r: r["id"], reverse=True)
 
 
