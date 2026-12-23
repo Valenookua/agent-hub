@@ -121,14 +121,19 @@ def project_overview(project, days=None, branch=None):
     as agent stats --project counts them."""
     scoped = {t: [p for p in ps if since_ok(p[1], days) and on_branch(*p, branch)]
               for t, ps in task_groups(project).items()}
+    use, tasks = overview_totals(project, scoped, keep_empty=not days and branch is None)
+    return {"project": project, "days": days, "branch": branch, "usage": use, "tasks": tasks,
+            "findings_md": "\n".join(findings_table(collect([project], days, branch)))}
+
+
+def overview_totals(project, scoped, keep_empty=False):
+    """Usage and task counts over {task: [(dir, job)]} as the overview adds them up (wall time summed per task);
+    a task without jobs counts only with keep_empty."""
     use = summarize([p for ps in scoped.values() for p in ps])
     use["wall_seconds"] = sum(summarize(ps)["wall_seconds"] for ps in scoped.values() if ps)
-    states = [task_status(read(LOGS / project / "tasks" / t)) for t, ps in scoped.items()
-              if ps or (not days and branch is None)]
-    return {"project": project, "days": days, "branch": branch, "usage": use,
-            "tasks": {"total": len(states), "done": states.count("done"), "rejected": states.count("rejected"),
-                      "open": sum(s not in ("done", "rejected") for s in states)},
-            "findings_md": "\n".join(findings_table(collect([project], days, branch)))}
+    states = [task_status(read(LOGS / project / "tasks" / t)) for t, ps in scoped.items() if ps or keep_empty]
+    return use, {"total": len(states), "done": states.count("done"), "rejected": states.count("rejected"),
+                 "open": sum(s not in ("done", "rejected") for s in states)}
 
 
 def all_jobs():

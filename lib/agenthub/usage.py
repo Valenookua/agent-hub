@@ -166,10 +166,10 @@ def _load(project):
             if (job := load_job(f.parent)) is not None}
 
 
-def task_groups(project):
+def task_groups(project, jobs=None):
     """{task file: [(dir, job)]} for every task file of the project, with task_jobs' membership (a job naming two
-    task files is in both); loaded once, before any period or branch filter."""
-    jobs, pdir = _load(project), JOBS / project
+    task files is in both); loaded once (or the given _load result), before any period or branch filter."""
+    jobs, pdir = _load(project) if jobs is None else jobs, JOBS / project
     return {f.name: [(pdir / i, jobs[i]) for i in _members(project, jobs, None, f.name)]
             for f in sorted((LOGS / project / "tasks").glob("*.md")) if TASK_NAME.match(f.name)}
 
