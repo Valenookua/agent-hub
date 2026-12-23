@@ -272,6 +272,9 @@ def reply_locked(a, d):
         sys.exit(f"job is {st}; reply works on done, blocked, failed or timeout jobs")
     if not job.get("session") and not job.get("not_started"):
         sys.exit("this job has no saved agent session; delegate a new job instead")
+    why = validate(job, d)[1]  # the server checks again before it starts the turn
+    if why:
+        sys.exit(f"refused: {why}")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
     if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
         sys.exit(f"the previous turn's process {job['pid']} is still running (it holds the agent session); "

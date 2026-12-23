@@ -190,6 +190,77 @@ class Units(unittest.TestCase):
             server.validate, server.start_job = old
         self.assertEqual(started, [])
         self.assertEqual((d / "status").read_text(), "cancelled")
+        # the same while a policy refuses it: the cancel wins, nothing is blocked or written
+        (d / "status").write_text("queued")
+
+        def forbidden(job, dd):
+            (dd / "status").write_text("cancelled")
+            return projects.load_project("cx"), "forbidden"
+        server.validate = forbidden
+        try:
+            server.schedule([], [None])
+        finally:
+            server.validate = old[0]
+        self.assertEqual(((d / "status").read_text(), (d / "result.md").exists(), jobs.load_job(d).get("not_started")),
+                         ("cancelled", False, None))
+
+    def _start(self, P, setup=None, **job):
+        """start_job on a queued job in a fresh repo, with a harness that cannot be found: a launch reaches Popen and
+        fails ("cannot run"). setup runs while the worktree is set up, after schedule() validated the job; bound: the
+        route schedule() picked, in memory only."""
+        bound = job.pop("bound", {})
+        repo = TMP / f"{P}-repo"
+        repo.mkdir()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for a in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                                 "commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, env=env)
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo), "tags": ["work"]})
+        j = {"id": f"{P}-1", "project": P, "role": "explorer", "harness": "codex", "model": "m", "repo": str(repo),
+             "created": jobs.now().isoformat(timespec="seconds"), **job}
+        d = self._job_dir(P, j["id"], j, "queued")
+        if job.get("session"):
+            (d / "pending_reply.json").write_text(json.dumps({"message": "more", "inputs": [], "from": "po", "at": "x"}))
+
+        def workdir_for(_):
+            if setup:
+                setup()
+            return repo
+        with patch.object(server, "workdir_for", workdir_for), patch.object(server, "build_prompt", lambda *a: "p"), \
+                patch.object(server, "build_reply_prompt", lambda *a: "p"), \
+                patch.object(server, "harness_cmd", lambda *a, **k: [str(TMP / "no-such-harness")]):
+            self.assertIsNone(server.start_job(d, {**jobs.load_job(d), **bound}, projects.load_project(P)))
+        return d, jobs.load_job(d)
+
+    def test_a_start_is_checked_again_after_the_worktree_setup(self):
+        """A tag policy or local.json can change while the worktree is set up: start_job blocks the job right before
+        the launch, no harness runs, the pick and a pending reply stay for `agent reply`."""
+        local = config.LOCAL_FILE
+        ban = lambda h: lambda: local.write_text(json.dumps({"tag_policies": {"work": {"forbidden_harnesses": [h]}}}))
+        reply = {"session": "s1", "turn": 1, "started": "2026-12-23T10:00:00"}
+        bound = {"harness": "agy", "model": "g", "route": {"slot": "main", "tried": [], "bound": "agy/g"}}
+        cases = (("forced", ban("codex"), {}, "codex may not work in work repositories"),
+                 ("picked", ban("agy"), {"harness": "auto", "bound": bound}, "agy may not work in work repositories"),
+                 ("reply", local.unlink, reply, config.LOCAL_UNUSABLE))
+        for name, change, job, msg in cases:
+            with self.subTest(name):
+                try:
+                    d, j = self._start(f"late-{name}", change, **job)
+                finally:
+                    local.unlink(missing_ok=True)
+                    local.write_text("{}")
+                res = server.read(d / "result.md")
+                self.assertEqual(server.read(d / "status").strip(), "blocked", res)
+                self.assertIn(f"STATUS: blocked — {msg}", res)
+                self.assertNotIn("cannot run", res)  # never reached the launch
+                self.assertTrue(j["not_started"])
+                self.assertEqual((j.get("turn"), j.get("started")), (job.get("turn"), job.get("started")))
+                self.assertEqual((d / "pending_reply.json").exists(), name == "reply")
+                self.assertFalse((d / "history" / "turn-2-request.md").exists())
+                if name == "picked":  # the pick is kept: a reply runs on it once allowed
+                    self.assertEqual((j["harness"], j["route"]["bound"]), ("agy", "agy/g"))
+        d, j = self._start("late-none")  # nothing changed: it reaches the launch
+        self.assertIn("cannot run", server.read(d / "result.md"))
 
     def test_main_reviewer_avoids_a_second_reviewer_bound_first(self):
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}

@@ -22,6 +22,13 @@ from .util import *  # noqa: F401,F403
 from .web import *  # noqa: F401,F403
 
 
+def refuse_start(d, job, why):
+    """Not started, no tokens spent: blocked with the reason; `agent reply` starts it once allowed. Caller holds job_lock."""
+    job["not_started"] = True
+    (d / "result.md").write_text(f"Summary: not started — {why}\n\nSERVER: {why}\n\nSTATUS: blocked — {why}\n")
+    finish(d, job, "blocked")  # saves the job
+
+
 def start_job(d, job, cfg):
     """Start turn 1 of a job, or the next turn when a reply is pending."""
     pending = d / "pending_reply.json"
@@ -51,11 +58,13 @@ def start_job(d, job, cfg):
             cmd = harness_cmd(job, prompt, workdir, d)
         before = None if ROLES[job["role"]][1] else git_state(workdir)
         why = identity_problem(workdir, cfg) if ROLES[job["role"]][1] else None
-        if why:  # before any harness runs, so no tokens are spent; `agent reply` starts it once fixed
-            job.update(workdir=str(workdir), not_started=True)
-            save_job(d, job)
-            (d / "result.md").write_text(f"Summary: not started — {why}\n\nSERVER: {why}\n\nSTATUS: blocked — {why}\n")
-            finish(d, job, "blocked")
+        head = (git(workdir, "rev-parse", "HEAD").stdout.strip() or None) if ROLES[job["role"]][1] else None
+        checkout = None if job.get("branch") else (git(workdir, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
+                                                   or None)
+        why = why or validate(job, d)[1]  # last check, after the git work: settings and local.json as they are now
+        if why:  # before any harness runs, so no tokens are spent
+            job["workdir"] = str(workdir)
+            refuse_start(d, job, why)
             return None  # the pending message stays: the next `agent reply` adds to it
         if request:
             request[0].parent.mkdir(exist_ok=True)
@@ -67,12 +76,11 @@ def start_job(d, job, cfg):
         return None
     job.update(output_mode=OUTPUT_MODES.get(job["harness"], "unknown"), not_started=False)
     job.update(turn=turn, workdir=str(workdir), started=now().isoformat(timespec="seconds"), finished=None,
-               git_before=list(before) if before else None,
-               head_before=(git(workdir, "rev-parse", "HEAD").stdout.strip() or None) if ROLES[job["role"]][1] else None)
+               git_before=list(before) if before else None, head_before=head)
     if job.get("head_before") and not job.get("head_first"):
         job["head_first"] = job["head_before"]  # where this job's commits start, over all its turns
     if not job.get("branch"):  # no --branch: the job works on whatever is checked out; record it for the UI
-        job["checkout_branch"] = git(workdir, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or None
+        job["checkout_branch"] = checkout
     save_job(d, job)
     (d / "result.md").unlink(missing_ok=True)
     (d / "stdout.log").unlink(missing_ok=True)  # a new file per turn: followers notice it by its inode
@@ -570,8 +578,13 @@ def schedule(running, rr, drain=False):
                 cfg, why = validate(job, d)
                 if why:
                     queued[name].remove(d)
-                    (d / "result.md").write_text(f"Rejected by the server: {why}\n\nSTATUS: blocked — {why}")
-                    finish(d, job, "rejected")
+                    with job_lock(d):  # `agent cancel` may have run since the queue was read: keep its status
+                        still = read(d / "status").strip() == "queued"
+                        if still and cfg:  # forbidden now (tag policy, local.json): blocked, `agent reply` restarts it
+                            refuse_start(d, job, why)
+                        elif still:  # forged or broken
+                            (d / "result.md").write_text(f"Rejected by the server: {why}\n\nSTATUS: blocked — {why}")
+                            finish(d, job, "rejected")
                     continue
                 if ((d / "pending_reply.json").exists() and job.get("pid") and job.get("pid_start")
                         and proc_start(job["pid"]) == job["pid_start"]):

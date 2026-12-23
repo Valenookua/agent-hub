@@ -807,6 +807,68 @@ class ServerTest(unittest.TestCase):
         self.h.agent("cancel", i)
         self.assertEqual(self.h.status(i), "cancelled")
 
+    def test_a_job_queued_before_a_policy_change_is_refused_at_start(self):
+        """A forced job is blocked with the reason, never moved to another harness; a routed job not picked yet takes
+        the next candidate; a reply is refused while the policy forbids the job and runs it once allowed."""
+        self.h.start()
+        self.h.agent("project", "pause", "repo")
+        forced = self.h.delegate("explorer", "claude-code", "claude-sonnet-5-5", "look")
+        routed = self.h.route("explorer")  # claude-code is its first candidate
+        local = self.h.hub / "local.json"
+        local.write_text(json.dumps({**json.loads(local.read_text()),
+                                     "tag_policies": {"client": {"forbidden_harnesses": ["claude-code"]}}}))
+        self.h.agent("project", "set", "repo", "--add-tag", "client")
+        self.h.agent("project", "resume", "repo")
+        why = "claude-code may not work in projects tagged client"
+        self.assertTrue(self.h.wait_status(forced, "blocked"))
+        self.assertIn(f"STATUS: blocked — {why}", self.h.result(forced))
+        self.assertEqual((self.h.job(forced)["harness"], self.h.job(forced)["not_started"]), ("claude-code", True))
+        self.assertEqual(self.h.wait(routed).returncode, 0)
+        self.assertEqual((self.h.status(routed), self.h.job(routed)["harness"]), ("done", "agy"))
+        self.assertEqual(self.h.calls("claude"), [])
+        r = self.h.agent("reply", forced, "go on", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"refused: {why}", r.stderr)
+        self.h.agent("project", "set", "repo", "--remove-tag", "client")
+        self.h.agent("reply", forced, "allowed now")
+        self.assertEqual(self.h.wait(forced).returncode, 0)
+        self.assertEqual((self.h.status(forced), len(self.h.calls("claude"))), ("done", 1))
+
+    def test_jobs_are_blocked_while_local_json_is_unusable(self):
+        """Queued jobs reaching a start while local.json is gone are blocked (not_started) and start on reply once it
+        is back. A server started without it blocks every start until it is restarted: its other settings are
+        missing."""
+        local = self.h.hub / "local.json"
+        good = local.read_text()
+        self.h.start()
+        self.h.agent("project", "pause", "repo")
+        ids = [self.h.delegate(), self.h.route("explorer")]
+        calls = len(self.h.calls())
+        local.unlink()
+        self.h.agent("project", "resume", "repo")  # works, with a warning
+        for j in ids:
+            self.assertTrue(self.h.wait_status(j, "blocked"), (j, self.h.status(j)))
+            self.assertIn(f"STATUS: blocked — {self.UNUSABLE}", self.h.result(j))
+            self.assertTrue(self.h.job(j)["not_started"])
+        self.assertEqual(len(self.h.calls()), calls)  # no harness ran
+        local.write_text(good)
+        for j in ids:
+            self.h.agent("reply", j, "the file is back")
+        self.assertEqual(self.h.wait(*ids).returncode, 0)
+        self.assertEqual([self.h.status(j) for j in ids], ["done", "done"])
+        self.h.stop()
+        local.unlink()
+        self.h.start()
+        local.write_text(good)
+        i = self.h.delegate()
+        self.assertTrue(self.h.wait_status(i, "blocked"))
+        self.assertIn("agent server reload", self.h.result(i))
+        self.h.stop()
+        self.h.start()
+        self.h.agent("reply", i, "restarted")
+        self.assertEqual(self.h.wait(i).returncode, 0)
+        self.assertEqual(self.h.status(i), "done")
+
     def test_work_remote_with_a_port_is_a_work_repo(self):
         repo = self.h.make_repo("p", remote="ssh://git@github.com:22/example-corp/p.git")
         self.assertIn("work repo", self.h.agent("project", "add", repo).stdout)

@@ -144,7 +144,9 @@ def server_pid():
 
 
 def validate(job, d):
-    """The job folder is writable by orchestrators, so re-check everything before running it."""
+    """The job folder is writable by orchestrators, so re-check everything before running it: (cfg, None) to run;
+    (None, why) when it is forged or broken (rejected); (cfg, why) when the harness or role rules (tag policies,
+    local.json) forbid it now (blocked: `agent reply` starts it once allowed)."""
     cfg = load_project(d.parent.name)
     if not cfg:
         return None, "project is not registered"
@@ -153,9 +155,7 @@ def validate(job, d):
     if job.get("role") not in ROLES:
         return None, f"unknown role {job.get('role')}"
     why = harness_refusal(job.get("harness"), cfg, job.get("role")) or role_refusal(job.get("role"), cfg, job.get("parent"))
-    if why:
-        return None, why
-    return cfg, None
+    return cfg, why
 
 
 def finish(d, job, status):
