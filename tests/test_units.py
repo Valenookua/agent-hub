@@ -2540,6 +2540,137 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         with self.assertRaises(ChildProcessError):
             os.waitpid(-1, os.WNOHANG)
 
+    def _make_branch_repo(self):
+        """main; feat/u: 2 unsigned commits; feat/s, feat/ssh, feat/x509: 1 commit each with a synthetic OpenPGP, SSH
+        or X.509 signature header; feat/m: signed, then unsigned; feat/z = main. Isolated git config."""
+        repo = self.d / "branch-repo"
+        repo.mkdir()
+        gcfg = self.d / "gitconfig"
+        gcfg.write_text("")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=str(gcfg), GIT_CONFIG_NOSYSTEM="1")
+        g = lambda *a, inp=None: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True,
+                                                text=True, input=inp, env=env).stdout.strip()
+        g("init", "-q", "-b", "main")
+        for k, v in (("user.name", "test"), ("user.email", "test@example.invalid"), ("commit.gpgsign", "false")):
+            g("config", k, v)
+        (repo / "f").write_text("x\n")
+        g("add", ".")
+        g("commit", "-qm", "main")
+        main, tree = g("rev-parse", "HEAD"), g("rev-parse", "HEAD^{tree}")
+        who = "test <test@example.invalid> 1700000000 +0000"
+
+        def commit(parent, msg, sig=None):
+            if not sig:
+                return g("commit-tree", tree, "-p", parent, "-m", msg)
+            head = f"tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\ngpgsig {sig[0]}\n"
+            return g("hash-object", "-t", "commit", "-w", "--stdin",
+                     inp=head + "".join(f" {l}\n" for l in sig[1:]) + f"\n{msg}\n")
+        pgp = ["-----BEGIN PGP SIGNATURE-----", "", "iQEzBAABCAAdFiEE", "-----END PGP SIGNATURE-----"]
+        ssh = ["-----BEGIN SSH SIGNATURE-----", "U1NIU0lHAAAAAQ", "-----END SSH SIGNATURE-----"]
+        x509 = ["-----BEGIN SIGNED MESSAGE-----", "MIAGCSqGSIb3DQEHAqCAMIACAQEx", "-----END SIGNED MESSAGE-----"]
+        u1 = commit(main, "u1")
+        m1 = commit(main, "m1", pgp)
+        for b, oid in (("feat/u", commit(u1, "u2")), ("feat/s", commit(main, "s", pgp)),
+                       ("feat/ssh", commit(main, "ssh", ssh)), ("feat/x509", commit(main, "x509", x509)),
+                       ("feat/m", commit(m1, "m2")), ("feat/z", main)):
+            g("update-ref", f"refs/heads/{b}", oid)
+        return repo, g
+
+    def test_branch_git_reads_presence_and_runs_no_verifier(self):
+        repo, g = self._make_branch_repo()
+        trap, marker, allowed = self.d / "trap.sh", self.d / "verifier-ran", self.d / "allowed-signers"
+        trap.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+        trap.chmod(0o755)
+        allowed.write_text("")
+        for k in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program"):
+            g("config", k, str(trap))
+        g("config", "gpg.ssh.allowedSignersFile", str(allowed))
+        g("config", "log.showSignature", "true")
+        for b in ("feat/s", "feat/ssh", "feat/x509"):  # control: a plain %G? runs the repository's verifier
+            g("log", "-1", "--format=%G?", b)
+            self.assertTrue(marker.exists(), b)
+            marker.unlink()
+        repo_before, hub_before = self._tree_snapshot(repo), self._tree_snapshot(config.HOME)
+        refs_before, cfg_before = g("for-each-ref"), g("config", "--list", "--local")
+        names = ["feat/u", "feat/s", "feat/ssh", "feat/x509", "feat/m", "feat/z", "feat/gone", jobs.NO_BRANCH]
+        calls, orig = [], web.subprocess.Popen
+        with patch.object(web.subprocess, "Popen", lambda cmd, *a, **kw: (calls.append((list(cmd), kw)),
+                                                                          orig(cmd, *a, **kw))[1]):
+            got = web.branch_git(repo, names)
+        row = lambda state, ahead=None, signing=None: {"state": state, "ahead": ahead, "signing": signing}
+        self.assertEqual(got, {"feat/u": row("open", 2, "unsigned"), "feat/s": row("open", 1, "signed"),
+                               "feat/ssh": row("open", 1, "signed"), "feat/x509": row("open", 1, "signed"),
+                               "feat/m": row("open", 2, "mixed"), "feat/z": row("open", 0),
+                               "feat/gone": row("gone"), jobs.NO_BRANCH: row("unknown")})
+        self.assertFalse(marker.exists())
+        inert = [f"{k}=/usr/bin/false" for k in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program",
+                                                 "gpg.x509.program")]
+        for cmd, kw in calls:
+            self.assertEqual(kw.get("env"), web._GIT_SAFE_ENV)
+            self.assertEqual(kw.get("stderr"), subprocess.DEVNULL)
+            for flag in ("--no-pager", "protocol.allow=never", "log.showSignature=false", *inert):
+                self.assertIn(flag, cmd)
+            sub = cmd[cmd.index("-C") + 2]
+            self.assertIn(sub, {"config", "for-each-ref", "log", "cat-file"})
+            self.assertEqual(kw.get("stdin"), subprocess.PIPE if sub == "cat-file" else subprocess.DEVNULL)
+            self.assertFalse([a for a in cmd if "feat/" in a or jobs.NO_BRANCH in a], cmd)  # no branch name, ever
+            if "--end-of-options" in cmd:
+                for a in cmd[cmd.index("--end-of-options") + 1:]:
+                    self.assertTrue(a in ("refs/heads", "refs/remotes/origin/HEAD", "--")
+                                    or re.fullmatch(r"[0-9a-f]{40}\.\.[0-9a-f]{40}", a), cmd)
+            if sub == "log":
+                for a in ("--no-show-signature", "--format=%H %G?", "--max-count=1001", "--end-of-options"):
+                    self.assertIn(a, cmd)
+        self.assertEqual({c[c.index("-C") + 2] for c, _ in calls}, {"config", "for-each-ref", "log", "cat-file"})
+        self.assertEqual((self._tree_snapshot(repo), self._tree_snapshot(config.HOME)), (repo_before, hub_before))
+        self.assertEqual((g("for-each-ref"), g("config", "--list", "--local")), (refs_before, cfg_before))
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)
+
+    def test_branch_git_degrades_on_limits_timeouts_and_bad_output(self):
+        import time
+        repo, g = self._make_branch_repo()
+        unknown = {"state": "unknown", "ahead": None, "signing": None}
+        with patch.object(web, "_AHEAD_MAX", 1):  # more commits than counted: no truncated number
+            self.assertEqual(web.branch_git(repo, ["feat/u"]), {"feat/u": {**unknown, "state": "open"}})
+        with patch.object(web, "_HDR_CAP", 100):  # the header fallback overflows: ahead kept, signing unknown
+            self.assertEqual(web.branch_git(repo, ["feat/s"]), {"feat/s": {**unknown, "state": "open", "ahead": 1}})
+        with patch.object(web, "_REF_CAP", 10):  # truncated ref listing: unknown, never gone
+            self.assertEqual(web.branch_git(repo, ["feat/u", "feat/gone"]), {"feat/u": unknown, "feat/gone": unknown})
+        g("config", "remote.origin.promisor", "true")
+        self.assertEqual(web.branch_git(repo, ["feat/u", "feat/gone"]), {"feat/u": unknown, "feat/gone": unknown})
+        g("config", "--unset", "remote.origin.promisor")
+        for missing in (self.d / "nope", self.d, None):  # no such path, a folder without .git, no repo registered
+            self.assertEqual(web.branch_git(missing, ["feat/u"]), {"feat/u": unknown})
+        slow = self.d / "slow-git"
+        slow.write_text("#!/bin/sh\nexec sleep 30\n")
+        slow.chmod(0o755)
+        t0 = time.monotonic()
+        with patch.object(web.shutil, "which", lambda _name: str(slow)):
+            got = web.branch_git(repo, ["feat/u"], budget=0.5)
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(got, {"feat/u": unknown})
+        with self.assertRaises(ChildProcessError):  # killed and reaped
+            os.waitpid(-1, os.WNOHANG)
+        oid, oid2, tree = b"a" * 40, b"c" * 40, b"b" * 40
+        out = lambda data, code=0: lambda args, cap, inp=None: subprocess.CompletedProcess(args, code, data, b"")
+        obj = lambda o, body, kind=b"commit", size=None: \
+            b"%s %s %d\n%s\n" % (o, kind, len(body) if size is None else size, body)
+        signed = b"tree " + tree + b"\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\nmsg\n"
+        cr = b"tree " + tree + b"\nauthor a <a> 1 +0000\rgpgsig x\n\nmsg\n\rgpgsig y\n"  # CR is not a line break
+        self.assertEqual(web._signed_headers(out(obj(oid, signed) + obj(oid2, cr)), [oid, oid2]),
+                         {oid: True, oid2: False})
+        for bad in (obj(oid2, signed), obj(oid, signed, kind=b"tree"), obj(oid, signed, size=len(signed) + 1),
+                    obj(oid, signed) + b"x", oid + b" missing\n", b""):
+            self.assertIsNone(web._signed_headers(out(bad), [oid]), bad)
+        self.assertIsNone(web._signed_headers(out(obj(oid, signed), 128), [oid]))
+        self.assertIsNone(web._signed_headers(lambda *a: None, [oid]))
+        self.assertEqual(web._ahead_signing(out(oid + b" G\n" + oid2 + b" U\n"), "x", "y"),
+                         {"ahead": 2, "signing": "signed"})  # %G? statuses other than N and E are a signature
+        for bad in (oid + b" Z\n", oid + b" G", b"x G\n"):  # unexpected status, incomplete output, not an oid
+            self.assertEqual(web._ahead_signing(out(bad), "x", "y"), {})
+
     def test_cmd_ui_preview_prints_opens_validates_and_never_starts_server(self):
         import urllib.error
         import urllib.request

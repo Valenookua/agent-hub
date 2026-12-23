@@ -1,9 +1,12 @@
 """Read-only local web UI."""
+import contextlib
 import html
 import json
 import os
 import re
+import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -183,12 +186,12 @@ def _git_ro(repo, *args, timeout=5):
         return None
 
 
-def _is_partial_clone(repo):
+def _is_partial_clone(repo, git=_git_ro):
     """True (fail closed) if repo uses a promisor remote / partial clone or config cannot be read."""
     packs = repo / ".git" / "objects" / "pack"
     if (repo / ".git").is_dir() and packs.is_dir() and any(packs.glob("*.promisor")):
         return True
-    r = _git_ro(repo, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$")
+    r = git(repo, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$")
     if r is None or r.returncode not in (0, 1):
         return True
     if r.returncode == 0:
@@ -197,6 +200,123 @@ def _is_partial_clone(repo):
             if not k.endswith(b".promisor") or v.strip().lower() not in (b"false", b"no", b"0", b"off"):
                 return True
     return False
+
+
+# Branches view: hardened git (nothing inherited from the server's environment, no global/system config, inert
+# signature programs, no usable temp dir so git cannot even start one), every output capped, one deadline per request
+_INERT = "/usr/bin/false"
+_GIT_SAFE_FLAGS = ("--no-pager", *_GIT_RO_FLAGS, "-c", "log.showSignature=false",
+                   *(x for k in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program")
+                     for x in ("-c", f"{k}={_INERT}")))
+_GIT_SAFE_ENV = {**_GIT_RO_ENV, "PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": "", "TMPDIR": "/dev/null"}
+_REF_CAP, _HDR_CAP, _AHEAD_MAX = 4 << 20, 4 << 20, 1000
+_BASE_REFS = (b"refs/heads/main", b"refs/heads/master", b"refs/remotes/origin/HEAD")  # server.branch_lines' order
+_OID_RE = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")  # sha1 or sha256, nothing in between
+_LOG_REC = re.compile(rb"(" + _OID_RE.pattern + rb") ([GBUXYREN])")
+
+
+def _feed(pipe, data):
+    with contextlib.suppress(OSError):
+        pipe.write(data)
+    with contextlib.suppress(OSError):
+        pipe.close()
+
+
+def _git_capped(repo, args, cap, deadline, data=None):
+    """Hardened, bounded git for the Branches view: minimal environment, inert signature programs, stdout capped at
+    `cap` bytes, at most min(5 s, deadline); killed and reaped on overflow or timeout. CompletedProcess or None."""
+    left = min(5.0, deadline - time.monotonic())
+    if left <= 0:
+        return None
+    try:
+        p = subprocess.Popen([shutil.which("git") or "git", *_GIT_SAFE_FLAGS, "-C", str(repo), *args],
+                             stdin=subprocess.PIPE if data else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=_GIT_SAFE_ENV)
+    except OSError:
+        return None
+    if data:
+        threading.Thread(target=_feed, args=(p.stdin, data), daemon=True).start()
+    timer = threading.Timer(left, p.kill)
+    timer.start()
+    out = b""
+    try:
+        out = p.stdout.read(cap + 1)
+        if len(out) > cap:
+            p.kill()
+        p.wait()
+    finally:
+        timer.cancel(); p.kill(); p.wait(); p.stdout.close()
+    return None if len(out) > cap or p.returncode < 0 else subprocess.CompletedProcess(p.args, p.returncode, out, b"")
+
+
+def _signed_headers(run, oids):
+    """{oid: has a gpgsig/gpgsig-sha256 header} from one cat-file --batch, framed by git's sizes; None unless the
+    output is exactly the requested commits, in order."""
+    r = run(["cat-file", "--batch"], _HDR_CAP, b"".join(o + b"\n" for o in oids))
+    if not r or r.returncode:
+        return None
+    buf, pos, out = r.stdout, 0, {}
+    for oid in oids:
+        nl = buf.find(b"\n", pos)
+        head = buf[pos:nl].split(b" ") if nl >= 0 else []
+        if len(head) != 3 or head[0] != oid or head[1] != b"commit" or not head[2].isdigit():
+            return None
+        start, size = nl + 1, int(head[2])
+        if buf[start + size:start + size + 1] != b"\n":
+            return None
+        hdr = buf[start:start + size].split(b"\n\n", 1)[0]
+        out[oid] = any(l.startswith((b"gpgsig ", b"gpgsig-sha256 ")) for l in hdr.split(b"\n"))
+        pos = start + size + 1
+    return out if pos == len(buf) else None
+
+
+def _ahead_signing(run, base, tip):
+    """{ahead, signing} of base..tip: {} when unknown (failed, malformed or more than _AHEAD_MAX commits), no signing
+    when the header fallback fails or nothing is ahead."""
+    r = run(["log", "--no-show-signature", "--no-patch", "--no-decorate", "--no-notes", "--no-color", "--no-ext-diff",
+             "--no-textconv", f"--max-count={_AHEAD_MAX + 1}", "--format=%H %G?", "--end-of-options",
+             f"{base}..{tip}", "--"], (_AHEAD_MAX + 1) * 68)
+    lines = r.stdout.split(b"\n") if r and not r.returncode else None
+    if lines is None or lines.pop() != b"":
+        return {}
+    recs = [_LOG_REC.fullmatch(l) for l in lines]
+    if len(recs) > _AHEAD_MAX or not all(recs):
+        return {}
+    check = [m[1] for m in recs if m[2] in b"NE"]
+    heads = _signed_headers(run, check) if check else {}
+    if heads is None:
+        return {"ahead": len(recs)}
+    sig = [m[2] not in b"NE" or heads[m[1]] for m in recs]
+    return {"ahead": len(recs),
+            "signing": None if not sig else "signed" if all(sig) else "mixed" if any(sig) else "unsigned"}
+
+
+def branch_git(repo, names, budget=10.0):
+    """{name: state/ahead/signing} from local, read-only, bounded git; names in priority order (newest first).
+    state: open (a local branch), gone (none), unknown (no readable repository, partial clone, failed or truncated
+    ref listing, a name git cannot have). Branch names never reach git, only fixed arguments and validated oids.
+    Signing = signature presence (%G? with inert verifiers, N/E settled by the commit header), not validity."""
+    out = {n: {"state": "unknown", "ahead": None, "signing": None} for n in names}
+    deadline = time.monotonic() + budget
+    run = lambda args, cap, data=None: _git_capped(repo, args, cap, deadline, data)
+    if not names or not repo or not (Path(repo) / ".git").exists() \
+            or _is_partial_clone(Path(repo), git=lambda _r, *a: run(list(a), 1 << 16)):
+        return out
+    r = run(["for-each-ref", "--format=%(objectname) %(refname)", "--end-of-options", "refs/heads",
+             "refs/remotes/origin/HEAD"], _REF_CAP)
+    if not r or r.returncode:
+        return out
+    refs = {ref: oid.decode() for oid, sep, ref in (l.partition(b" ") for l in r.stdout.split(b"\n"))
+            if sep and _OID_RE.fullmatch(oid)}
+    base = next((refs[b] for b in _BASE_REFS if b in refs), None)
+    for n in names:
+        if valid_branch(n):
+            tip = refs.get(b"refs/heads/" + n.encode())
+            out[n]["state"] = "open" if tip else "gone"
+            if tip and base:
+                out[n].update(_ahead_signing(run, base, tip))
+    return out
 
 
 def inject_preview_banner(page, branch, short_sha):
