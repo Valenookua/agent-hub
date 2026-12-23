@@ -958,6 +958,8 @@ const Option=Element;
 const setInterval=()=>{};
 const pending=new Map();
 const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,json:async()=>body})));
+const sources=[];
+class EventSource {constructor(url){this.url=url;sources.push(this)} addEventListener(){} close(){this.closed=true}}
 """
         assertions = r"""
 (async()=>{
@@ -970,7 +972,7 @@ const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,jso
  F.q='reviewer';COLL.add('j:a');render();assert.doesNotMatch($('#list').textContent,/\+1 jobs/);
  F.q='';
  const task=branch=>({branch,file:'t.md',path:'t.md',project:'p',text:branch,findings:[]});
- const answer=(url,body)=>{assert(pending.has(url),url);pending.get(url)(body)};
+ const answer=(url,body)=>{assert(pending.has(url),url);pending.get(url)(body);pending.delete(url)};
  taskView='brief';sel={project:'p',task:'t.md'};
  const oldTask=loadDetail();F.branch.p='B';const newTask=loadDetail(true);
  answer('/api/task?project=p&name=t.md&branch=B',task('B'));await newTask;
@@ -999,7 +1001,16 @@ const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,jso
  answer('/api/job?project=p&id=b',fallback);await prior;
  const text=$('#detail').textContent;
  assert.match(text,/agy \/ prior/);assert.match(text,/\$0\.2500/);assert.match(text,/A history/);
- assert.doesNotMatch(text,/B (workdir|session|output mode|result|history)|\b(Live|Prompt|Result)\b/);
+ assert.doesNotMatch(text,/B (workdir|session|output mode|result|history)|\b(Prompt|Result)\b/);
+ tab='live';const live=loadDetail(true);answer('/api/job?project=p&id=b',fallback);await live;
+ assert.match($('#detail').textContent,/on another branch: the current attempt runs on B/);assert.equal(sources.length,0);
+ const x=job('x',null,'A'),moved={...x,branches:['A','B'],latest:'B',on:{...x.on,B:[{n:1,harness:'agy',model:'m',status:'running',last:true}]}};
+ data.jobs=[a,b,x];sel={project:'p',id:'x'};const open=loadDetail(true);answer('/api/job?project=p&id=x',x);await open;
+ await loadDetail();assert.equal(sources.length,1);assert(!sources[0].closed&&!pending.has('/api/job?project=p&id=x'));  // still on A: the stream stays
+ data.jobs=[a,b,moved];const tick2=loadDetail();assert(sources[0].closed);  // its fallback started on B
+ answer('/api/job?project=p&id=x',moved);await tick2;assert.match($('#detail').textContent,/on another branch/);
+ F.branch.p='';const all=loadDetail(true);answer('/api/job?project=p&id=x',moved);await all;  // unfiltered: as before
+ assert.equal(sources.length,2);assert.doesNotMatch($('#detail').textContent,/another branch/);liveClose();tab='result';F.branch.p='A';
  const root={...job('root',null,'B'),role:'orchestrator'},middle={...job('middle','root','B'),model:'other-model'};
  data.jobs=[root,middle,job('child','middle','A'),job('direct','root','A')];
  taskView='graph';sel={project:'p',task:'t.md'};const graph=loadDetail(true);

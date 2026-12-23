@@ -499,7 +499,9 @@ function liveOpen(j,D){const key=j.project+'/'+j.id;const bar=el('div','termbar'
  stream.onerror=()=>{st.textContent='disconnected';dot.className='dot off'}}
 async function loadDetail(force){if(force)lastDraw='';const request=++detailRequest;if(!sel)return;if(sel.overview){liveClose();return loadOverview(force,request)}
  if(sel.task){liveClose();return loadTask(request)}
- if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id)return;  // keep the live stream; do not re-render
+ if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id){  // keep the live stream; do not re-render
+  const b=F.branch[sel.project],lj=data&&data.jobs.find(x=>x.id===sel.id);if(!b||!lj||lj.latest===b)return;
+  liveClose();lastDraw=''}  // with a branch: its current attempt moved to another branch, stop showing it
  if(tab!=='live')liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));
  if(!r.ok)return;const j=await r.json();if(request!==detailRequest||!sel)return;const D=$('#detail');
  const sig='j'+tab+$('#raw').checked+JSON.stringify(j)+(tab==='graph'?JSON.stringify((data?data.jobs:[]).filter(x=>x.project===j.project)):'');if(sig===lastDraw)return;lastDraw=sig;
@@ -515,11 +517,11 @@ async function loadDetail(force){if(force)lastDraw='';const request=++detailRequ
  add('workdir',cur&&j.job.workdir);add('session',cur&&j.job.session);add('inputs',(j.job.inputs||[]).join('\n'));D.append(m);
  D.append(el('h3','','Task'),view(j.job.task));
  if(j.progress&&!multi)D.append(el('h3','','Progress'),view(j.progress));
- const ok={live:cur,result:cur,activity:cur,prompt:!multi||j.prompt_branch===b,commits:!multi,log:!multi};
+ const ok={result:cur,activity:cur,prompt:!multi||j.prompt_branch===b,commits:!multi,log:!multi};
  const tabs=[...(j.role==='orchestrator'?[['graph','Flow graph']]:[]),['live','Live'],['result','Result'],...(j.commits!=null?[['commits','Commits']]:[]),['activity','Activity'],['history','Turns'],['prompt','Prompt'],['log','Run log']].filter(([k])=>ok[k]!==false);
  if(!tabs.some(([k])=>k===tab))tab='history';
  const T=el('div','tabs');for(const [k,n] of tabs){const b=el('button',tab===k?'on':'',n);b.onclick=()=>{tab=k;liveClose();loadDetail()};T.append(b)}D.append(T);
- if(tab==='live'){liveOpen(j,D);return}
+ if(tab==='live'){if(cur)liveOpen(j,D);else D.append(view('(on another branch: the current attempt runs on '+bLabel(j.latest)+')'));return}
  if(tab==='commits'&&j.commits==null)tab='result';
  if(tab==='commits'){D.append(el('pre','',j.commits));D.scrollTop=keepY;gRestore(D,keepX);return}
  if(tab==='graph'){const pj=branchView((data?data.jobs:[]).filter(x=>x.project===j.project),b),root=pj.find(x=>x.id===j.id);if(root)D.append(pipelineBar(pipeOf(root),root,pj,b),flowGraph(root,pj,b));else D.append(view('(not in the list)'));D.scrollTop=keepY;gRestore(D,keepX);return}
