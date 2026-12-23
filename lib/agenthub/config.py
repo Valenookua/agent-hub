@@ -127,7 +127,7 @@ def _load_local(path):
         for tag, p in policies.items():
             if tag.startswith("_"):
                 continue  # a comment, as "_doc"
-            if not TAG_RE.match(tag):
+            if not TAG_RE.fullmatch(tag):
                 raise ValueError(f"tag_policies: {tag!r} is not a tag (lowercase letters, digits, '.', '_', '-')")
             if not isinstance(p, dict):
                 raise ValueError(f"tag_policies.{tag} must be an object")

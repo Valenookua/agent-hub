@@ -739,6 +739,7 @@ class ServerTest(unittest.TestCase):
         for bad, msg in (({"tag_policies": {"work": {"forbiden_harnesses": ["claude-code"]}}}, "unknown policy"),
                          ({"tag_policies": {"work": {"forbidden_harnesses": "claude-code"}}}, "must be a list of strings"),
                          ({"tag_policies": {"Work": {}}}, "is not a tag"),
+                         ({"tag_policies": {"work\n": {"forbidden_harnesses": ["agy"]}}}, "is not a tag"),
                          ({"tag_policies": ["work"]}, "tag_policies must be an object")):
             with self.subTest(msg):
                 (self.h.hub / "local.json").write_text(json.dumps(bad))
