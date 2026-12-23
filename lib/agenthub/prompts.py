@@ -80,7 +80,8 @@ def build_prompt(job, d, workdir):
             "Otherwise compose one for this task from the blocks below, smallest that meets the brief. Before the first "
             "delegation append to the task file `### Pipeline` with a line `Pipeline: <blocks>` and one sentence why. "
             "Later you may add blocks: append a new `Pipeline:` line with the reason; never drop a rule.") +
-            "\nBlocks and presets (rules: implement / research are followed by review; at most 3 fix rounds):\n"
+            "\nBlocks and presets (rules: implement / research are followed by review; conform comes after "
+            "implement, before its review; at most 3 fix rounds):\n"
             + pipeline_help())
         cfg_p = load_project(job["project"]) or {}
         # precedence: this job, then the brief (task file), then the project default, then auto
@@ -130,6 +131,9 @@ def build_prompt(job, d, workdir):
             "`HH:MM <stage> — <outcome in one sentence>`, e.g. `14:05 explore — 2 briefs, audio_manager.gd owns pools`. "
             "The project-owner and the UI read this while you run. Do not write global_log.md.\n\n"
             "# Final report\n"
+            f"Before it, run `{SELF} check {job['id']}`: it prints the pipeline-rule problems the server will flag on "
+            "your result (missing reviews, a branch over the task file's `Size:` budget). Fix them; a size-budget flag "
+            "is escalated to the project-owner, never reported as done.\n"
             "Your final message is the report the project-owner accepts or rejects; also append it under `## Report` "
             "in the task file. Use exactly this structure, keep each section short, write `none` where empty:\n"
             + REPORT_TEMPLATE

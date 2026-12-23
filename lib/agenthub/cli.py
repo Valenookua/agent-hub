@@ -18,6 +18,7 @@ Commands:
   agent reply <id> "message"       continue a finished/blocked job in the same agent session (keeps its context)
   agent jobs [--project P]         list jobs
   agent cancel <id>                cancel a queued or running job
+  agent check <orchestrator-id>    pipeline rules the server checks on the result (reviews, size budget)
 Only the Python standard library is used.
 """
 import argparse
@@ -405,6 +406,15 @@ def cmd_usage(a):
     print(json.dumps(s, indent=2) if a.json else usage_text(s))
 
 
+def cmd_check(a):
+    d = find_job(a.id)
+    if not d:
+        sys.exit(f"no such job: {a.id}")
+    problems = pipeline_problems(d.parent.name, a.id)
+    print("\n".join(f"pipeline rule: {p}" for p in problems) or "no pipeline-rule problems")
+    sys.exit(1 if problems else 0)
+
+
 def cmd_stats(a):
     projects = [a.project] if a.project else [c["name"] for c in all_projects()]
     if a.project and not load_project(a.project):
@@ -681,6 +691,9 @@ def main():
     s = sub.add_parser("usage", help="resources a task used: tokens and cost per provider, time per role and model")
     s.add_argument("target", nargs="?", help="orchestrator (or any root) job id, or a task file name")
     s.add_argument("--project"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_usage)
+    s = sub.add_parser("check", help="pipeline rules the server checks when an orchestrator finishes (reviews, size "
+                       "budget); exit 1 if one is broken")
+    s.add_argument("id", help="orchestrator job id"); s.set_defaults(fn=cmd_check)
     s = sub.add_parser("stats", help="role statistics: findings that held up, success rates, rework, cost")
     s.add_argument("--project"); s.add_argument("--days", type=int); s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_stats)

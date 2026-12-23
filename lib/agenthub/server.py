@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import *  # noqa: F401,F403
 from .harness import *  # noqa: F401,F403
@@ -155,11 +155,70 @@ def change_size(w):
     return (n[0], sum(n[1:])) if n else (0, 0)
 
 
+def line_kind(path):
+    """How a changed file counts against a size budget: tests, docs or code."""
+    p = PurePosixPath(path.lower())
+    dirs = set(p.parts[:-1])
+    if dirs & {"test", "tests", "__tests__", "spec", "specs"} or p.name.startswith("test_") \
+            or re.search(r"[._](test|spec)\.\w+$", p.name):
+        return "tests"
+    return "docs" if p.suffix in (".md", ".rst", ".adoc") or dirs & {"doc", "docs"} else "code"
+
+
+def branch_lines(repo, branch):
+    """Added + deleted lines of a whole branch since it left the base branch (local main, else master, else the
+    remote's default; diff from their merge-base), per kind (code, tests, docs), or None if unknown."""
+    ref = next((b for b in ("refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD")
+                if git(repo, "rev-parse", "--verify", "--quiet", b).returncode == 0), None)
+    base = ref and git(repo, "merge-base", ref, branch).stdout.strip()
+    if not base:
+        return None
+    r = git(repo, "diff", "--numstat", base, branch)
+    if r.returncode != 0:
+        return None
+    out = {"code": 0, "tests": 0, "docs": 0}
+    for l in r.stdout.splitlines():
+        added, deleted, path = (l.split("\t", 2) + ["", ""])[:3]
+        if added.isdigit() and deleted.isdigit():  # binary files show "-"
+            path = re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", path).split(" => ")[-1].replace("//", "/")  # renames
+            out[line_kind(path)] += int(added) + int(deleted)
+    return out
+
+
+def size_budget(text):
+    """Upper bound in lines from the task file's first `Size:` line ("about 300–500 lines" → 500); None without
+    such a line or without a line count in it."""
+    m = re.search(r"^[*_ \t-]*Size[*_]*:(.*)$", text or "", re.M | re.I)
+    n = m and re.search(r"(\d[\d,]*)(?:\s*(?:[–—-]|to)\s*(\d[\d,]*))?\s*(?:lines?|loc)\b", m.group(1), re.I)
+    return int((n.group(2) or n.group(1)).replace(",", "")) if n else None
+
+
+def task_size_budget(project, root):
+    """The size budget of the task file the root job was given, or None."""
+    tasks_dir = LOGS / project / "tasks"
+    inputs = (load_job(JOBS / project / root) or {}).get("inputs") or []
+    tf = next((Path(i) for i in inputs if Path(i).parent == tasks_dir), None)
+    return size_budget(read(tf)) if tf else None
+
+
 def pipeline_problems(project, root):
     """Rules every pipeline keeps, checked on the jobs that ran: work on a branch that no reviewer from another
-    model family checked afterwards."""
+    model family checked afterwards, and an implementer branch over the task's size budget."""
     jobs = [j for _, j in task_jobs(project, root=root) if j.get("id") != root]
     out = []
+    budget = task_size_budget(project, root)
+    if budget:
+        # every implementer branch of the task, measured whole (not per writer job): no job order or run times
+        branches = {w["branch"]: w["repo"] for w in jobs if w.get("role") == "implementer" and w.get("branch")
+                    and w.get("repo")}
+        limit = int(budget * SIZE_BUDGET_FACTOR)
+        for branch, repo in branches.items():
+            n = branch_lines(repo, branch)
+            if n and n["code"] > limit:
+                out.append(f"branch {branch} is over the size budget: {n['code']} changed lines of code since the base "
+                           f"branch (added + deleted; tests {n['tests']} and docs {n['docs']} not counted) > {limit} "
+                           f"= {SIZE_BUDGET_FACTOR} × {budget} from the task file's `Size:` line; escalate to the "
+                           "project-owner before reporting")
     for w in jobs:
         if w.get("role") not in ("implementer", "researcher") or (w.get("route") or {}).get("slot", "main") != "main":
             continue

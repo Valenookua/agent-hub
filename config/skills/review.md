@@ -19,6 +19,7 @@ Without a focus, cover all three.
 2. Read the diff, then the surrounding code needed to judge it.
 3. Run the relevant tests and checks.
 4. For every candidate finding, build a concrete failure scenario (input → wrong result). Drop findings you cannot make concrete.
+5. Mark a finding in code that the plan does not contain `[out-of-plan]` after its severity. Exotic filesystem / environment states (a directory where a file is expected, metadata errors, hand-edited state files) are minor unless the brief says otherwise.
 
 ## Output
 ```markdown
@@ -28,6 +29,7 @@ Without a focus, cover all three.
 ### Findings
 - [F1] major `path:line` — what is wrong. Scenario: ... Suggested fix: ...
 - [F2] minor `path:line` — ...
+- [F3] major [out-of-plan] `path:line` — ...
 
 One finding per line, numbered `[F1]`, `[F2]`, … in this run, severity `blocker`, `major`, `minor` or `nit` right after the number. The agent server counts them for role statistics; the orchestrator records what became of each.
 ### Checks run
