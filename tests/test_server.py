@@ -1008,6 +1008,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.h.job(third)["model"], "grok-4.7")
         rows = json.loads(self.h.agent("stats", "--json").stdout)
         self.assertTrue(any(x["role"] == "reviewer.second" and "mai-code-2" in x["model"] for x in rows))
+        usage = json.loads(self.h.agent("usage", second, "--json").stdout)["by_role"]
+        self.assertEqual([x["role"] for x in usage], ["reviewer.second"])  # agent usage, its block and the UI agree
         self.h.harness_down("opencode")  # forced: no fallback to the slot's next candidate
         fourth = rv("opencode", "kimi-k3.1-pro", "third").stdout.strip()
         self.h.wait(fourth)

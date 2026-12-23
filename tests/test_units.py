@@ -349,7 +349,7 @@ class Units(unittest.TestCase):
         self.assertIn("| agy | google | gemini-4-neon (gemini-4-neon-high) | 1 |", text)
         self.assertIn("| claude-code | anthropic | claude-haiku-4.5 (claude-haiku-4-5-20251001) | 1 | 25s |", text)
         self.assertIn(usage.TIME_SPLIT_NOTE, text)
-        self.assertIn("| reviewer | opencode/mai-code-2 | 2 | 1m40s |", text)
+        self.assertIn("| reviewer.second | opencode/mai-code-2 | 2 | 1m40s |", text)  # its slot, as in agent stats
 
     def test_costs_show_the_four_decimals_they_add_up_in(self):
         from unittest import mock

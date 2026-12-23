@@ -167,8 +167,7 @@ def collect(projects, days=None):
                 jobs[f.parent.name] = (f.parent, j)
         for jid, (d, j) in jobs.items():
             status = read(d / "status").strip()
-            slot = (j.get("route") or {}).get("slot", "main")
-            role = j.get("role") + ("" if slot == "main" else f".{slot}")
+            role = role_label(j)
             job_key = job_model_key(j)
             row = new_row(rows, role, job_key)
             row["jobs"] += 1

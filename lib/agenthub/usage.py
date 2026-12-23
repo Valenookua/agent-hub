@@ -288,6 +288,12 @@ def by_model_order(rows):
     return sorted(rows, key=lambda m: (m["harness"], -m["cost_usd"], -m["seconds"], m["model"]))
 
 
+def role_label(job):
+    """The role a job reports under in usage and stats: role, or role.slot for any slot but main."""
+    slot = (job.get("route") or {}).get("slot", "main")
+    return job.get("role") + ("" if slot == "main" else f".{slot}")
+
+
 def summarize(pairs):
     by_h, by_m, by_role, t0, t1, n, split = {}, {}, {}, None, None, 0, False
     for d, job in pairs:
@@ -306,7 +312,7 @@ def summarize(pairs):
             split |= len(parts) > 1
             for key, p in parts:  # the same attribution as agent stats: per model, then per role and model
                 add_part(by_m.setdefault(key, model_row(key)), p)
-                rk = (job.get("role"), model_label(key))
+                rk = (role_label(job), model_label(key))  # the same role.slot label as agent stats
                 b = by_role.setdefault(rk, {"role": rk[0], "model": rk[1], "runs": 0, "seconds": 0,
                                             "tokens": 0, "running": False})
                 b["runs"] += 1; b["seconds"] += p["seconds"]
