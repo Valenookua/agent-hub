@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -162,6 +163,306 @@ class Units(unittest.TestCase):
         self.assertEqual((rows["claude-code/c"]["tokens"], rows["claude-code/c"]["jobs"]), (100, 0))
         self.assertEqual((rows["agy/g"]["tokens"], rows["agy/g"]["jobs"]), (7, 1))
 
+    def test_runs_record_the_models_the_harness_reported(self):
+        ev = lambda *es: "\n".join(json.dumps(e) for e in es)
+        agy = usage.run_usage("agy", ev({"event": "init", "init": {"model": "gemini-4-neon-high"}},
+                                        {"event": "result", "result": {"usage": {"input_tokens": 20, "output_tokens": 3,
+                                                                                 "cache_read_tokens": 500}}}))
+        self.assertEqual(agy["models"], [{"model": "gemini-4-neon-high", "input": 20, "cached": 500, "output": 3,
+                                          "cost_usd": 0.0}])
+        step = lambda cost, **k: {"type": "step_finish", "part": {"type": "step-finish", "cost": cost, **k, "tokens": {
+            "input": 10, "output": 2, "reasoning": 1, "cache": {"read": 100}}}}
+        oc = usage.run_usage("opencode", ev(step(0.1, modelID="grok-4.7", providerID="github-copilot"),
+                                            step(0.2, modelID="x-ai/grok-4.7", providerID="openrouter"), step(0.3)))
+        self.assertEqual(((oc["input"], oc["cost_usd"]),
+                          [(m["model"], m.get("provider"), m["output"], m["cost_usd"]) for m in oc["models"]]),
+                         ((30, 0.6), [("grok-4.7", "github-copilot", 3, 0.1), ("x-ai/grok-4.7", "openrouter", 3, 0.2),
+                                      (None, None, 3, 0.3)]))
+        cc = usage.run_usage("claude-code", ev({"type": "result", "total_cost_usd": 1.02, "usage": {
+            "input_tokens": 10, "cache_creation_input_tokens": 990, "cache_read_input_tokens": 9000, "output_tokens": 400},
+            "modelUsage": {"claude-opus-5-5": {"inputTokens": 9, "cacheCreationInputTokens": 891, "cacheReadInputTokens": 9000,
+                                               "outputTokens": 300, "costUSD": 1.0},
+                           "claude-haiku-4-5-20251001": {"inputTokens": 1, "cacheCreationInputTokens": 99,
+                                                         "outputTokens": 100, "costUSD": 0.02}}}))
+        self.assertEqual([(m["model"], m["input"], m["output"]) for m in cc["models"]],
+                         [("claude-opus-5-5", 900, 300), ("claude-haiku-4-5-20251001", 100, 100)])
+        self.assertNotIn("models", usage.run_usage("codex", ev({"type": "turn.completed", "usage": {"input_tokens": 5}})))
+        self.assertNotIn("models", usage.run_usage("opencode", ev(step(0.1))))  # no step named a model
+
+    def test_a_run_split_over_models_keeps_its_totals(self):
+        r = {"harness": "claude-code", "model": "claude-opus-5-5", "seconds": 101, "input": 1000, "cached": 9000,
+             "output": 400, "cost_usd": 1.0201, "models": [
+                 {"model": "claude-opus-5-5", "input": 900, "cached": 9000, "output": 300, "cost_usd": 1.0},
+                 {"model": "claude-haiku-4-5-20251001", "input": 100, "cached": 0, "output": 100, "cost_usd": 0.02},
+                 {"model": "claude-opus-5-5#high", "input": 0, "cached": 0, "output": 0, "cost_usd": 0.0}]}
+        parts = dict(usage.run_parts(r))
+        opus, haiku = parts[("claude-code", "anthropic", "claude-opus-5.5")], parts[("claude-code", "anthropic", "claude-haiku-4.5")]
+        self.assertEqual(len(parts), 2)  # effort variants of one model are one part
+        self.assertEqual((opus["seconds"], haiku["seconds"]), (76, 25))  # by output tokens, adding up to 101
+        self.assertEqual((opus["input"], opus["output"], haiku["cached"]), (900, 300, 0))
+        self.assertEqual(round(opus["cost_usd"] + haiku["cost_usd"], 4), 1.0201)
+        self.assertEqual(opus["ids"], ["claude-opus-5-5", "claude-opus-5-5#high"])
+        # older records: no models, or not even a model — the run's, else the job's routed model
+        self.assertEqual([k for k, _ in usage.run_parts({"harness": "codex", "seconds": 3}, {"model": "gpt-6-luna"})],
+                         [("codex", "openai", "gpt-6-luna")])
+
+    def test_resumed_claude_run_counts_current_usage_and_cost(self):
+        current = {"claude-sonnet-5-5": {"inputTokens": 2, "outputTokens": 10, "costUSD": 0.03}}
+        event = {"type": "result", "subtype": "success", "result": "done", "total_cost_usd": 0.23,
+                 "usage": {"input_tokens": 2, "output_tokens": 10},
+                 "modelUsage": {**current, "claude-opus-5-5": {"inputTokens": 3, "outputTokens": 100, "costUSD": 0.2}},
+                 "model_usage_since_last_result": current}
+        raw = json.dumps(event)
+        measured = usage.run_usage("claude-code", raw)
+        self.assertEqual((measured["input"], measured["output"], measured["cost_usd"]), (2, 10, 0.03))
+        self.assertEqual([(m["model"], m["cost_usd"]) for m in measured["models"]], [("claude-sonnet-5-5", 0.03)])
+        self.assertEqual(live.readable(event), [("info", "result: success, $0.0300")])
+        (self.d / "stdout.log").write_text(raw)
+        (self.d / "cost").write_text("0.2000")
+        self.assertIsNone(server.collect_result({"d": self.d, "job": {"harness": "claude-code"}}))
+        self.assertEqual((self.d / "cost").read_text(), "0.2300")
+        self.assertEqual(usage.run_usage("claude-code", json.dumps({**event, "model_usage_since_last_result": {}}))["cost_usd"], 0)
+
+    def test_subcent_model_costs_preserve_the_total_without_negative_rows(self):
+        raw = "\n".join(json.dumps({"type": "step_finish",
+                                   "part": {"type": "step-finish", "modelID": f"m-{i}", "cost": 0.000052}})
+                        for i in range(4))
+        r = usage.run_usage("opencode", raw)
+        parts = [p["cost_usd"] for _, p in usage.run_parts({**r, "harness": "opencode"})]
+        self.assertEqual(r["cost_usd"], 0.0002)
+        self.assertEqual(sorted(parts), [0, 0, 0.0001, 0.0001])
+
+    def test_opencode_fallback_keeps_the_run_provider_and_preserves_each_step_cost(self):
+        from unittest import mock
+
+        def event(i, cost, **model):
+            return json.dumps({"type": "step_finish", "timestamp": 1766435400000 + i, "sessionID": "ses_test",
+                               "part": {"id": f"prt_{i}", "messageID": f"msg_{i}", "sessionID": "ses_test",
+                                        "type": "step-finish", "reason": "stop", "cost": cost,
+                                        "tokens": {"input": 100, "output": 8, "reasoning": 2,
+                                                   "cache": {"read": 500, "write": 0}}, **model}})
+
+        job = {"harness": "opencode", "model": "grok-4.7"}
+        (self.d / "stdout.log").write_text(event(1, 0.12))
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "github-copilot"}):
+            recorded = usage.run_record(self.d, job, "done")
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "openrouter"}):
+            [(key, part)] = usage.run_parts(recorded)
+            self.assertEqual((key, part["cost_usd"], part["output"]), (("opencode", "github-copilot", "grok-4.7"), 0.12, 10))
+
+            (self.d / "stdout.log").write_text("\n".join([event(1, 0.12), event(2, 0.18, modelID="mai-code-2"),
+                                                          event(3, 0.24, modelID="grok-4.7", providerID="openrouter")]))
+            recorded = usage.run_record(self.d, {**job, "model": "github-copilot/grok-4.7"}, "done")
+            parts = {key[1:]: p["cost_usd"] for key, p in usage.run_parts(recorded)}
+            self.assertEqual(parts, {("github-copilot", "grok-4.7"): 0.12, ("github-copilot", "mai-code-2"): 0.18,
+                                     ("openrouter", "grok-4.7"): 0.24})
+            self.assertEqual(round(sum(parts.values()), 4), recorded["cost_usd"])
+
+    def test_an_opencode_model_id_is_never_read_as_its_provider(self):
+        from unittest import mock
+
+        step = lambda cost, **k: json.dumps({"type": "step_finish", "part": {
+            "type": "step-finish", "cost": cost, **k, "tokens": {"input": 10, "output": 4}}})
+        (self.d / "stdout.log").write_text("\n".join([step(0.1, modelID="x-ai/grok-4.7"),
+                                                      step(0.2, modelID="x-ai/grok-4.7", providerID="openrouter"),
+                                                      step(0.3, modelID="grok-4.7", providerID="OpenRouter")]))
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "github-copilot"}):
+            recorded = usage.run_record(self.d, {"harness": "opencode", "model": "openrouter/x-ai/grok-4.7"}, "done")
+            parts = usage.run_parts(recorded)
+            # one model on one provider: OpenRouter's x-ai/grok-4.7, with or without providerID — never provider x-ai
+            self.assertEqual([(k, p["cost_usd"], p["output"], p["ids"]) for k, p in parts],
+                             [(("opencode", "openrouter", "grok-4.7"), 0.6, 12, ["x-ai/grok-4.7", "grok-4.7"])])
+            other = usage.run_parts({**recorded, "models": [{"model": "x-ai/grok-4.7", "provider": "github-copilot",
+                                                             "output": 1}]})
+            self.assertEqual([k for k, _ in other], [("opencode", "github-copilot", "grok-4.7")])
+            unnamed = usage.run_parts({**recorded, "models": [{"model": "x-ai/grok-4.7", "output": 1}]})
+            self.assertEqual([k for k, _ in unnamed], [("opencode", "openrouter", "grok-4.7")])  # no provider field
+            self.assertIsNone(recorded["models"][0]["provider"])
+
+    def _per_model_task(self, P):
+        """One task: two models through opencode, Neon through agy and through opencode, a claude-code run that used
+        two models, a run record without its model and a job from before accounting."""
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "t.md").write_text("# t\n")
+        run = lambda h, m, s, i, c, o, cost=0.0, **k: {
+            "turn": 1, "harness": h, "model": m, "started": "2026-12-22T10:00:00", "finished": "2026-12-22T10:10:00",
+            "seconds": s, "status": "done", "input": i, "cached": c, "output": o, "cost_usd": cost, **k}
+        job = lambda i, role, h, m, runs, **k: self._job_dir(P, i, {
+            "id": i, "project": P, "role": role, "harness": h, "model": m, "created": "2026-12-22T10:00:00",
+            "started": "2026-12-22T10:00:00", "turn": len(runs) or 1, "runs": runs, **k}, "done")
+        job("o", "orchestrator", "codex", "gpt-6.3-astra", [run("codex", "gpt-6.3-astra", 30, 100, 1000, 5)],
+            inputs=[str(tasks / "t.md")])
+        job("r1", "reviewer", "opencode", "grok-4.7", [run("opencode", "grok-4.7", 100, 1000, 5000, 200, 0.5)],
+            parent="o")
+        mai2 = run("opencode", None, 40, 200, 0, 20, 0.1, turn=2)
+        del mai2["model"]  # a record without its model
+        job("r2", "reviewer", "opencode", "mai-code-2", [run("opencode", "mai-code-2", 60, 500, 1000, 100, 0.25), mai2],
+            parent="o", route={"slot": "second"})
+        job("e1", "explorer", "agy", "gemini-4-neon-high", [run("agy", "gemini-4-neon-high", 50, 2000, 50000, 300, models=[
+            {"model": "gemini-4-neon-high", "input": 2000, "cached": 50000, "output": 300, "cost_usd": 0.0}])], parent="o")
+        job("e2", "explorer", "opencode", "gemini-4-neon", [run("opencode", "gemini-4-neon", 20, 300, 3000, 30, 0.05)],
+            parent="o")
+        job("i1", "implementer", "claude-code", "claude-opus-5-5", [run("claude-code", "claude-opus-5-5", 101, 1000, 9000,
+            400, 1.02, models=[{"model": "claude-opus-5-5", "input": 900, "cached": 9000, "output": 300, "cost_usd": 1.0},
+                               {"model": "claude-haiku-4-5-20251001", "input": 100, "cached": 0, "output": 100,
+                                "cost_usd": 0.02}])], parent="o", branch="feat/x")
+        job("old", "explorer", "codex", "gpt-6-luna", [], parent="o", finished="2026-12-22T10:01:40")
+        return tasks / "t.md"
+
+    def test_usage_per_model_adds_up_to_each_provider(self):
+        from unittest import mock
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            self._per_model_task("pm")
+            s = usage.summarize(usage.task_jobs("pm", root="o"))
+            text = usage.usage_text(s)
+        rows = {m["label"]: m for m in s["by_model"]}
+        prov = {p["harness"]: p for p in s["by_provider"]}
+        # two models through opencode: two rows with their own time and cost, adding up to the provider
+        grok, mai = rows["opencode/grok-4.7"], rows["opencode/mai-code-2"]
+        self.assertEqual((grok["seconds"], grok["billed_usd"], mai["seconds"], mai["billed_usd"], mai["runs"]),
+                         (100, 0.5, 100, 0.35, 2))
+        for h, p in prov.items():
+            mine = [m for m in s["by_model"] if m["harness"] == h]
+            self.assertEqual((sum(m["seconds"] for m in mine), round(sum(m["cost_usd"] for m in mine), 4),
+                              sum(m["tokens"] for m in mine)),
+                             (p["seconds"], p["cost_usd"], p["input"] + p["cached"] + p["output"]), h)
+        # the same model through two harnesses: two rows
+        self.assertEqual((rows["agy/gemini-4-neon"]["seconds"], rows["agy/gemini-4-neon"]["ids"],
+                          rows["opencode/gemini-4-neon"]["seconds"]), (50, ["gemini-4-neon-high"], 20))
+        self.assertEqual((rows["agy/gemini-4-neon"]["provider"], rows["opencode/gemini-4-neon"]["provider"]),
+                         ("google", "github-copilot"))
+        # a claude-code run that used two models; an old job counts to its routed model
+        self.assertEqual((rows["claude-code/claude-opus-5.5"]["seconds"], rows["claude-code/claude-haiku-4.5"]["plan_usd"]),
+                         (76, 0.02))
+        self.assertEqual(rows["codex/gpt-6-luna"]["seconds"], 100)
+        t = s["totals"]
+        self.assertEqual((sum(m["seconds"] for m in s["by_model"]), sum(m["tokens"] for m in s["by_model"]),
+                          round(sum(m["billed_usd"] for m in s["by_model"]), 4),
+                          round(sum(m["plan_usd"] for m in s["by_model"]), 4)),
+                         (t["agent_seconds"], t["tokens"], t["billed_usd"], t["plan_usd"]))
+        self.assertEqual((t["billed_usd"], t["plan_usd"]), (0.9, 1.02))
+        self.assertIn("| opencode | github-copilot | grok-4.7 | 1 | 1m40s | 6K | $0.5000 | — |", text)
+        self.assertIn("billed $0.9000, plan-covered ≈$1.0200", text)
+        self.assertIn("| $0.9000 (billed) |", text)
+        self.assertIn("| agy | google | gemini-4-neon (gemini-4-neon-high) | 1 |", text)
+        self.assertIn("| claude-code | anthropic | claude-haiku-4.5 (claude-haiku-4-5-20251001) | 1 | 25s |", text)
+        self.assertIn(usage.TIME_SPLIT_NOTE, text)
+        self.assertIn("| reviewer.second | opencode/mai-code-2 | 2 | 1m40s |", text)  # its slot, as in agent stats
+
+    def test_costs_show_the_four_decimals_they_add_up_in(self):
+        from unittest import mock
+        P = "cents"
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        run = lambda m, cost: {"turn": 1, "harness": "opencode", "model": m, "started": "2026-12-22T10:00:00",
+                               "finished": "2026-12-22T10:00:10", "seconds": 10, "status": "done", "input": 1,
+                               "cached": 0, "output": 1, "cost_usd": cost}
+        for i, m, cost, k in (("o", "grok-4.7", 0.006, {"inputs": [str(tasks / "t.md")]}),
+                              ("a", "mai-code-2", 0.006, {"parent": "o"}), ("b", "kimi-k3.1-pro", 0.125, {"parent": "o"})):
+            self._job_dir(P, i, {"id": i, "project": P, "role": "explorer", "harness": "opencode", "model": m,
+                                 "started": "2026-12-22T10:00:00", "turn": 1, "runs": [run(m, cost)], **k}, "done")
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            text = usage.usage_text(usage.summarize(usage.task_jobs(P, root="o")))
+            stats_md = stats.stats_text(stats.collect([P]), P)
+        # rows of $0.0060 and $0.0060 add up to $0.0120 as printed (at 2 decimals: $0.01 + $0.01 = $0.01), and the
+        # half cent of $0.1250 is not rounded differently by Python and JS (toFixed)
+        for cost in ("| $0.0060 | — |", "| $0.1250 | — |"):
+            self.assertIn(cost, text)
+        self.assertIn("billed $0.1370", text)
+        self.assertIn("| $0.1370 (billed) |", text)
+        self.assertIn("| 10s | 2 | $0.0060 |", stats_md)
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        self.assertNotRegex(ui, r"_usd\b[^;,]{0,8}\.toFixed\([0-35-9]\)")  # every cost goes through usd()
+        self.assertIn("function usd(x){return '$'+x.toFixed(4)}", ui)
+
+    def test_stats_account_per_model_as_usage_does(self):
+        from unittest import mock
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            self._per_model_task("ps")
+            s = usage.summarize(usage.task_jobs("ps", root="o"))
+            rows = stats.collect(["ps"])
+            text, per = stats.stats_text(rows, "ps"), stats.per_model(rows)
+        pick = lambda ms: {m["label"]: (m["runs"], m["seconds"], m["tokens"], m["cost_usd"], m["billed_usd"],
+                                        m["plan_usd"], sorted(m["ids"])) for m in ms}
+        self.assertEqual(pick(per), pick(s["by_model"]))
+        self.assertIn("\n".join(usage.model_table(s["by_model"])), text)
+        by = {(r["role"], r["model"]): r for r in rows}
+        self.assertEqual((by[("reviewer", "opencode/grok-4.7")]["cost_usd"],
+                          by[("reviewer.second", "opencode/mai-code-2")]["seconds"]), (0.5, 100))
+        haiku = by[("implementer", "claude-code/claude-haiku-4.5")]  # ran inside the Opus job: time, no job
+        self.assertEqual((haiku["jobs"], haiku["seconds"], by[("implementer", "claude-code/claude-opus-5.5")]["jobs"]),
+                         (0, 25, 1))
+        self.assertNotIn("## Per model", stats.stats_text(rows, "ps", models=False))
+
+    def test_usage_stats_orchestrator_block_and_ui_agree_on_one_task(self):
+        from unittest import mock
+        P, repo = "pu", TMP / "pu-repo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo)})
+
+        def printed(fn, **a):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fn(argparse.Namespace(**a))
+            return out.getvalue()
+        with mock.patch.object(usage, "METERED", {"opencode"}), \
+                mock.patch.object(usage, "OPENCODE", {"default_provider": "github-copilot"}):
+            tf = self._per_model_task(P)
+            cli_usage = json.loads(printed(cli.cmd_usage, target=tf.name, project=P, json=True))
+            cli_stats = printed(cli.cmd_stats, project=P, days=None, json=False)
+            block = usage.usage_text(usage.summarize(usage.task_jobs(P, root="o")))  # what reap() appends
+            H = web.make_ui_handler(8765)
+            got = {u: self._http_get(H, u) for u in (f"/api/task?project={P}&name={tf.name}", f"/api/stats?project={P}",
+                                                     "/api/jobs")}
+        self.assertEqual([c for c, _, _ in got.values()], [200, 200, 200])  # old records render too
+        ui_task, ui_stats = (json.loads(got[u][2]) for u in list(got)[:2])
+        pick = lambda ms: [(m["label"], m["runs"], m["seconds"], m["tokens"], m["cost_usd"], m["billed_usd"],
+                            m["plan_usd"], sorted(m["ids"])) for m in ms]
+        self.assertEqual(len(cli_usage["by_model"]), 8)
+        self.assertEqual(pick(ui_task["usage"]["by_model"]), pick(cli_usage["by_model"]))
+        self.assertEqual(pick(ui_stats["models"]), pick(cli_usage["by_model"]))
+        self.assertEqual(ui_task["usage"]["totals"], cli_usage["totals"])
+        table = "\n".join(usage.model_table(cli_usage["by_model"]))
+        for name, text in (("orchestrator block", block), ("ui resources", ui_task["usage_md"]), ("agent stats", cli_stats)):
+            self.assertIn(table, text, name)
+        self.assertNotIn("## Per model", ui_stats["md"])  # the UI draws it as its own collapsible table
+        # the browser renders those rows with the digits of the CLI table: time, tokens and costs
+        cells = lambda m: [fmt(m[k]) if m[k] else "—" for k, fmt in (("billed_usd", usage.fmt_usd),
+                                                                    ("plan_usd", lambda x: usage.fmt_usd(x, True)))]
+        rows = [[usage.fmt_secs(m["seconds"]), usage.fmt_tokens(m["tokens"]), *cells(m)] for m in cli_usage["by_model"]]
+        self.assertEqual([r.split(" | ")[4:8] for r in table.split("\n")[2:]], [[*r[:3], r[3] + " |"] for r in rows])
+        self.assertEqual(self._ui_render(
+            "out=d.rows.map(m=>[cliSecs(m.seconds),cliTok(m.tokens),m.billed_usd?usd(m.billed_usd):'—',"
+            "m.plan_usd?'≈'+usd(m.plan_usd):'—'])", rows=ui_task["usage"]["by_model"]), rows)
+
+    def _ui_render(self, expr, **data):
+        """Evaluate expr (setting `out`) with the UI's number formatters under node, on data `d`; skips without node."""
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
+        p = subprocess.run(["node", "-e", js + "\nconst d=JSON.parse(require('fs').readFileSync(0,'utf8'));let out;"
+                            + expr + ";process.stdout.write(JSON.stringify(out))"],
+                           input=json.dumps(data), capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_the_ui_prints_usage_numbers_as_the_cli_does(self):
+        n = [0, 7, 999, 1000, 1499, 1500, 2500, 3500, 999499, 999500, 999999, 1000000, 1234567, 1235000, 9995000, 123456789]
+        n += [1124999, 1125000, 1125001, 1375000, 1625000, 1875000]
+        s = [0, 59, 60, 61, 3599, 3661, 86399, 90061]
+        c = [0.0001, 0.006, 0.012, 0.125, 0.9, 1.02, 12.3456, 0.1 + 0.2]
+        got = self._ui_render("out=[d.n.map(cliTok),d.s.map(cliSecs),d.c.map(usd)]", n=n, s=s, c=c)
+        self.assertEqual(got, [[usage.fmt_tokens(x) for x in n], [usage.fmt_secs(x) for x in s], [usage.fmt_usd(x) for x in c]])
+        self.assertEqual((got[0][12], got[1][5]), ("1.23M", "61m01s"))  # not 1.2M and 1h01m
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        views = ui[ui.index("function usageStrip("):ui.index("async function loadTask(")]  # usage strip, model table
+        self.assertNotRegex(views, r"fmtTok\(|hms\(|dur\(|toFixed\(")  # they format only through cliSecs, cliTok, usd
+
     def test_pair_families_hold_whichever_half_is_routed_first(self):
         rules = {"constraints": {"architect.helper": {"other_family_than": "architect.main"},
                                  "reviewer.second": {"other_family_than": "implementer.main"}}}
@@ -305,6 +606,25 @@ class Units(unittest.TestCase):
         self.assertTrue(usage.run_record(self.d, job, "done")["by_preference"])
         self.assertNotIn("by_preference", usage.run_record(self.d, {**job, "route": {}}, "done"))
 
+    def test_stats_count_the_preference_once_on_the_recorded_provider(self):
+        from unittest import mock
+
+        started = "2026-12-23T10:00:00"
+        job = {"id": "j", "role": "implementer", "harness": "opencode", "model": "grok-4.7",
+               "project": "pref-provider", "created": started, "started": started, "turn": 1,
+               "route": {"by_preference": True}}
+        job["runs"] = [{"harness": "opencode", "provider": "github-copilot", "model": job["model"],
+                        "started": started, "turn": 1, "seconds": 10, "output": 8, "cost_usd": 0.12,
+                        "by_preference": True, "models": [{"model": "mai-code-2", "provider": "openrouter", "output": 8,
+                                                              "cost_usd": 0.12}]}]
+        self._job_dir(job["project"], "j", job, "done")
+
+        with mock.patch.dict(usage.OPENCODE, {"default_provider": "openrouter"}):
+            rows = {r["model"]: r for r in stats.collect([job["project"]])}
+        self.assertEqual({m: (r["jobs"], r["by_preference"], r["seconds"], r["cost_usd"]) for m, r in rows.items()},
+                         {"opencode/github-copilot/grok-4.7": (1, 1, 0, 0.0),
+                          "opencode/mai-code-2": (0, 0, 10, 0.12)})
+
     def test_by_preference_tracks_changes_to_busy_routing(self):
         claude = {"harness": "claude-code", "model": "claude-opus-5-5"}
         gemini = {"harness": "agy", "model": "gemini-4-neon-high"}
@@ -370,6 +690,371 @@ class Units(unittest.TestCase):
         mk("h", role="implementer", parent="o", harness="codex", model="gpt-6.2-sol", route={"slot": "helper"},
            started="2026-12-22T10:09:30", finished="2026-12-22T10:12:00")  # the helper committed after the review
         self.assertIn("has no successful review after its last turn", " ".join(server.pipeline_problems(P, "o")))
+
+    def test_one_model_through_two_harnesses_is_one_model(self):
+        c = routing.canonical_model
+        self.assertEqual({c("gemini-4-neon-high"), c("github-copilot/gemini-4-neon"), c("gemini-4-neon#high"),
+                          c("gemini-4-neon:xhigh"), c(" Gemini-4-Neon ")}, {"gemini-4-neon"})
+        self.assertEqual(c("gpt-6.2-sol"), c("github-copilot/gpt-6.2-sol#high"))
+        self.assertEqual(c("claude-opus-5-5"), c("github-copilot/claude-opus-5.5"))
+        self.assertEqual((c("claude-haiku-4-5-20251001"), c("gpt-5-2025-08-07"), c("m-thinking-high")),
+                         ("claude-haiku-4.5", "gpt-5", "m"))
+        self.assertNotEqual(c("gpt-6.2-codex-max"), c("gpt-6.2-codex"))  # -max names a model, #max is an effort
+        self.assertEqual(c("gpt-6.2-codex#max"), "gpt-6.2-codex")
+        self.assertNotEqual(c("gemini-4-neon"), c("gemini-4-hydrogen"))
+        self.assertEqual((c("qwen3:8b"), c(None), c("")), ("qwen3:8b", "", ""))
+        self.assertEqual(routing.family("github-copilot/gemini-4-neon#high"), "google")
+
+    def test_reviewer_slots_never_get_the_same_model_through_another_harness(self):
+        P = "canon"
+        rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"},
+                                 "reviewer.third": {"not_same_model_as": ["reviewer.main", "reviewer.second"]}},
+                 "roles": {"reviewer": {"third": [{"harness": "opencode", "model": "gpt-6.2-sol"},
+                                                  {"harness": "opencode", "model": "gemini-4-neon"},
+                                                  {"harness": "opencode", "model": "grok-4.7"}],
+                                        "second": [{"harness": "opencode", "model": "github-copilot/gpt-6.2-sol"},
+                                                   {"harness": "agy", "model": "gemini-4-neon-high"}]}}}
+        base = {"project": P, "role": "reviewer", "parent": "o", "branch": "feat/x"}
+        self._job_dir(P, "r1", {**base, "id": "r1", "harness": "codex", "model": "gpt-6.2-sol",
+                                "route": {"slot": "main"}}, "running")
+        second = {**base, "id": "r2", "harness": "auto", "model": "reviewer.second", "route": {"slot": "second"}}
+        third = {**base, "id": "r3", "harness": "auto", "model": "reviewer.third", "route": {"slot": "third"}}
+        cfg = {"name": P, "repo": str(TMP / "canon-repo")}
+        old = routing.routing
+        routing.routing = lambda: rules
+        try:
+            c, _ = routing.pick_route(second, cfg, [])  # codex Sol is bound: opencode Sol is the same model
+            self.assertEqual((c["harness"], c["model"]), ("agy", "gemini-4-neon-high"))
+            self._job_dir(P, "r2", {**second, "harness": "agy", "model": "gemini-4-neon-high"}, "running")
+            self.assertEqual(routing.route_problems(third, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            self.assertEqual(routing.route_problems(third, {"model": "github-copilot/gemini-4-neon#high"}),
+                             "same model as reviewer.second")
+            c, _ = routing.pick_route(third, cfg, [])
+            self.assertEqual((c["harness"], c["model"]), ("opencode", "grok-4.7"))
+            # the other way round: main falls back after both others are bound
+            main = {**base, "id": "r0", "harness": "auto", "model": "reviewer.main", "route": {"slot": "main"}}
+            self.assertEqual(routing.route_problems(main, {"model": "github-copilot/gemini-4-neon"}),
+                             "same model as reviewer.second")
+        finally:
+            routing.routing = old
+
+    def test_reviewer_rules_count_a_model_once_whatever_harness_ran_it(self):
+        P = "canon2"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00")
+        mk("w", role="implementer", parent="o", harness="claude-code", model="claude-opus-5-5",
+           started="2026-12-22T10:01:00", finished="2026-12-22T10:05:00")
+        rv = lambda i, h, m: mk(i, role="reviewer", parent="o", harness=h, model=m, started="2026-12-22T10:06:00",
+                                finished="2026-12-22T10:09:00")
+        rv("r1", "agy", "gemini-4-hydrogen-xhigh")
+        rv("r2", "opencode", "github-copilot/gemini-4-hydrogen")
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        rv("r3", "codex", "gpt-6.2-sol")
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
+        rv("r4", "opencode", "gpt-6.2-sol")
+        old = server.change_size
+        server.change_size = lambda w: (16, 500)
+        try:  # a large change: four reviewer jobs, but only two models
+            self.assertIn("reviewed by 2 model(s); use review:triple", " ".join(server.pipeline_problems(P, "o")))
+            rv("r5", "opencode", "mai-code-2")
+            self.assertEqual(server.pipeline_problems(P, "o"), [])
+        finally:
+            server.change_size = old
+
+    @staticmethod
+    def _ran(h, m, *models):
+        """Runs of a job routed to h/m whose harness reported these (model, output tokens), the first named one as the
+        model that ran the session (primary_model)."""
+        primary = next((x for x, _ in models if x), None)
+        return [{"turn": 1, "harness": h, "model": m, "seconds": 5, "status": "done", "input": 10, "cached": 0,
+                 "output": sum(o for _, o in models), "cost_usd": 0.0, **({"primary_model": primary} if primary else {}),
+                 "models": [{"model": x, "provider": None, "input": 5, "cached": 0, "output": o, "cost_usd": 0.0}
+                            for x, o in models]}]
+
+    def test_a_reviewer_counts_once_as_the_model_it_reported(self):
+        self.assertEqual(routing.job_model({"harness": "opencode", "model": "mai-code-2",
+                                            "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))}),
+                         "gpt-6.2-sol")
+        opus = self._ran("claude-code", "claude-opus-5-5", ("claude-opus-5-5", 300), ("claude-haiku-4-5-20251001", 100))
+        self.assertEqual(routing.job_model({"harness": "claude-code", "model": "claude-opus-5-5", "runs": opus}),
+                         "claude-opus-5.5")  # the model that did most of the work, not every model it named
+        fell_back = self._ran("opencode", "grok-4.7", ("grok-4.7", 9))  # an earlier attempt on another candidate
+        self.assertEqual(routing.job_model({"harness": "codex", "model": "gpt-6.2-sol", "runs": fell_back}), "gpt-6.2-sol")
+        P = "seen"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00")
+        mk("w", role="implementer", parent="o", harness="agy", model="gemini-4-neon-high",
+           started="2026-12-22T10:01:00", finished="2026-12-22T10:05:00")
+        rv = lambda i, h, m, runs=(): mk(i, role="reviewer", parent="o", harness=h, model=m, runs=list(runs),
+                                         started="2026-12-22T10:06:00", finished="2026-12-22T10:09:00")
+        problems = lambda: " ".join(server.pipeline_problems(P, "o"))
+        rv("r1", "claude-code", "claude-opus-5-5", opus)  # Opus with Haiku inside: one reviewer, one model
+        self.assertIn("was reviewed by 1 model(s) of another family", problems())
+        rv("r2", "opencode", "kimi-k3.1-pro", self._ran("opencode", "kimi-k3.1-pro", ("claude-opus-5-5", 40)))
+        self.assertIn("was reviewed by 1 model(s) of another family", problems())  # routed as Kimi, ran Opus
+        rv("r3", "codex", "gpt-6.2-sol")
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
+        old = server.change_size
+        server.change_size = lambda w: (16, 500)
+        try:  # a large change: three reviewer jobs, two models (Opus twice, Sol)
+            self.assertIn("reviewed by 2 model(s); use review:triple", problems())
+            rv("r4", "opencode", "mai-code-2", self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50)))
+            self.assertIn("reviewed by 2 model(s); use review:triple", problems())  # routed as MAI, ran Sol
+            rv("r5", "opencode", "grok-4.7")  # names no model: counts as routed
+            self.assertEqual(server.pipeline_problems(P, "o"), [])
+        finally:
+            server.change_size = old
+        # the family of a writer that reported another model than its route: Sol no longer counts as foreign
+        jobs.save_job(config.JOBS / P / "w", {"id": "w", "project": P, "branch": "feat/f", "role": "implementer",
+                                              "parent": "o", "harness": "opencode", "model": "grok-4.7",
+                                              "started": "2026-12-22T10:01:00", "finished": "2026-12-22T10:05:00",
+                                              "runs": self._ran("opencode", "grok-4.7", ("gpt-6.3-astra", 70))})
+        self.assertEqual(server.pipeline_problems(P, "o"), [])  # Opus and Grok are foreign to an OpenAI writer
+        (config.JOBS / P / "r5" / "status").write_text("failed")
+        self.assertIn("was reviewed by 1 model(s) of another family than its own (openai)", problems())
+
+    def test_a_job_counts_as_its_latest_successful_run(self):
+        job = {"harness": "opencode", "model": "mai-code-2", "effort": "high"}
+        run = lambda turn, status, *models, **k: {**self._ran("opencode", "mai-code-2", *models)[0], "effort": "high",
+                                                  "turn": turn, "status": status, **k}
+        sol = run(1, "done", ("gpt-6.2-sol", 900))
+        jm = lambda *runs: routing.job_model({**job, "runs": list(runs)})
+        self.assertEqual(jm(sol), "gpt-6.2-sol")
+        # the latest successful run decides, however much an older turn did
+        self.assertEqual(jm(sol, run(2, "done")), "mai-code-2")  # it named no model: the route
+        self.assertEqual(jm(sol, run(2, "done", ("kimi-k3.1-pro", 0))), "kimi-k3.1-pro")  # named, even without tokens
+        self.assertEqual(jm(sol, run(2, "failed", ("grok-4.7", 5)), run(3, "interrupted", ("grok-4.7", 5))), "gpt-6.2-sol")
+        self.assertEqual(jm(run(1, "done", ("gpt-6.2-sol", 2), ("grok-4.7", 900))), "gpt-6.2-sol")  # never token volume
+        unmarked = {k: v for k, v in run(1, "done", ("gpt-6.2-sol", 50)).items() if k != "primary_model"}
+        self.assertEqual(jm(unmarked), "mai-code-2")  # models without a primary one: the route
+        self.assertEqual(jm(run(1, "done", ("grok-4.7", 200), effort="medium")), "mai-code-2")  # an earlier candidate
+        self.assertEqual(jm(), "mai-code-2")
+        # the pipeline: a re-review after the final write counts as what that turn ran, not as the longer first turn
+        P = "latest"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", "parent": "o", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00", parent=None)
+        mk("w", role="implementer", harness="claude-code", model="claude-opus-5-5", started="2026-12-22T10:01:00",
+           finished="2026-12-22T10:20:00")
+        rv = lambda i, h, m, runs, **k: mk(i, role="reviewer", harness=h, model=m, runs=runs, started="2026-12-22T10:21:00",
+                                           finished="2026-12-22T10:25:00", **k)
+        reviewer = rv("a", "opencode", "mai-code-2", [sol], effort="high", turn=2)
+        r = jobs.load_job(reviewer)
+        rv("b", "opencode", "mai-code-2", [run(1, "done")], effort="high")
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        stale = run(2, "done", ("gpt-6.2-sol", 900), started="2026-12-22T10:10:00")
+        jobs.save_job(reviewer, {**r, "runs": [sol, stale]})
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        current = run(2, "done", ("mai-code-2", 30), started="2026-12-22T10:21:00")
+        jobs.save_job(reviewer, {**r, "runs": [sol, current]})
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        rv("c", "codex", "gpt-6.2-sol", [])
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
+
+    def test_routing_avoids_the_model_a_sibling_reported(self):
+        P = "seenr"
+        rules = {"constraints": {"reviewer.main": {"other_family_than": "implementer.main"},
+                                 "reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        base = {"project": P, "parent": "o", "branch": "feat/x"}
+        self._job_dir(P, "w", {**base, "id": "w", "role": "implementer", "harness": "opencode", "model": "grok-4.7",
+                               "runs": self._ran("opencode", "grok-4.7", ("claude-opus-5-5", 90))}, "done")
+        self._job_dir(P, "r1", {**base, "id": "r1", "role": "reviewer", "harness": "opencode", "model": "mai-code-2",
+                                "route": {"slot": "main"}, "turn": 2,
+                                "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))}, "running")
+        main = {**base, "id": "r0", "role": "reviewer", "harness": "auto", "model": "reviewer.main", "route": {"slot": "main"}}
+        second = {**base, "id": "r2", "role": "reviewer", "harness": "auto", "model": "reviewer.second",
+                  "route": {"slot": "second"}}
+        old = routing.routing
+        routing.routing = lambda: rules
+        try:
+            self.assertEqual(routing.route_problems(main, {"model": "claude-sonnet-5-5"}),
+                             "same model family as implementer.main")  # the writer ran Opus, not Grok
+            self.assertIsNone(routing.route_problems(main, {"model": "grok-4.7"}))
+            self.assertEqual(routing.route_problems(second, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            # main runs its turn 2 on its route, or waits to: MAI is held too, whatever turn 1 ran
+            for status in ("running", "queued", "interrupted"):
+                (config.JOBS / P / "r1" / "status").write_text(status)
+                self.assertEqual(routing.route_problems(second, {"model": "mai-code-2"}), "same model as reviewer.main")
+            sibling = config.JOBS / P / "r1"
+            finished = json.loads((sibling / "job.json").read_text())
+            finished["runs"].append({**finished["runs"][0], "turn": 2})
+            jobs.save_job(sibling, finished)
+            (sibling / "status").write_text("done")  # finished without a session: only what it ran
+            self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}))
+            self.assertEqual(routing.route_problems(second, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            # with its session `agent reply` can resume it on MAI: held while it is done, blocked, failed or timed out
+            jobs.save_job(sibling, {**finished, "session": "ses_1"})
+            for status in ("done", "blocked", "failed", "timeout"):
+                (sibling / "status").write_text(status)
+                self.assertEqual(routing.route_problems(second, {"model": "mai-code-2"}), "same model as reviewer.main",
+                                 status)
+            for status in ("cancelled", "rejected"):  # a reply never continues these
+                (sibling / "status").write_text(status)
+                self.assertIsNone(routing.route_problems(second, {"model": "mai-code-2"}), status)
+        finally:
+            routing.routing = old
+
+    def test_a_helper_model_never_becomes_the_reviewer(self):
+        ev = lambda *es: "\n".join(json.dumps(e) for e in es)
+        cc = usage.run_usage("claude-code", ev(
+            {"type": "system", "subtype": "init", "session_id": "s", "model": "claude-opus-5-5"},
+            {"type": "result", "total_cost_usd": 0.5, "usage": {"input_tokens": 10, "output_tokens": 1000},
+             "modelUsage": {"claude-opus-5-5": {"inputTokens": 5, "outputTokens": 100, "costUSD": 0.4},
+                            "claude-haiku-4-5-20251001": {"inputTokens": 5, "outputTokens": 900, "costUSD": 0.1}}}))
+        self.assertEqual(cc["primary_model"], "claude-opus-5-5")
+        self.assertEqual({m["model"]: (m["output"], m["cost_usd"]) for m in cc["models"]},  # its usage is kept
+                         {"claude-opus-5-5": (100, 0.4), "claude-haiku-4-5-20251001": (900, 0.1)})
+        step = lambda sid, mid: {"type": "step_finish", "sessionID": sid, "part": {
+            "type": "step-finish", "sessionID": sid, "messageID": f"msg_{sid}", "modelID": mid, "tokens": {"output": 9}}}
+        text = lambda sid: {"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": f"msg_{sid}"}}
+        oc = usage.run_usage("opencode", ev({"type": "step_start", "sessionID": "ses_main", "part": {"type": "step-start"}},
+                                            text("ses_child"), step("ses_child", "grok-4.7"),
+                                            text("ses_main"), step("ses_main", "gpt-6.2-sol")))
+        self.assertEqual(oc["primary_model"], "gpt-6.2-sol")  # its own session, not a helper session that spoke first
+        self.assertNotIn("primary_model", usage.run_usage("codex", ev({"type": "turn.completed", "usage": {}})))
+        # a Gemini writer reviewed by Opus (with a busier Haiku helper) and by Opus again through opencode: one model
+        P = "helper"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", "parent": "o", "turn": 1,
+                                                 "started": "2026-12-22T10:06:00", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", parent=None)
+        mk("w", role="implementer", harness="agy", model="gemini-4-neon-high", started="2026-12-22T10:01:00",
+           finished="2026-12-22T10:05:00")
+        mk("r1", role="reviewer", harness="claude-code", model="claude-opus-5-5",
+           runs=[{"turn": 1, "harness": "claude-code", "model": "claude-opus-5-5", "status": "done", **cc}])
+        mk("r2", role="reviewer", harness="opencode", model="kimi-k3.1-pro",
+           runs=self._ran("opencode", "kimi-k3.1-pro", ("claude-opus-5-5", 40)))
+        self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
+        mk("r3", role="reviewer", harness="codex", model="gpt-6.2-sol")
+        self.assertEqual(server.pipeline_problems(P, "o"), [])
+
+    def test_an_opencode_model_switch_counts_as_the_model_that_answered(self):
+        """[F9] Kimi sets up, Sol writes the review in the same session: the reviewer is Sol, each step's usage goes to
+        the model of its own event or its message, and a final message that names no model counts as the route."""
+        S = "ses_main"
+        named = lambda m: {"modelID": m} if m else {}
+        text = lambda msg, body, m=None, sid=S: {"type": "text", "sessionID": sid, "part": {
+            "type": "text", "sessionID": sid, "messageID": msg, "text": body, **named(m)}}
+        step = lambda msg, out, m=None: {"type": "step_finish", "sessionID": S, "part": {
+            "type": "step-finish", "sessionID": S, "messageID": msg, "tokens": {"output": out}, **named(m)}}
+        raw = lambda final_model: "\n".join(json.dumps(e) for e in (
+            text("msg_setup", "reading the diff"), step("msg_setup", 900, "kimi-k3.1-pro"),
+            text("msg_final", "Summary: review\n\nSTATUS: done", final_model),
+            {**step("msg_final", 30), "providerID": "openrouter"},
+            text("msg_final", "helper output", "grok-4.7", "ses_child")))
+        (self.d / "stdout.log").write_text(raw("gpt-6.2-sol"))
+        self.assertIsNone(server.collect_result({"d": self.d, "job": {"harness": "opencode", "turn": 1}}))
+        self.assertEqual((self.d / "result.md").read_text(), "Summary: review\n\nSTATUS: done\n")
+        u = usage.run_usage("opencode", raw("gpt-6.2-sol"))
+        self.assertEqual(u["primary_model"], "gpt-6.2-sol")  # its step names no model, its message does
+        self.assertEqual({m["model"]: m["output"] for m in u["models"]}, {"kimi-k3.1-pro": 900, "gpt-6.2-sol": 30})
+        self.assertEqual(u["models"][1]["provider"], "openrouter")
+        run = {"turn": 1, "harness": "opencode", "model": "kimi-k3.1-pro", "status": "done", **u}
+        self.assertEqual(routing.job_model({"harness": "opencode", "model": "kimi-k3.1-pro", "runs": [run]}),
+                         "gpt-6.2-sol")
+        unnamed = usage.run_usage("opencode", raw(None))
+        self.assertNotIn("primary_model", unnamed)  # not the earlier Kimi message: the forced or routed model
+        self.assertEqual(routing.run_model({"model": "mai-code-2", **unnamed}), "mai-code-2")
+        self.assertEqual({m["model"]: m["output"] for m in unnamed["models"]}, {"kimi-k3.1-pro": 900, None: 30})
+        # a resumed turn (--session root): a child event printed first never becomes the session or the answer
+        (self.d / "stdout.log").write_text("\n".join(json.dumps(e) for e in (
+            text("c1", "child chatter", "grok-4.7", "child"), text("r1", "Summary: again", "gpt-6.2-sol", "root"))))
+        job = {"harness": "opencode", "turn": 2, "session": "root"}
+        server.collect_result({"d": self.d, "job": job})
+        self.assertEqual(((self.d / "result.md").read_text(), job["session"]), ("Summary: again\n", "root"))
+        self.assertEqual(usage.run_record(self.d, job, "done")["primary_model"], "gpt-6.2-sol")
+
+    def test_a_forced_slot_job_starts_only_while_its_rules_hold(self):
+        repo = TMP / "forcedrepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "fr", "repo": str(repo), "parallel": 5})
+        base = {"project": "fr", "repo": str(repo), "role": "reviewer", "parent": "o", "turn": 0}
+        self._job_dir("fr", "m", {**base, "id": "m", "harness": "codex", "model": "gpt-6.2-sol",
+                                  "route": {"slot": "main"}}, "done")  # bound after the forced job was accepted
+        f = self._job_dir("fr", "f", {**base, "id": "f", "harness": "opencode", "model": "gpt-6.2-sol",
+                                      "route": {"slot": "second", "forced": True}})
+        started, old = [], (server.start_job, routing.routing)
+        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        routing.routing = lambda: {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        try:
+            server.schedule([], [None])
+            self.assertEqual((started, (f / "status").read_text()), ([], "blocked"))
+            self.assertIn("not started: its route opencode/gpt-6.2-sol breaks a routing rule now (same model as "
+                          "reviewer.main)", (f / "result.md").read_text())
+            self.assertEqual(routing.bound_models(jobs.load_job(f), "blocked"), set())
+        finally:
+            server.start_job, routing.routing = old
+            (f / "status").write_text("blocked")
+
+    def test_a_reply_never_resumes_a_route_another_slot_holds(self):
+        repo = TMP / "replyrepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "rp", "repo": str(repo), "parallel": 5})
+        base = {"project": "rp", "repo": str(repo), "role": "reviewer", "parent": "o", "session": "ses", "turn": 1}
+        # main was routed to MAI and ran Sol; second got MAI (bound before routes of finished jobs were held)
+        m1 = self._job_dir("rp", "m1", {**base, "id": "m1", "harness": "opencode", "model": "mai-code-2",
+                                        "route": {"slot": "main"},
+                                        "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))}, "done")
+        s1 = self._job_dir("rp", "s1", {**base, "id": "s1", "harness": "opencode", "model": "mai-code-2",
+                                        "route": {"slot": "second"}}, "done")
+        (m1 / "result.md").write_text("Summary: review\n\nSTATUS: done\n")
+        (m1 / "pending_reply.json").write_text(json.dumps({"message": "recheck", "inputs": [], "from": "o", "at": "t"}))
+        (m1 / "status").write_text("queued")  # what `agent reply` leaves
+        rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        started, old = [], (server.start_job, routing.routing)
+        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        routing.routing = lambda: rules
+        try:
+            server.schedule([], [None])
+            self.assertEqual((started, (m1 / "status").read_text()), ([], "blocked"))  # no harness ran
+            self.assertIn("breaks a routing rule now (same model as reviewer.second)", (m1 / "result.md").read_text())
+            self.assertTrue((m1 / "pending_reply.json").exists())  # delivered once the conflict is gone
+            jobs.save_job(s1, {**jobs.load_job(s1), "model": "kimi-k3.1-pro"})
+            (m1 / "status").write_text("queued")
+            server.schedule([], [None])
+            self.assertEqual(started, ["m1"])
+        finally:
+            server.start_job, routing.routing = old
+            (m1 / "status").write_text("done")  # the stub never started it: keep it out of later queues
+
+    def test_no_bound_restart_starts_on_a_held_route(self):
+        repo = TMP / "restartrepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "rs", "repo": str(repo), "parallel": 5})
+        base = {"project": "rs", "repo": str(repo), "role": "reviewer", "parent": "o", "harness": "opencode",
+                "model": "mai-code-2", "turn": 1}
+        self._job_dir("rs", "s1", {**base, "id": "s1", "route": {"slot": "second"}, "session": "ses"}, "running")
+        # main was interrupted before its harness printed a session: recovery reruns it on its bound route
+        m1 = self._job_dir("rs", "m1", {**base, "id": "m1", "route": {"slot": "main"}}, "interrupted")
+        server.requeue(m1, jobs.load_job(m1), "server stopped")
+        self.assertEqual(((m1 / "status").read_text(), jobs.load_job(m1).get("restarted"),
+                          (m1 / "pending_reply.json").exists()), ("queued", True, False))
+        rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        started, old = [], (server.start_job, routing.routing, server.route_problems)
+        server.start_job = lambda d, job, cfg: started.append(job["id"]) if job["project"] == "rs" else None
+        routing.routing = lambda: rules
+        try:
+            server.schedule([], [None])
+            self.assertEqual((started, (m1 / "status").read_text()), ([], "blocked"))
+            self.assertIn("not restarted: its route opencode/mai-code-2 breaks a routing rule now "
+                          "(same model as reviewer.second)", (m1 / "result.md").read_text())
+            # `agent cancel` wins when it runs while the server checks the route: the job stays cancelled (a reply to
+            # main, which ran Sol in its session: cancelled, it no longer holds its MAI route)
+            jobs.save_job(m1, {**jobs.load_job(m1), "session": "ses_m",
+                               "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))})
+            (m1 / "pending_reply.json").write_text(json.dumps({"message": "recheck", "inputs": [], "from": "o"}))
+            (m1 / "result.md").write_text("earlier result\n")
+            (m1 / "status").write_text("queued")
+
+            def cancelled_meanwhile(job, c):
+                (m1 / "status").write_text("cancelled")
+                return old[2](job, c)
+            server.route_problems = cancelled_meanwhile
+            server.schedule([], [None])
+            self.assertEqual((started, (m1 / "status").read_text(), (m1 / "result.md").read_text()),
+                             ([], "cancelled", "earlier result\n"))
+            self.assertEqual(routing.sibling_models({**base, "id": "s2", "route": {"slot": "second"}}, "reviewer", "main"),
+                             {"gpt-6.2-sol"})
+        finally:
+            server.start_job, routing.routing, server.route_problems = old
 
     def test_a_clean_stop_records_the_run_when_it_stops(self):
         job = {"id": "s1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,

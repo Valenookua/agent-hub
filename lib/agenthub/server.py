@@ -176,15 +176,18 @@ def pipeline_problems(project, root):
             out.append(f"{w['role']} {w['id']} on {w['branch']} has no successful review after its last turn")
             continue
         size = change_size(w)
-        models = {r.get("model") for r in later}
+        # distinct models, not harness runs: Neon through agy and through opencode is one reviewer; each job counts
+        # once, as the model it reported (job_model), else as routed
+        models = {job_model(r, "done") for r in later}
         if size and (size[0] >= LARGE_CHANGE_FILES or size[1] >= LARGE_CHANGE_LINES) \
                 and len(models) < LARGE_CHANGE_REVIEWERS:
             out.append(f"{w['role']} {w['id']} on {w['branch']} is a large change ({size[0]} files, {size[1]} lines) "
                        f"reviewed by {len(models)} model(s); use review:triple (at least {LARGE_CHANGE_REVIEWERS})")
-        foreign = {r.get("model") for r in later if family(r.get("model")) != family(w.get("model"))}
+        writer_family = family(job_model(w, "done"))
+        foreign = {m for m in models if family(m) != writer_family}
         if len(foreign) < MIN_FOREIGN_REVIEWERS:
             out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed by {len(foreign)} model(s) of another family "
-                       f"than its own ({family(w.get('model'))}); at least {MIN_FOREIGN_REVIEWERS} are required")
+                       f"than its own ({writer_family}); at least {MIN_FOREIGN_REVIEWERS} are required")
             continue
     return out
 
@@ -216,7 +219,8 @@ def reap(r, forced=None):
         if hf:
             kind, why = hf
             mark_down(job["harness"] if kind != "model" else f"{job['harness']}/{job['model']}", kind, why)
-            if job.get("route") and job.get("turn", 1) <= 1 and fallback(d, job, kind, why):
+            if job.get("route") and not job["route"].get("forced") and job.get("turn", 1) <= 1 \
+                    and fallback(d, job, kind, why):
                 return
     if forced:
         status = forced
@@ -527,6 +531,23 @@ def schedule(running, rr, drain=False):
                     # in memory only: start_job saves it; a job held by the limits below is routed again next pass
                     job.update(harness=c["harness"], model=c["model"], effort=c.get("effort"))
                     job["route"]["bound"] = ckey(c)
+                elif job.get("route"):
+                    # a routed job queued with its route bound restarts on it (a reply, a recovery in its session or
+                    # a rerun without one), a forced one with --slot starts on it: another slot may count as that
+                    # model by now
+                    clash = route_problems(job, {"harness": job["harness"], "model": job["model"],
+                                                 "effort": job.get("effort")})
+                    if clash:
+                        queued[name].remove(d)
+                        with job_lock(d):  # `agent cancel` may have run since the queue was read: keep its status
+                            if read(d / "status").strip() == "queued":
+                                verb = "restarted" if job.get("turn") else "started"
+                                why = (f"not {verb}: its route {job['harness']}/{job['model']} breaks a routing "
+                                       f"rule now ({clash}); delegate a new {job['role']} instead")
+                                (d / "result.md").write_text(f"Summary: not continued — {why}\n\nSERVER: {why}\n\n"
+                                                             f"STATUS: blocked — {why}\n")
+                                finish(d, job, "blocked")  # no harness ran; a last turn's result stays in history/
+                        continue
                 mine = [x for x in running if x["job"]["project"] == name and (x["job"]["role"] == "orchestrator") == orch]
                 if len(mine) >= (cfg["orchestrators"] if orch else cfg["parallel"]):
                     continue

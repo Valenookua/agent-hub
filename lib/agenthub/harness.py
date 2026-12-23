@@ -85,6 +85,22 @@ def harness_cmd(job, prompt, workdir, d, session=None):
     raise RuntimeError(f"unknown harness {h}")
 
 
+def claude_result_cost(event):
+    """The current turn's plan estimate. On resume total_cost_usd can include earlier turns."""
+    current = event.get("model_usage_since_last_result")
+    if isinstance(current, dict):
+        return sum(m.get("costUSD") or 0 for m in current.values() if isinstance(m, dict))
+    return event.get("total_cost_usd") or 0
+
+
+def opencode_message(event, part):
+    return event.get("sessionID") or part.get("sessionID"), part.get("messageID") or event.get("messageID")
+
+
+def opencode_answer(texts, session):
+    return next((key for key in reversed(texts) if key[0] in (None, session)), (None, None))
+
+
 def collect_result(r):
     """Write result.md, remember the agent session id, add up cost. Returns an error text or None."""
     d, job = r["d"], r["job"]
@@ -133,20 +149,22 @@ def collect_result(r):
             (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")
     elif job["harness"] == "opencode":
         texts, cost = {}, 0.0
+        session = job.get("session")  # a resumed turn runs in the session passed to --session; a new run names it
         for l in raw.splitlines():
             try:
                 e = json.loads(l)
             except ValueError:
                 continue
-            session = session or e.get("sessionID")
+            part = e.get("part") or {}
+            key = opencode_message(e, part)
+            session = session or key[0]
             if e.get("type") == "error":
                 err = e.get("error") or {}
                 error = f"opencode error: {err.get('message') or err.get('type') or 'unknown'}"
-            part = e.get("part", {})
             if e.get("type") == "text":
-                texts.setdefault(part.get("messageID"), []).append(part.get("text", ""))
+                texts.setdefault(key, []).append(part.get("text", ""))
             cost += part.get("cost") or 0
-        last = list(texts.values())[-1] if texts else []
+        last = texts.get(opencode_answer(texts, session), [])
         (d / "result.md").write_text("\n".join(last).strip() + "\n")
         if error and not "".join(last).strip():
             (d / "result.md").write_text(f"SERVER: {error}. See {d / 'stdout.log'}.\n")
@@ -154,6 +172,7 @@ def collect_result(r):
         (d / "cost").write_text(f"{prev + cost:.4f}")
     elif job["harness"] == "claude-code":
         data = {}
+        cost = 0.0
         for l in raw.splitlines():  # stream-json: one event per line, the last `result` event holds the answer
             try:
                 e = json.loads(l)
@@ -163,6 +182,7 @@ def collect_result(r):
                 session = session or e.get("session_id")
                 if e.get("type") == "result":
                     data = e
+                    cost += claude_result_cost(e)
         text = (data.get("result") or "").strip()
         (d / "result.md").write_text(text + "\n")
         if data.get("is_error") or not text:
@@ -170,7 +190,7 @@ def collect_result(r):
             if not text:
                 (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")
         prev = float(read(d / "cost", "0") or 0)
-        (d / "cost").write_text(f"{prev + float(data.get('total_cost_usd') or 0):.4f}")
+        (d / "cost").write_text(f"{prev + cost:.4f}")
     if not error and not read(d / "result.md").strip():  # every harness: an empty answer is not a result
         error = f"{job['harness']} produced no output"
         (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")

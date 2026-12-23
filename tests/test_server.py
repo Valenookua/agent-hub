@@ -980,6 +980,52 @@ class ServerTest(unittest.TestCase):
         self.assertIn("no usable candidate", self.h.result(tr))
         self.assertEqual(len(self.h.job(tr)["route"]["fallbacks"]), 3)  # codex quota → agy quota → opencode licence
 
+    def test_a_forced_model_fills_the_slot_it_names(self):
+        work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
+        self.h.register(work)
+        self.h.env["CLAUDE_BIN"] = str(self.h.tmp / "no-such-claude")  # a forced job whose harness cannot start
+        self.h.start()
+        imp = self.h.delegate("implementer", "agy", "gemini-4-neon-high", "x", "--branch", "feat/s")
+        self.h.wait(imp)
+        rv = lambda h, m, slot, repo=self.h.repo: self.h.agent(
+            "delegate", "reviewer", "--repo", repo, "--branch", "feat/s", "--slot", slot, "--harness", h, "--model", m,
+            "--task", "x", check=False)
+        main = rv("codex", "gpt-6.2-sol", "main").stdout.strip()
+        jobs_dir = self.h.hub / "state" / "jobs" / "repo"
+        n = len(list(jobs_dir.iterdir()))
+        for h, m, why in (("opencode", "gpt-6.2-sol", "same model as reviewer.main"),
+                          ("agy", "gemini-4-hydrogen-xhigh", "same model family as implementer.main")):
+            self.assertIn(f"refused: {h}/{m} breaks a routing rule of reviewer.second ({why})", rv(h, m, "second").stderr)
+        self.assertEqual(len(list(jobs_dir.iterdir())), n)  # refused before any job exists
+        self.assertIn("claude-code may not work in work repositories",
+                      rv("claude-code", "claude-opus-5-5", "second", work).stderr)  # the same ban as without --slot
+        self.assertIn("no slot helper for reviewer", rv("codex", "gpt-6.2-sol", "helper").stderr)
+        second = rv("opencode", "mai-code-2", "second").stdout.strip()
+        self.h.wait(main, second)
+        self.assertEqual([self.h.status(i) for i in (main, second)], ["done", "done"])
+        self.assertEqual((self.h.job(second)["harness"], self.h.job(second)["route"]), ("opencode", {"slot": "second", "forced": True}))
+        third = self.h.route("reviewer", "x", "--branch", "feat/s", "--slot", "third")
+        self.h.wait(third)  # MAI is listed first for third, but the forced second holds it
+        self.assertEqual(self.h.job(third)["model"], "grok-4.7")
+        rows = json.loads(self.h.agent("stats", "--json").stdout)
+        self.assertTrue(any(x["role"] == "reviewer.second" and "mai-code-2" in x["model"] for x in rows))
+        usage = json.loads(self.h.agent("usage", second, "--json").stdout)["by_role"]
+        self.assertEqual([x["role"] for x in usage], ["reviewer.second"])  # agent usage, its block and the UI agree
+        gone = rv("claude-code", "claude-opus-5-5", "second").stdout.strip()
+        self.h.wait(gone)  # failed before it ran: it holds no model, so third may take Opus
+        self.assertIn("cannot run", self.h.result(gone))
+        late = rv("claude-code", "claude-opus-5-5", "third")
+        self.assertEqual((late.returncode, late.stderr), (0, ""))
+        self.h.wait(late.stdout.strip())
+        redo = self.h.delegate("implementer", "claude-code", "claude-opus-5-5", "x", "--branch", "feat/s", "--slot", "main")
+        self.h.wait(redo)  # a newer forced writer that never ran: the Gemini writer's family still counts
+        self.assertIn("cannot run", self.h.result(redo))
+        self.assertIn("same model family as implementer.main", rv("agy", "gemini-4-hydrogen-xhigh", "second").stderr)
+        self.h.harness_down("opencode")  # forced: no fallback to the slot's next candidate
+        fourth = rv("opencode", "kimi-k3.1-pro", "third").stdout.strip()
+        self.h.wait(fourth)
+        self.assertEqual((self.h.status(fourth), self.h.job(fourth)["harness"]), ("failed", "opencode"))
+
     def test_family_preference_is_inherited_honoured_within_the_rules_and_shown(self):
         import subprocess
         import sys
@@ -1023,7 +1069,7 @@ class ServerTest(unittest.TestCase):
         self.assertIn(f"{rv} [by preference]", out.split("jobs:")[1])  # Sol over Hydrogen: picked by the avoid
         self.assertIn("not honoured: prefer anthropic not honoured for reviewer.second", out)
         rows = {(x["role"], x["model"]): x for x in json.loads(self.h.agent("stats", "--json").stdout)}
-        self.assertEqual(rows[("implementer", "claude-code/claude-opus-5-5")]["by_preference"], 1)
+        self.assertEqual(rows[("implementer", "claude-code/claude-opus-5.5")]["by_preference"], 1)  # canonical id
         self.assertIn("| By preference |", self.h.agent("stats").stdout)
         code = (f"import sys,json; sys.path.insert(0,{str(HUB_SRC / 'lib')!r}); from agenthub import web; "
                 f"print(json.dumps(web.job_detail('repo', {rv!r})))")
@@ -1039,7 +1085,7 @@ class ServerTest(unittest.TestCase):
         self.assertIn("prefer anthropic not honoured for implementer.main: claude-code/claude-opus-5-5 (tried)",
                       self.h.result(imp2))
         rows = {(x["role"], x["model"]): x for x in json.loads(self.h.agent("stats", "--json").stdout)}
-        self.assertEqual((rows[("implementer", "claude-code/claude-opus-5-5")]["by_preference"],
+        self.assertEqual((rows[("implementer", "claude-code/claude-opus-5.5")]["by_preference"],
                           rows[("implementer", "codex/gpt-6.2-sol")]["by_preference"]), (2, 1))  # the failed try counts
 
     def test_orchestrator_pipeline_reaches_the_prompt(self):
@@ -1204,9 +1250,10 @@ class ServerTest(unittest.TestCase):
         sol = rows[("reviewer", "codex/gpt-6.2-sol")]
         self.assertEqual((sol["raised"], sol["valid"], sol["rejected"], sol["unresolved"]),
                          ({"blocker": 0, "major": 2, "minor": 1, "nit": 1}, 2, 1, 1))
-        hyd = rows[("reviewer", "agy/gemini-4-hydrogen-xhigh")]
+        hyd = rows[("reviewer", "agy/gemini-4-hydrogen")]  # canonical model: the effort suffix is not a model
         self.assertEqual((hyd["valid"], hyd["confirmed"], hyd["unresolved"]), (1, 1, 3))
-        neon = rows[("implementer", "agy/gemini-4-neon-high")]
+        self.assertEqual(hyd["ids"], ["gemini-4-hydrogen-xhigh"])
+        neon = rows[("implementer", "agy/gemini-4-neon")]
         self.assertEqual((neon["against"]["major"], neon["against_valid"]), (3, 2))
         text = self.h.agent("stats").stdout
         self.assertIn("| reviewer | codex/gpt-6.2-sol | 0/2/1/1 | 2 | 1 | 67% |", text)

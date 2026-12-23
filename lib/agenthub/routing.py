@@ -9,9 +9,25 @@ from .projects import *  # noqa: F401,F403
 from .quota import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
 
+# effort / thinking variants of one model: agy names them in the id (-high), opencode as a variant (#high)
+_EFFORT_TAIL = re.compile(r"(?:[#:@](?:minimal|low|medium|high|xhigh|max|thinking)|-(?:minimal|low|medium|high|xhigh|thinking))$")
+_SNAPSHOT_TAIL = re.compile(r"[-@](?:\d{8}|\d{4}-\d{2}-\d{2})$")  # dated snapshots: -20251001, -2024-08-06, @20240620
+
+
+def canonical_model(model):
+    """One id per model, whichever harness runs it: the key of every rule that counts distinct models (routing's
+    not_same_model_as, the server's reviewer rules) and the model of usage rows. Drops a provider prefix
+    (`github-copilot/gemini-4-neon`), effort / thinking suffixes (`-high`, `-xhigh`, `#high`, `:high`, `-thinking`)
+    and dated snapshots, and writes version numbers with dots (`claude-opus-5-5` and `claude-opus-5.5` are one
+    model). `-max` stays: it is part of model names (`…-codex-max`); as `#max` or `:max` it is an effort."""
+    m, prev = (model or "").strip().lower().rsplit("/", 1)[-1], None
+    while m != prev:
+        prev, m = m, _SNAPSHOT_TAIL.sub("", _EFFORT_TAIL.sub("", m))
+    return re.sub(r"(?<=\d)-(?=\d)", ".", m)
+
 
 def family(model):
-    m = (model or "").lower().split("/")[-1]
+    m = canonical_model(model)
     return next((f for p, f in FAMILIES if m.startswith(p)), "other")
 
 
@@ -125,8 +141,53 @@ def ckey(c):
     return f"{c['harness']}/{c['model']}" + (f"/{c['effort']}" if c.get("effort") else "")
 
 
+def run_model(run, routed=None):
+    """The model (canonical id) one run counts as: the primary model its harness reported (the one that ran the
+    session, see usage.run_usage), else its routed model. Never token volume: a helper such as Haiku inside an Opus
+    run can write more tokens than the reviewer itself; its usage stays in the per-model accounting."""
+    return canonical_model(run.get("primary_model")) or canonical_model(run.get("model") or routed)
+
+
+def job_model(job, status=None):
+    """The one model (canonical id) a job counts as in every distinctness rule: what its latest successful run on the
+    current route ran (run_model), else the routed model. A done job only uses the run for its completed turn."""
+    route = (job.get("harness"), job.get("model"), job.get("effort"))
+    turn, started = job.get("turn"), job.get("started")
+    for r in reversed(job.get("runs") or []):
+        if not isinstance(r, dict) or r.get("status") != "done" \
+                or (r.get("harness"), r.get("model") or job.get("model"), r.get("effort")) != route:
+            continue
+        if status == "done" and ((turn is not None and r.get("turn") != turn)
+                                 or (started and r.get("started") and r["started"] != started)):
+            continue
+        return run_model(r, job.get("model"))
+    return canonical_model(job.get("model"))
+
+
+def can_continue(job, status):
+    """Whether a job can still run a turn on its route: queued, running or interrupted, or finished in a way `agent
+    reply` continues (done, blocked, failed or timeout, with its agent session or held before it started)."""
+    if status not in FINAL:
+        return True
+    return status not in ("rejected", "cancelled") and bool(job.get("session") or job.get("not_started"))
+
+
+def bound_models(job, status):
+    """Models a sibling job holds: the one it counts as (job_model) and, while it can still run a turn (can_continue),
+    the model it is routed to: a reply or recovery runs the route, whatever an earlier turn ran. A forced job that
+    never ran (blocked before its first turn, or its harness CLI could not start) and cannot continue holds none."""
+    resumable = can_continue(job, status)
+    if (job.get("route") or {}).get("forced") and not job.get("runs") and not resumable:
+        return set()
+    out = {job_model(job, status)}
+    if resumable:
+        out.add(canonical_model(job.get("model")))
+    return out
+
+
 def sibling_models(job, role, slot):
-    """Models already bound to other jobs of the same parent and branch in role.slot (or the latest implementer)."""
+    """Models (bound_models) already bound to other jobs of the same parent and branch in role.slot (or the latest
+    implementer that holds one: a forced writer that never ran keeps the one before it)."""
     out = set()
     pdir = JOBS / job["project"]
     for c in sorted(pdir.glob("*/job.json")):
@@ -138,18 +199,20 @@ def sibling_models(job, role, slot):
             continue
         if (o.get("route") or {}).get("slot", "main") != slot:
             continue
+        status = read(c.parent / "status").strip()
         if role in ("implementer", "researcher"):  # the latest one of that slot on this branch (explicit jobs count as main)
             if job.get("branch") and o.get("branch") == job["branch"]:
-                out = {o.get("model")}
+                out = bound_models(o, status) or out
             continue
         if o.get("parent") == job.get("parent") and o.get("branch") == job.get("branch"):
-            out.add(o.get("model"))
+            out |= bound_models(o, status)
     return out
 
 
 def route_problems(job, c):
     """Why candidate c may not run this routed job (constraints from routing.json), or None."""
     role, slot = job["role"], (job.get("route") or {}).get("slot", "main")
+    model = canonical_model(c["model"])  # the same model through another harness is still the same model
     rule = (routing().get("constraints") or {}).get(f"{role}.{slot}") or {}
     others = rule.get("other_family_than") or []
     for ref in [others] if isinstance(others, str) else others:  # one "role.slot" or a list of them
@@ -159,14 +222,15 @@ def route_problems(job, c):
     as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
     for ref in as_list(rule.get("not_same_model_as")):  # one "role.slot" or a list of them
         r2, s2 = (ref.split(".") + ["main"])[:2]
-        if c["model"] in sibling_models(job, r2, s2):
+        if model in {canonical_model(m) for m in sibling_models(job, r2, s2)}:
             return f"same model as {ref}"
     # the other way round: a slot that must differ from this one may already be bound (a helper or second reviewer
     # can start first, or main falls back after it)
     me = f"{role}.{slot}"
     for other, r in (routing().get("constraints") or {}).items():
         r2, s2 = (other.split(".") + ["main"])[:2]
-        if me in as_list((r or {}).get("not_same_model_as")) and c["model"] in sibling_models(job, r2, s2):
+        if me in as_list((r or {}).get("not_same_model_as")) and \
+                model in {canonical_model(m) for m in sibling_models(job, r2, s2)}:
             return f"same model as {other}"
         # family only within one role (main vs helper): a writer must not dodge the families of its reviewers
         if r2 == role and me in as_list((r or {}).get("other_family_than")) and \
