@@ -1,5 +1,6 @@
 """Canvas reports (context-canvas): the pinned renderer, the reporter's checked input, restricted builds and
 immutable versions under state/reports. Builds run in a server thread; the web UI serves published pages only."""
+import contextlib
 import hashlib
 import html
 import io
@@ -7,9 +8,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import tempfile
+import threading
 import time
+import traceback
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -411,3 +417,187 @@ def build_docs(src, findings, cfg, rec, forms, private):
                **{k: src[k] for k in ("layout", "arrange") if k in src}}
         docs[lang] = _clean(doc, lang, forms, private)
     return docs
+
+
+# ------------------------------------------------------------ restricted builds and immutable publication
+
+SANDBOX_EXEC, NET_DENY = "/usr/bin/sandbox-exec", "(version 1)(allow default)(deny network*)"  # verified by the owner
+RUN_SECS, BUILD_SECS, OUT_CAP = 60, 150, 64 << 10
+PROJ, RID = re.compile(r"[a-z0-9][a-z0-9.-]*"), re.compile(r"\d{8}-\d{6}-reporter-[0-9a-f]{4}")
+# Run before every build under the same sandbox and grants: Node's permission model is on with exactly these grants,
+# and the network is denied (a loopback listen fails with EPERM). Anything else refuses the build.
+PROBE = ("const p=process.permission,[r,d]=process.argv.slice(1);if(!(p&&p.has('fs.read',r)&&p.has('fs.read',d)&&"
+         "p.has('fs.write',d)&&!p.has('fs.read','/')&&!p.has('fs.write','/')&&!p.has('child')&&!p.has('worker'))){"
+         "console.log('permissions not enforced');process.exit(1)}require('net').createServer().on('error',e=>{"
+         "console.log(e.code==='EPERM'?'probe-ok':'network: '+e.code);process.exit(e.code==='EPERM'?0:1)})"
+         ".listen(0,'127.0.0.1',()=>{console.log('network allowed');process.exit(1)})")
+
+
+def node_path():
+    return shutil.which("node")
+
+
+def _real(p):
+    """True if no symlink leads from the hub to p."""
+    return Path(os.path.realpath(p)) == HOME.resolve() / p.relative_to(HOME)
+
+
+def _killpg(p):
+    if p.returncode is None:  # an unreaped child keeps its pid: never signals a stranger
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+
+
+def run_node(args, cwd, build):
+    """(exit code, output) of node under sandbox-exec's network denial (no unsandboxed fallback) in its own session,
+    minimal environment, stdin closed; output capped while read; the group is killed on timeout, overflow or cancel."""
+    left = min(RUN_SECS, build.deadline - time.monotonic())
+    if left <= 0 or build.cancelled:
+        return -9, "not started: build deadline or cancel"
+    try:
+        p = subprocess.Popen([SANDBOX_EXEC, "-p", NET_DENY, *args], cwd=cwd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                             env={"PATH": "/usr/bin:/bin", "HOME": str(cwd), "TMPDIR": str(cwd), "LANG": "C"})
+    except OSError as e:
+        return 127, f"cannot run {SANDBOX_EXEC}: {e.strerror}"
+    build.proc, timer = p, threading.Timer(left, _killpg, [p])
+    timer.start()
+    try:
+        if build.cancelled:
+            _killpg(p)
+        out = p.stdout.read(OUT_CAP + 1)
+        if len(out) > OUT_CAP:
+            _killpg(p)
+        p.wait()
+    finally:
+        timer.cancel(); _killpg(p); p.wait(); p.stdout.close()
+    note = "\n[killed: timeout, output over 64 KiB or cancel]" if p.returncode < 0 or len(out) > OUT_CAP else ""
+    return -9 if note else p.returncode, out[:OUT_CAP].decode("utf-8", "replace") + note
+
+
+def page_leaks(text, forms):
+    """True if a built page holds a local path: plain, JSON-escaped or URL-encoded."""
+    return any(f in text for p, _ in forms for f in (p, p.replace("/", "\\/"), urllib.parse.quote(p)))
+
+
+def report_url(project, rid, lang="en"):
+    return f"http://127.0.0.1:{UI_PORT}/canvas/{project}/{rid}/{lang}/index.html"
+
+
+def report_record(project, rid):
+    """The provenance record `agent report` wrote ({branch, base, head, created, root}), or None: the names are checked
+    before any path is built; a regular file reached without symlinks."""
+    if not (isinstance(project, str) and PROJ.fullmatch(project) and isinstance(rid, str) and RID.fullmatch(rid)):
+        return None
+    try:
+        rec = json.loads(_read_regular(REPORTS / project / "requests" / f"{rid}.json", 1 << 16, HOME))
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(rec, dict) and valid_branch(rec.get("branch")) and all(
+        isinstance(rec.get(k), str) and OID.fullmatch(rec[k]) for k in ("base", "head"))
+    return rec if ok else None
+
+
+def _diagnose(project, rid, log):
+    """The capped, scrubbed renderer output of a failed build, private: reports/<project>/diagnostics/<id>.log."""
+    p = REPORTS / project / "diagnostics"
+    p.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(p / f"{rid}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
+        f.write("\n\n".join(log))
+
+
+def publish_report(d, job, build):
+    """Check, build and publish a finished reporter job → (status, message). The provenance record decides, not
+    job.json; every check runs before the first node process; one rename publishes and nothing is ever replaced."""
+    project, rid = d.parent.name, d.name
+    rec = report_record(project, rid)
+    cfg = load_project(project) if rec else None
+    if not (cfg and job.get("id") == rid and job.get("role") == "reporter" and job.get("branch") == rec["branch"]):
+        return "blocked", "no provenance record matches this reporter job; run `agent report` again"
+    if os.path.lexists(REPORTS / project / rid):
+        return "done", f"already published: {report_url(project, rid)}"
+    renderer, why = verified_renderer()
+    why = why or ("" if node_path() else "node is not on the server's PATH") or \
+        check_revs(cfg["repo"], rec["base"], rec["head"])
+    if why:
+        return "blocked", why
+    found = re.findall(r"^```json canvas-report[ \t]*\n(.*?)^```[ \t]*$", read(d / "result.md"), re.M | re.S)
+    if len(found) != 1 or len(found[0]) > 1 << 20:
+        return "blocked", "the result needs exactly one ```json canvas-report block of at most 1 MiB"
+    try:
+        docs = build_docs(json.loads(found[0]), branch_findings(project, rec), cfg, rec, path_forms(cfg),
+                          private_names(cfg))
+    except ValueError as e:  # Refused names the field only, a JSON error only a position
+        return "blocked", f"canvas-report refused: {e}"
+    for p in (REPORTS / ".staging", REPORTS / project):
+        p.mkdir(parents=True, exist_ok=True)
+        if not _real(p):
+            return "blocked", f"{p.name} is reached through a symlink"
+    st = Path(os.path.realpath(tempfile.mkdtemp(dir=REPORTS / ".staging")))
+    try:
+        return _build(st, docs, Path(os.path.realpath(renderer)), project, rid, rec, cfg, build)
+    finally:
+        shutil.rmtree(st, ignore_errors=True)
+
+
+def _build(st, docs, renderer, project, rid, rec, cfg, build):
+    forms, log, sd, files = path_forms(cfg, (st, "<stage>")), [], {lang: st / lang for lang in LANGS}, {}
+    for lang in LANGS:
+        sd[lang].mkdir()
+        files[f"{lang}/review.json"] = json.dumps(docs[lang], ensure_ascii=False, indent=1).encode()
+        (sd[lang] / "review.json").write_bytes(files[f"{lang}/review.json"])
+    steps = [("en", "-e", PROBE, str(renderer), str(sd["en"]))] + \
+        [(lang, str(renderer), ".", "--check", "--lang", lang) for lang in LANGS] + \
+        [(lang, str(renderer), ".", "--lang", lang, "--out", f"out/{lang}") for lang in LANGS]
+    for lang, *args in steps:
+        code, out = run_node([node_path(), "--permission", f"--allow-fs-read={renderer}", f"--allow-fs-read={sd[lang]}",
+                              f"--allow-fs-write={sd[lang]}", *args], sd[lang], build)
+        what = "sandbox probe" if args[0] == "-e" else f"renderer {'check' if '--check' in args else 'build'} ({lang})"
+        log.append(f"== {what} (exit {code})\n{scrub(out, forms)}")
+        if build.cancelled:
+            return "cancelled", "build cancelled"
+        if code or args[0] == "-e" and out.strip() != "probe-ok":
+            _diagnose(project, rid, log)
+            if args[0] == "-e":
+                what += " (no build without sandbox-exec's network denial and Node's --permission, Node ≥ 22.13)"
+            return "blocked", f"{what} failed; nothing published:\n{log[-1][-1500:]}"
+    try:
+        files.update({f"{lang}/index.html": _read_regular(sd[lang] / "out" / lang / "index.html", 20 << 20, st)
+                      for lang in LANGS})
+    except OSError as e:
+        return "blocked", f"the renderer wrote no readable page ({e.strerror or e}); nothing published"
+    if any(page_leaks(files[f"{lang}/index.html"].decode("utf-8", "replace"), forms) for lang in LANGS):
+        return "blocked", "a built page contains a local path; nothing published"
+    pub, pin = st / "pub", canvas_pin()[0]
+    for name, data in files.items():
+        (pub / name).parent.mkdir(parents=True, exist_ok=True)
+        (pub / name).write_bytes(data)
+    (pub / "meta.json").write_text(json.dumps({
+        "branch": rec["branch"], "base": rec["base"], "head": rec["head"], "built": now().isoformat(timespec="seconds"),
+        "renderer": {"tag": pin["tag"], "sha256": pin["renderer_sha256"]}, "net": f"{SANDBOX_EXEC} -p '{NET_DENY}'",
+        "sha256": {name: _sha(data) for name, data in files.items()}}, indent=1))
+    if os.path.lexists(REPORTS / project / rid):
+        return "done", f"already published: {report_url(project, rid)}"
+    pub.rename(REPORTS / project / rid)
+    return "done", f"published the Canvas report of {rec['branch']}: {report_url(project, rid)} (also in its Canvas tab)"
+
+
+class ReportBuild(threading.Thread):
+    """A finished reporter job's build, off the server's main loop; result = (status, message) once it ends."""
+
+    def __init__(self, d, job):
+        super().__init__(daemon=True)
+        self.d, self.job, self.proc, self.cancelled, self.result = d, job, None, False, None
+        self.deadline = time.monotonic() + BUILD_SECS
+
+    def run(self):
+        try:
+            self.result = publish_report(self.d, self.job, self)
+        except Exception as e:  # noqa: BLE001 — the job is blocked, never left running
+            traceback.print_exc()
+            self.result = "blocked", f"report build failed ({type(e).__name__}); see the server log"
+
+    def cancel(self):
+        self.cancelled = True
+        if self.proc:
+            _killpg(self.proc)

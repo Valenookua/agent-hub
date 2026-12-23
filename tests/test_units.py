@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 import zipfile
@@ -3315,6 +3316,297 @@ class Reports(unittest.TestCase):
         self.assertEqual(fs[0]["commits"], [{"sha": rec["head"][:7], "subject": "fix: sum"}])
         jobs.save_job(config.JOBS / "in6" / other, {**jobs.load_job(config.JOBS / "in6" / other), "branch": "feat/sum"})
         self.assertEqual(len(report.branch_findings("in6", {**rec, "root": orch})), 3)
+
+    # ------------------------------------------------------------ restricted builds and publication
+
+    # Test doubles, written at test time (never in production): sandbox-exec that records its profile and runs node,
+    # optionally with a preload standing in for the kernel's network denial; a node that records its calls.
+    SBX = """#!{PY} -I
+import json, os, sys
+with open({CALLS!r}, "a") as f:
+    f.write(json.dumps(sys.argv[1:3]) + "\\n")
+node, *rest = sys.argv[3:]
+pre = {PRE!r}
+os.execv(node, [node, *(["--allow-fs-read=" + pre, "--require", pre] if pre else []), *rest])
+"""
+    NET = {"deny": "require('net').Server.prototype.listen=function(){process.nextTick(()=>this.emit('error',"
+                   "Object.assign(new Error('listen EPERM'),{code:'EPERM'})));return this}",
+           "allow": "require('net').Server.prototype.listen=function(...a){const cb=a.find(x=>typeof x==='function');"
+                    "process.nextTick(()=>cb&&cb());return this}"}
+    NODE = """#!{PY} -I
+import json, os, sys, time
+from pathlib import Path
+state = Path({STATE!r})
+with open(state / "calls.jsonl", "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")
+flag = lambda n: (state / n).exists()
+a = sys.argv[5:]
+if a[0] == "-e":
+    print("network allowed" if flag("probe-bad") else "probe-ok")
+    sys.exit(1 if flag("probe-bad") else 0)
+if flag("sleep"):
+    time.sleep(30)
+if flag("flood"):
+    sys.stdout.write("x" * (10 << 20))
+    sys.exit(0)
+doc = json.loads(Path("review.json").read_text())
+if "--check" in a:
+    print(f"review.json: block C1 is broken in {os.getcwd()}" if flag("check-fail") else "ok")
+    sys.exit(1 if flag("check-fail") else 0)
+out = Path(a[a.index("--out") + 1])
+out.mkdir(parents=True)
+page = "<title>" + doc["title"].replace("<", "&lt;") + "</title><script>" + json.dumps(doc).replace("<", "\\\\u003c")
+(out / "index.html").write_text(page + "</script>" + (os.getcwd() if flag("leak") else ""))
+(out / "model.json").write_text(json.dumps({"root": os.getcwd()}))
+(out / "split.html").write_text("x")
+print(out.resolve() / "index.html")
+"""
+
+    def _renderer(self, script=b"// renderer\n"):
+        data, _ = self._pin(script)
+        self.assertTrue(report.install_renderer(fetch=lambda url: data)[0])
+
+    def _doubles(self, net=None, node=None):
+        """Patch report.SANDBOX_EXEC and report.node_path with the doubles: the fake state folder."""
+        st = self.d / "fake"
+        st.mkdir(exist_ok=True)
+        pre = None
+        if net:
+            (self.d / "net.js").write_text(self.NET[net])
+            pre = str(self.d / "net.js")
+        for name, text in (("sandbox-exec", self.SBX), ("node", self.NODE)):
+            (self.d / name).write_text(text.replace("{PY}", sys.executable).replace("{CALLS!r}", repr(str(st / "sbx.jsonl")))
+                                       .replace("{PRE!r}", repr(pre)).replace("{STATE!r}", repr(str(st))))
+            (self.d / name).chmod(0o755)
+        for p in (patch.object(report, "SANDBOX_EXEC", str(self.d / "sandbox-exec")),
+                  patch.object(report, "node_path", lambda: node or str(self.d / "node"))):
+            p.start()
+            self.addCleanup(p.stop)
+        return st
+
+    @staticmethod
+    def _calls(st, name="calls.jsonl"):
+        f = st / name
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def _reporter(self, cfg, rec, rid, block):
+        """A finished reporter job of rec's branch with its provenance record: (dir, job)."""
+        req = config.REPORTS / cfg["name"] / "requests"
+        req.mkdir(parents=True, exist_ok=True)
+        (req / f"{rid}.json").write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00"}))
+        job = {"id": rid, "project": cfg["name"], "role": "reporter", "branch": rec["branch"], "repo": cfg["repo"]}
+        d = self._job_dir(cfg["name"], rid, job, "running")
+        text = block if isinstance(block, str) else f"```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```"
+        (d / "result.md").write_text(f"Summary: report\n\n{text}\n\nSTATUS: done\n")
+        return d, job
+
+    def _publish(self, d, job):
+        b = report.ReportBuild(d, job)
+        b.run()
+        return b.result
+
+    def test_a_report_is_built_in_the_sandbox_and_published_once(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb1")
+        rid = "20261224-000000-reporter-00a1"
+        d, job = self._reporter(cfg, rec, rid, self._src())
+        status, msg = self._publish(d, job)
+        self.assertEqual(status, "done", msg)
+        self.assertIn(f"/canvas/pb1/{rid}/en/index.html", msg)
+        pub = config.REPORTS / "pb1" / rid
+        self.assertEqual(sorted(str(p.relative_to(pub)) for p in pub.rglob("*") if p.is_file()),
+                         ["en/index.html", "en/review.json", "meta.json", "uk/index.html", "uk/review.json"])
+        meta = json.loads((pub / "meta.json").read_text())
+        self.assertEqual({k: meta[k] for k in ("branch", "base", "head")}, {k: rec[k] for k in ("branch", "base", "head")})
+        self.assertEqual(meta["renderer"]["tag"], "v0.0.1-test.1")
+        self.assertIn(report.NET_DENY, meta["net"])
+        self.assertEqual(meta["sha256"], {n: hashlib.sha256((pub / n).read_bytes()).hexdigest() for n in meta["sha256"]})
+        self.assertEqual(json.loads((pub / "uk" / "review.json").read_text())["title"], "Виправлення суми")
+        calls, renderer = self._calls(st), os.path.realpath(config.VENDOR / "v0.0.1-test.1" / report.RENDERER)
+        self.assertEqual([c["argv"][5:] if c["argv"][4] == "-e" else c["argv"][4:] for c in calls],
+                         [[report.PROBE, renderer, calls[0]["cwd"]],
+                          [renderer, ".", "--check", "--lang", "en"], [renderer, ".", "--check", "--lang", "uk"],
+                          [renderer, ".", "--lang", "en", "--out", "out/en"], [renderer, ".", "--lang", "uk", "--out", "out/uk"]])
+        for c, lang in zip(calls, ["en", "en", "uk", "en", "uk"], strict=True):
+            cwd = c["cwd"]
+            self.assertEqual(Path(cwd).name, lang)
+            self.assertEqual(c["argv"][:4], ["--permission", f"--allow-fs-read={renderer}", f"--allow-fs-read={cwd}",
+                                             f"--allow-fs-write={cwd}"])
+            for k in ("__CF_USER_TEXT_ENCODING", "LC_CTYPE"):  # added inside the Python double (macOS, PEP 538)
+                c["env"].pop(k, None)
+            self.assertEqual(c["env"], {"PATH": "/usr/bin:/bin", "HOME": cwd, "TMPDIR": cwd, "LANG": "C"})
+        self.assertEqual(self._calls(st, "sbx.jsonl"), [["-p", report.NET_DENY]] * 5)
+        self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
+        self.assertEqual(self._publish(d, job), ("done", f"already published: {report.report_url('pb1', rid)}"))
+        self.assertEqual(len(self._calls(st)), 5)
+
+    def test_a_failed_build_publishes_nothing_and_keeps_the_earlier_version(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb2")
+        first = config.REPORTS / "pb2" / "20261224-000000-reporter-00b1"
+        self.assertEqual(self._publish(*self._reporter(cfg, rec, first.name, self._src()))[0], "done")
+        before = {p: p.read_bytes() for p in first.rglob("*") if p.is_file()}
+        for i, (flag, want, calls) in enumerate([("check-fail", "renderer check (en) failed", 2),
+                                                 ("probe-bad", "sandbox probe (no build without", 1),
+                                                 ("leak", "a built page contains a local path", 5),
+                                                 ("flood", "[killed: timeout, output over 64 KiB", 2)]):
+            with self.subTest(flag=flag):
+                (st / flag).write_text("x")
+                (st / "calls.jsonl").unlink()
+                rid = f"20261224-00000{i}-reporter-00c{i}"
+                status, msg = self._publish(*self._reporter(cfg, rec, rid, self._src()))
+                (st / flag).unlink()
+                self.assertEqual(status, "blocked")
+                self.assertIn(want, msg)
+                self.assertEqual(len(self._calls(st)), calls)  # a failed probe: no renderer process at all
+                self.assertFalse((config.REPORTS / "pb2" / rid).exists())
+                self.assertNotIn(str(config.HOME), msg)
+                self.assertEqual({p: p.read_bytes() for p in first.rglob("*") if p.is_file()}, before)
+                self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
+                if flag != "leak":
+                    log = config.REPORTS / "pb2" / "diagnostics" / f"{rid}.log"
+                    self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+                    self.assertLess(log.stat().st_size, 70 << 10)
+                    self.assertNotIn(str(config.HOME), log.read_text())
+        (st / "check-fail").write_text("x")  # the renderer's own paths are scrubbed too
+        msg = self._publish(*self._reporter(cfg, rec, "20261224-000009-reporter-00c9", self._src()))[1]
+        self.assertIn("block C1 is broken in <stage>/en", msg)
+        (st / "check-fail").unlink()
+        with patch.object(report, "RUN_SECS", 1):
+            (st / "sleep").write_text("x")
+            status, msg = self._publish(*self._reporter(cfg, rec, "20261224-000010-reporter-00d0", self._src()))
+            self.assertEqual(status, "blocked")
+            self.assertIn("[killed", msg)
+
+    def test_nothing_runs_without_a_matching_record_good_input_or_the_sandbox(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb3")
+        cases = [("no record", "no provenance record"), ("other branch", "no provenance record"),
+                 ("not a reporter", "no provenance record"), ("bad head", "no provenance record"),
+                 ("bad input", "canvas-report refused: blocks[0].kind"), ("two blocks", "exactly one"),
+                 ("no block", "exactly one"), ("not json", "canvas-report refused"), ("no node", "node is not"),
+                 ("bad revs", "not an ancestor")]
+        for i, (case, want) in enumerate(cases):
+            with self.subTest(case=case):
+                rid = f"20261224-00000{i}-reporter-00e{i}"
+                block = {"bad input": {"blocks": [{"id": "E1", "kind": "html"}]}, "two blocks": "```json canvas-report\n"
+                         "{}\n```\n```json canvas-report\n{}\n```", "no block": "no report",
+                         "not json": "```json canvas-report\n{nope\n```"}.get(case, self._src())
+                r = {**rec, "head": "nope"} if case == "bad head" else \
+                    {**rec, "base": rec["head"], "head": rec["base"]} if case == "bad revs" else rec
+                d, job = self._reporter(cfg, r, rid, block)
+                if case == "no record":
+                    (config.REPORTS / "pb3" / "requests" / f"{rid}.json").unlink()
+                job = {**job, "branch": "feat/x"} if case == "other branch" else \
+                    {**job, "role": "explorer"} if case == "not a reporter" else job
+                with patch.object(report, "node_path", lambda: None) if case == "no node" else contextlib.nullcontext():
+                    status, msg = self._publish(d, job)
+                self.assertEqual(status, "blocked")
+                self.assertIn(want, msg)
+                self.assertEqual(self._calls(st), [])
+        with patch.object(report, "SANDBOX_EXEC", str(self.d / "missing-sandbox-exec")):
+            status, msg = self._publish(*self._reporter(cfg, rec, "20261224-000100-reporter-00f1", self._src()))
+        self.assertEqual(status, "blocked")
+        self.assertIn("sandbox probe", msg)
+        self.assertIn("cannot run", msg)
+
+    def test_a_cancel_kills_the_build_and_publishes_nothing(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb4")
+        (st / "sleep").write_text("x")
+        b = report.ReportBuild(*self._reporter(cfg, rec, "20261224-000000-reporter-00a4", self._src()))
+        b.start()
+        for _ in range(100):
+            if len(self._calls(st)) == 2:  # in the (sleeping) check
+                break
+            time.sleep(0.05)
+        t0 = time.monotonic()
+        b.cancel()
+        b.join(10)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(b.result, ("cancelled", "build cancelled"))
+        self.assertFalse((config.REPORTS / "pb4" / "20261224-000000-reporter-00a4").exists())
+        self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
+
+    # ------------------------------------------------------------ the real node and renderer
+
+    def _node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        return node
+
+    def test_real_node_denies_reads_outside_and_processes_under_the_grants(self):
+        node, box = self._node(), self.d / "box"
+        box.mkdir()
+        js = ("const r=[];for(const f of [()=>require('fs').readFileSync('/etc/hosts'),"
+              "()=>require('child_process').spawnSync('/usr/bin/true')]){try{f();r.push('allowed')}"
+              "catch(e){r.push(e.code)}}require('fs').writeFileSync('ok','1');console.log(r.join(' '))")
+        out = subprocess.run([node, "--permission", f"--allow-fs-read={box}", f"--allow-fs-write={box}", "-e", js],
+                             cwd=box, capture_output=True, text=True, timeout=60)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "ERR_ACCESS_DENIED ERR_ACCESS_DENIED"), out.stderr)
+        self.assertEqual((box / "ok").read_text(), "1")
+        self._renderer(b"process.exit(3)\n")  # the real probe under the real node: grants spelled right, no network
+        cfg, rec, _ = self._inputs("pb5")
+        for net, want in (("deny", "done"), ("allow", "network allowed")):
+            with self.subTest(net=net):
+                self._doubles(net, node)
+                rid = f"20261224-00000{len(net)}-reporter-00a5"
+                status, msg = self._publish(*self._reporter(cfg, rec, rid, self._src()))
+                self.assertEqual(status, "blocked")
+                if net == "deny":  # the probe passed; this renderer exits 3
+                    self.assertIn("renderer check (en) failed; nothing published:\n== renderer check (en) (exit 3)", msg)
+                else:
+                    self.assertEqual(status, "blocked")
+                    self.assertIn(want, msg)
+
+    def test_the_real_renderer_escapes_hostile_text_in_every_field(self):
+        node = self._node()
+        self._install_real()
+        self._doubles("deny", node)
+        cfg, rec, _ = self._inputs("pb6")
+        rv = "20261224-000000-reviewer-00a6"
+        d = self._job_dir("pb6", rv, {"id": rv, "project": "pb6", "role": "reviewer", "branch": "feat/sum", "harness": "codex",
+                                      "model": "m", "started": "2026-12-24T00:00:00"}, "done")
+        x = "<x-hostile>"
+        (d / "result.md").write_text(f"Summary: x\n- [F1] major {x} `calc.py:2`\nSTATUS: done\n")
+        both = {"en": f"{x} en.", "uk": f"{x} uk."}
+        src = {"title": x, "blocks": [
+            {"id": "E1", "kind": "explain", "title": x, "meta": x, "text": both, "refs": ["C1"]},
+            {"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 2]], "title": x, "note": x},
+            {"id": "T1", "kind": "text", "title": x, "content": x, "note": x},
+            {"id": "K1", "kind": "comment", "finding": f"{rv}#F1", "label": x, "text": both, "refs": ["C1:2"]}],
+            "tours": [{"id": "walk", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": ["C1"]}]}]}
+        rid = "20261224-000000-reporter-00a6"
+        status, msg = self._publish(*self._reporter(cfg, rec, rid, src))
+        self.assertEqual(status, "done", msg)
+        for lang in ("en", "uk"):
+            page = (config.REPORTS / "pb6" / rid / lang / "index.html").read_text()
+            self.assertNotIn("<x-hostile", page)
+            self.assertTrue("\\u003cx-hostile" in page or "&lt;x-hostile" in page)
+            self.assertFalse(report.page_leaks(page, report.path_forms(cfg)))
+
+    def test_host_sandbox_exec_denies_the_network(self):
+        """Host selftest of the owner's decision: the real sandbox-exec profile and the real probe. Inside an agent
+        sandbox, sandbox_apply is not permitted for nested profiles: skipped there, verified on the host."""
+        node = self._node()
+        if not Path(report.SANDBOX_EXEC).exists():
+            self.skipTest("no sandbox-exec (not macOS)")
+        r = subprocess.run([report.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode and "sandbox_apply" in r.stderr:
+            self.skipTest("sandbox_apply is not permitted here (nested sandbox): run bin/selftest on the host")
+        box = Path(os.path.realpath(self.d)) / "box"
+        box.mkdir()
+        (box / "r.mjs").write_text("")
+        b = report.ReportBuild(self.d, {})
+        code, out = report.run_node([node, "--permission", f"--allow-fs-read={box / 'r.mjs'}", f"--allow-fs-read={box}",
+                                     f"--allow-fs-write={box}", "-e", report.PROBE, str(box / "r.mjs"), str(box)], box, b)
+        self.assertEqual((code, out.strip()), (0, "probe-ok"))
 
 
 if __name__ == "__main__":
