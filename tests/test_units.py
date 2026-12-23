@@ -955,6 +955,47 @@ class Units(unittest.TestCase):
             server.start_job, routing.routing = old
             (m1 / "status").write_text("done")  # the stub never started it: keep it out of later queues
 
+    def test_no_bound_restart_starts_on_a_held_route(self):
+        repo = TMP / "restartrepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "rs", "repo": str(repo), "parallel": 5})
+        base = {"project": "rs", "repo": str(repo), "role": "reviewer", "parent": "o", "harness": "opencode",
+                "model": "mai-code-2", "turn": 1}
+        self._job_dir("rs", "s1", {**base, "id": "s1", "route": {"slot": "second"}, "session": "ses"}, "running")
+        # main was interrupted before its harness printed a session: recovery reruns it on its bound route
+        m1 = self._job_dir("rs", "m1", {**base, "id": "m1", "route": {"slot": "main"}}, "interrupted")
+        server.requeue(m1, jobs.load_job(m1), "server stopped")
+        self.assertEqual(((m1 / "status").read_text(), jobs.load_job(m1).get("restarted"),
+                          (m1 / "pending_reply.json").exists()), ("queued", True, False))
+        rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        started, old = [], (server.start_job, routing.routing, server.route_problems)
+        server.start_job = lambda d, job, cfg: started.append(job["id"]) if job["project"] == "rs" else None
+        routing.routing = lambda: rules
+        try:
+            server.schedule([], [None])
+            self.assertEqual((started, (m1 / "status").read_text()), ([], "blocked"))
+            self.assertIn("not restarted: its route opencode/mai-code-2 breaks a routing rule now "
+                          "(same model as reviewer.second)", (m1 / "result.md").read_text())
+            # `agent cancel` wins when it runs while the server checks the route: the job stays cancelled (a reply to
+            # main, which ran Sol in its session: cancelled, it no longer holds its MAI route)
+            jobs.save_job(m1, {**jobs.load_job(m1), "session": "ses_m",
+                               "runs": self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50))})
+            (m1 / "pending_reply.json").write_text(json.dumps({"message": "recheck", "inputs": [], "from": "o"}))
+            (m1 / "result.md").write_text("earlier result\n")
+            (m1 / "status").write_text("queued")
+
+            def cancelled_meanwhile(job, c):
+                (m1 / "status").write_text("cancelled")
+                return old[2](job, c)
+            server.route_problems = cancelled_meanwhile
+            server.schedule([], [None])
+            self.assertEqual((started, (m1 / "status").read_text(), (m1 / "result.md").read_text()),
+                             ([], "cancelled", "earlier result\n"))
+            self.assertEqual(routing.sibling_models({**base, "id": "s2", "route": {"slot": "second"}}, "reviewer", "main"),
+                             {"gpt-6.2-sol"})
+        finally:
+            server.start_job, routing.routing, server.route_problems = old
+
     def test_a_clean_stop_records_the_run_when_it_stops(self):
         job = {"id": "s1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,
                "started": "2026-12-22T10:00:00"}

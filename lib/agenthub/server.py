@@ -530,17 +530,20 @@ def schedule(running, rr, drain=False):
                     # in memory only: start_job saves it; a job held by the limits below is routed again next pass
                     job.update(harness=c["harness"], model=c["model"], effort=c.get("effort"))
                     job["route"]["bound"] = ckey(c)
-                elif job.get("route") and (d / "pending_reply.json").exists():
-                    # a reply or recovery continues on the bound route: another slot may count as that model by now
+                elif job.get("route"):
+                    # a routed job queued with its route bound restarts on it (a reply, a recovery in its session or
+                    # a rerun without one): another slot may count as that model by now
                     clash = route_problems(job, {"harness": job["harness"], "model": job["model"],
                                                  "effort": job.get("effort")})
                     if clash:
                         queued[name].remove(d)
-                        why = (f"reply not started: its route {job['harness']}/{job['model']} breaks a routing rule "
-                               f"now ({clash}); delegate a new {job['role']} instead")
-                        (d / "result.md").write_text(f"Summary: not continued — {why}\n\nSERVER: {why}\n\n"
-                                                     f"STATUS: blocked — {why}\n")
-                        finish(d, job, "blocked")  # no harness ran; the last turn's result stays in history/
+                        with job_lock(d):  # `agent cancel` may have run since the queue was read: keep its status
+                            if read(d / "status").strip() == "queued":
+                                why = (f"not restarted: its route {job['harness']}/{job['model']} breaks a routing "
+                                       f"rule now ({clash}); delegate a new {job['role']} instead")
+                                (d / "result.md").write_text(f"Summary: not continued — {why}\n\nSERVER: {why}\n\n"
+                                                             f"STATUS: blocked — {why}\n")
+                                finish(d, job, "blocked")  # no harness ran; a last turn's result stays in history/
                         continue
                 mine = [x for x in running if x["job"]["project"] == name and (x["job"]["role"] == "orchestrator") == orch]
                 if len(mine) >= (cfg["orchestrators"] if orch else cfg["parallel"]):
