@@ -1324,7 +1324,10 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         start = json.dumps({"type": "step_start", "part": {"type": "step-start"}})
         err = json.dumps({"type": "error", "error": {"name": "APIError", "data": {
             "message": "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434"}}})
+        nested = json.loads(err)
+        nested["error"]["message"] = "Provider request failed"
         said = json.dumps({"type": "text", "part": {"type": "text", "text": "the test prints connection refused"}})
+        long_text = json.dumps({"type": "text", "part": {"type": "text", "text": "x" * 21000}})
         tool = json.dumps({"type": "tool_use", "part": {"type": "tool", "state": {"output": "connect ECONNREFUSED"}}})
         turn = "\n===== turn 1 10:00:00 =====\n"
 
@@ -1335,7 +1338,9 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
             return server.local_startup_failure(r), r
         refused = ("model", "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434")
         self.assertEqual(watch(start, err)[0], refused)
-        for answered in ((start, said, err), (start, tool, err)):  # the model answered first: never stopped
+        self.assertEqual(watch(start, json.dumps(nested))[0], refused)
+        for answered in ((start, said, err), (start, tool, err), (start, long_text, err),
+                         (start, '{"type": "step-finish"}', err)):
             hf, r = watch(*answered)
             self.assertEqual((hf, r.get("answered")), (None, True))
         self.assertIsNone(watch(start, err, r=r)[0])  # and off for that run from then on
@@ -1389,6 +1394,29 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         self.assertEqual({m["label"]: m["billed_usd"] for m in s["by_model"]},
                          {"opencode/local/qwen3:8b": 0.0, "opencode/mai-code-2": 0.5})
         self.assertIn("| opencode — local | 2 |", text)
+
+    def test_opencode_cost_and_usage_follow_a_provider_without_a_model_id(self):
+        job = {**self._oc("qwen3:8b", "local"), "turn": 1}
+
+        def step(cost, provider=None, model=None, message=None):
+            return json.dumps({"type": "step_finish", "part": {"type": "step-finish", "cost": cost,
+                                                               "providerID": provider, "modelID": model,
+                                                               "messageID": message}})
+
+        events = [step(0.5), step(0.00006, "p1"), step(0.00006, model="helper", message="m1"),
+                  json.dumps({"type": "text", "messageID": "m1", "providerID": "p1"})]
+        (self.d / "stdout.log").write_text("\n".join(events))
+        server.collect_result({"d": self.d, "job": job})
+        run = usage.run_record(self.d, job, "done")
+        self.assertEqual((self.d / "cost").read_text(), "0.0001")
+        self.assertEqual(run["cost_usd"], 0.0001)
+        self.assertEqual([key for key, _ in usage.run_parts(run)],
+                         [("opencode", "local", "qwen3:8b"), ("opencode", "p1", "qwen3:8b"),
+                          ("opencode", "p1", "helper")])
+        (self.d / "stdout.log").write_text("\n".join(events[:2]))
+        run = usage.run_record(self.d, job, "done")
+        costs = {key[1]: part["cost_usd"] for key, part in usage.run_parts(run)}
+        self.assertEqual(costs, {"local": 0.0, "p1": 0.0001})
 
     def test_a_busy_first_candidate_falls_to_an_idle_local_model_not_a_metered_one(self):
         local = self._oc("qwen3-coder:30b", "local")

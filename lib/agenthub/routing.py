@@ -510,17 +510,16 @@ def json_events(text):
 
 
 def opencode_error(e):
-    """The message of an opencode error event: error.message, or error.data.message as the AI SDK nests it."""
+    """Messages from an OpenCode error event, including the detail nested by the AI SDK."""
     err = e.get("error") if e.get("type") == "error" and isinstance(e.get("error"), dict) else {}
     data = err.get("data") if isinstance(err.get("data"), dict) else {}
-    msg = err.get("message") or data.get("message")
-    return msg if isinstance(msg, str) else None
+    return "\n".join(msg for msg in (err.get("message"), data.get("message")) if isinstance(msg, str))
 
 
 def turn_log(d, limit=20000):
     """The tail of run.log from the current turn's `===== turn` header (start_job writes one per turn)."""
-    text = read(d / "run.log")[-limit:]
-    return text[text.rfind("\n===== turn ") + 1:]
+    text = read(d / "run.log")
+    return text[text.rfind("\n===== turn ") + 1:][-limit:]
 
 
 def connect_line(text):

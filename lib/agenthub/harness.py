@@ -108,14 +108,14 @@ def opencode_own(e, part):
 
 
 def opencode_models(events):
-    """{message: (model, provider)} from any opencode event naming a model (a step may name none itself)."""
+    """Model and provider metadata by OpenCode message, assembled from the events that carry it."""
     named = {}
     for e in events:
         p = e.get("part") or {}
         key, (mid, provider) = opencode_message(e, p), opencode_own(e, p)
-        if key[1] and mid:
+        if key[1] and (mid or provider):
             old_model, old_provider = named.get(key, (None, None))
-            named[key] = mid, provider or (old_provider if mid == old_model else None)
+            named[key] = mid or old_model, provider or (old_provider if old_model in (None, mid) else None)
     return named
 
 
@@ -125,7 +125,7 @@ def opencode_step(e, part, named):
     mid, provider = opencode_own(e, part)
     message_model, message_provider = named.get(opencode_message(e, part), (None, None))
     mid = mid or message_model
-    return mid, provider or (message_provider if mid == message_model else None)
+    return mid, provider or (message_provider if message_model in (None, mid) else None)
 
 
 def collect_result(r):

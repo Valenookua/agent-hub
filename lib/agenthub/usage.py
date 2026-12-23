@@ -27,7 +27,7 @@ def _events(raw):
             yield e
 
 
-def run_usage(harness, raw, session=None):
+def run_usage(harness, raw, session=None, route_provider=None):
     """Tokens of one harness run from its stdout. input = not cached, cached = cache reads, output incl. reasoning.
     cost_usd: what the harness reports (opencode: billed credits; claude-code: notional, the plan pays).
     models: the same numbers per model id as the harness reported it (agy's init event, Claude's per-result usage,
@@ -90,16 +90,17 @@ def run_usage(harness, raw, session=None):
             if e.get("type") == "text":
                 texts[key] = None
         final = opencode_answer(texts, main)
-        if final in named:
+        if final in named and named[final][0]:
             u["primary_model"] = named[final][0]
         for e in events:
             p = e.get("part") or {}
             if p.get("type") == "step-finish":
+                mid, provider = opencode_step(e, p, named)
+                cost = 0 if is_local(provider or route_provider) else p.get("cost") or 0
                 t = p.get("tokens") or {}
                 step = (t.get("input") or 0, (t.get("cache") or {}).get("read") or 0,
-                        (t.get("output") or 0) + (t.get("reasoning") or 0), p.get("cost") or 0)
+                        (t.get("output") or 0) + (t.get("reasoning") or 0), cost)
                 u["input"] += step[0]; u["cached"] += step[1]; u["output"] += step[2]; u["cost_usd"] += step[3]
-                mid, provider = opencode_step(e, p, named)
                 # kept apart: an OpenRouter modelID such as x-ai/grok-4.7 names no provider
                 per_model(mid, *step, provider=provider)
     elif harness == "claude-code":
@@ -120,7 +121,7 @@ def run_usage(harness, raw, session=None):
                         per_model(mid, (m.get("inputTokens") or 0) + (m.get("cacheCreationInputTokens") or 0),
                                   m.get("cacheReadInputTokens") or 0, m.get("outputTokens") or 0, m.get("costUSD") or 0)
     u["cost_usd"] = round(u["cost_usd"], 4)
-    if any(m["model"] for m in models.values()):  # at least one model id reported
+    if any(m["model"] or m.get("provider") for m in models.values()):
         u["models"] = list(models.values())
     return u
 
@@ -136,20 +137,13 @@ def run_record(d, job, status):
     """One entry for job.json `runs`: who ran, how long, what it used."""
     t1 = now().isoformat(timespec="seconds")
     h, model = job.get("harness"), job.get("model")
-    rec = {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model, job.get("provider"))[1],
-           "effort": job.get("effort"), "started": job.get("started"), "finished": t1,
-           "seconds": _secs(job.get("started"), t1), "status": status,
-           # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
-           **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
-           **run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session"))}
-    # the local provider costs nothing, whatever price the harness reports: per part (its own provider, else the
-    # route's), the run then costs the sum of its parts; a run that names no parts follows its route
-    free = [m for m in rec.get("models") or [] if is_local(m.get("provider") or rec["provider"])]
-    for m in free:
-        m["cost_usd"] = 0.0
-    if free or (is_local(rec["provider"]) and not rec.get("models")):
-        rec["cost_usd"] = round(sum(m["cost_usd"] for m in rec.get("models") or []), 4)
-    return rec
+    return {"turn": job.get("turn"), "harness": h, "model": model,
+            "provider": model_key(h, model, job.get("provider"))[1],
+            "effort": job.get("effort"), "started": job.get("started"), "finished": t1,
+            "seconds": _secs(job.get("started"), t1), "status": status,
+            # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
+            **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
+            **run_usage(h, read(d / "stdout.log"), job.get("session"), provider_of(job))}
 
 
 def job_runs(d, job, status):
@@ -263,8 +257,8 @@ def run_parts(r, job=None):
         # a reported id is never split at "/" (OpenRouter's x-ai/grok-4.7 is a model, not provider x-ai): the provider
         # is the one reported with it (opencode records it, None when the event named none), else the route's
         mid = m.get("model")
-        key = (routed_key[0], (m.get("provider") or routed_key[1]).lower(), canonical_model(mid) or "?") if mid \
-            else routed_key
+        key = (routed_key[0], (m.get("provider") or routed_key[1]).lower(),
+               (canonical_model(mid) or "?") if mid else routed_key[2])
         mid = mid or routed
         g = groups.setdefault(key, {"ids": [], **{k: 0 for k in (*TOKENS, "cost_usd")}})
         g["ids"] += [mid] if mid and mid not in g["ids"] else []
