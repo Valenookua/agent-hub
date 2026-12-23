@@ -314,8 +314,8 @@ def make_ui_handler(port, repo=None):
                 if u.path in ("/favicon.svg", "/favicon.ico"):  # Chrome also asks for /favicon.ico on its own
                     return self.send(200, read(FAVICON_FILE), "image/svg+xml")
                 if u.path == "/api/jobs":
-                    projects = [{"name": c["name"], "paused": c["paused"], "work": c.get("work", False),
-                                 "parallel": c["parallel"]} for c in all_projects()]
+                    projects = [{"name": c["name"], "paused": c["paused"], "tags": t, "work": "work" in t,
+                                 "parallel": c["parallel"]} for c in all_projects() for t in [project_tags(c)]]
                     return self.send(200, json.dumps({"projects": projects, "jobs": all_jobs(), "tasks": all_tasks(),
                                                       "server": server_pid(), "quota": quota_view()}), "application/json")
                 if u.path == "/api/stream":

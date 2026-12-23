@@ -524,7 +524,7 @@ class Units(unittest.TestCase):
         from unittest import mock
         P, repo = "pu", TMP / "pu-repo"
         repo.mkdir()
-        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo)})
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo), "tags": ["client"]})
 
         def printed(fn, **a):
             out = io.StringIO()
@@ -541,6 +541,8 @@ class Units(unittest.TestCase):
             got = {u: self._http_get(H, u) for u in (f"/api/task?project={P}&name={tf.name}", f"/api/stats?project={P}",
                                                      "/api/jobs")}
         self.assertEqual([c for c, _, _ in got.values()], [200, 200, 200])  # old records render too
+        self.assertIn(("pu", ["client"], False),  # the tags the UI filters on
+                      [(p["name"], p["tags"], p["work"]) for p in json.loads(got["/api/jobs"][2])["projects"]])
         ui_task, ui_stats = (json.loads(got[u][2]) for u in list(got)[:2])
         pick = lambda ms: [(m["label"], m["runs"], m["seconds"], m["tokens"], m["cost_usd"], m["billed_usd"],
                             m["plan_usd"], sorted(m["ids"])) for m in ms]
@@ -566,12 +568,17 @@ class Units(unittest.TestCase):
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
+        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok|tagMatch)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
         p = subprocess.run(["node", "-e", js + "\nconst d=JSON.parse(require('fs').readFileSync(0,'utf8'));let out;"
                             + expr + ";process.stdout.write(JSON.stringify(out))"],
                            input=json.dumps(data), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
+
+    def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
+        self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"
+                                         "tagMatch(undefined,['a']),tagMatch({tags:['c']},['a']),tagMatch({},['a'])]"),
+                         [True, True, False, False, False])  # unregistered projects have no tags
 
     def test_the_ui_prints_usage_numbers_as_the_cli_does(self):
         n = [0, 7, 999, 1000, 1499, 1500, 2500, 3500, 999499, 999500, 999999, 1000000, 1234567, 1235000, 9995000, 123456789]
