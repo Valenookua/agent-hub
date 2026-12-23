@@ -16,8 +16,9 @@ config/                     ← you edit, agents only read (the built copy in ~/
   routing.json              harness/model priority per role and slot (the server's source of truth)
   models.md                 explanations, rules, a table generated from routing.json
   limits.json               parallel jobs per harness, applied without a restart
-  roles/<role>.md           project-owner, orchestrator, analyst, explorer, architect, researcher, implementer, reviewer, tracker
-  skills/<name>.md          flat skills: project-owner, spec, explore, design, research, implement, review, feature-dev, tracker
+  canvas.json               the pinned Canvas renderer: context-canvas release tag, ZIP URL, sha256 of the ZIP and the renderer
+  roles/<role>.md           project-owner, orchestrator, analyst, explorer, architect, researcher, implementer, reviewer, tracker, reporter
+  skills/<name>.md          flat skills: project-owner, spec, explore, design, research, implement, review, feature-dev, tracker, canvas-report
 bin/
   agent                     entry point of the delegation server (login service); code in lib/agenthub/
   ui.html                   the web panel page
@@ -37,6 +38,7 @@ lib/agenthub/               server code, modules in dependency order (each impor
   stats.py                  role statistics: findings that held up, success rate, rework (agent stats)
   live.py                   readable live output (agent tail, the Live tab)
   web.py                    web panel (read-only, localhost)
+  report.py                 Canvas reports: the pinned renderer, the reporter's checked input, sandboxed builds, versions
   server.py                 server: start, finish, fallback, recovery, scheduler, main loop
   cli.py                    commands and argparse
 tests/                      offline tests with fake harnesses, CLI contract, live memory test
@@ -48,9 +50,11 @@ local.example.json          template for ~/agent-hub/local.json
   local.json                private: work repositories and harnesses forbidden there, the OpenCode provider
   routing.local.json        optional, private: this machine's routing; replaces config/routing.json as a whole
   bin -> <repo>/bin         so ~/agent-hub/bin/agent keeps working
+  vendor/context-canvas/<tag>/  the Canvas renderer, unpacked by install.sh after both digests matched
   state/                    ← written by the server
     jobs/<project>/<id>/    job queue
     worktrees/<project>/    agent branches
+    reports/<project>/      Canvas reports: <reporter-id>/ (published once), requests/ (provenance), diagnostics/
     run/                    service pid and log
   logs/<project>/           ← journals, the agents' shared memory
     project.md              goals, architecture, priorities (kept by the project-owner)
@@ -140,6 +144,28 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 - `agent check <orchestrator-id>` — the pipeline rules the server flags when the orchestrator finishes (reviews, size budget).
 - Logs: every job writes a `Summary:` line (the first line of its result); the server adds status, duration, cost and the failure reason (`PROBLEM:`).
 
+## Canvas reports
+
+`agent report <orchestrator-id|branch>` (the project-owner, after accepting a branch; the branch form uses the project of the current folder) queues a **reporter** for the branch's current head and prints its id. There is one version per head: asking again prints the published URL, or the id of the reporter already queued or blocked for it.
+
+- The reporter is read-only. Its only input is `facts.json` (branch, base, head, findings with their ledger outcomes, task and result files), and it returns one ```` ```json canvas-report ```` block (format: `config/skills/canvas-report.md`). It writes no files.
+- The server rebuilds each language's page input from that block through an allowlist, before any renderer process starts:
+  - code excerpts are read from git at the recorded head (regular UTF-8 files only), with the lines the branch added marked;
+  - finding cards get their badge, author and ledger line from the ledger, and every settled finding needs exactly one card;
+  - model text is escaped, and local paths become `<repo>`, `<hub>` or `~`;
+  - names of other projects and of work organisations or folders are refused, naming only the field.
+- Build:
+  - the renderer pinned in `config/canvas.json` is checked against its digest before every run;
+  - it runs under `/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)'` and Node's permission model (`--permission`, Node ≥ 22.13; tested with 24.10): it may read the renderer and its staging folder and write only that folder; no child processes or workers;
+  - a probe under the same sandbox checks both before every build. If `sandbox-exec` is missing or cannot apply its profile, or the probe fails, the build is refused; there is no unsandboxed fallback;
+  - the environment is minimal; each run has 60 s and 64 KiB of output, the whole build 150 s;
+  - the build runs in a server thread, so other jobs go on meanwhile.
+- Publication:
+  - one rename into `state/reports/<project>/<reporter-id>/` (`meta.json`, `en|uk/review.json`, `en|uk/index.html`), never replaced;
+  - a failed build keeps earlier versions; the job ends `blocked` with a short, scrubbed excerpt, and the full capped output goes to `diagnostics/<id>.log`;
+  - `agent reply <id> "…"` lets the reporter fix its block, and the server rebuilds under the same id.
+- The renderer is installed by `bin/install.sh`: download, ZIP and renderer digests, plain members only. Offline or with a mismatching ZIP it only warns, and an installed good version is kept.
+
 ## Restarts and recovery
 
 - `agent server reload` — new code without stopping jobs: the server exits, launchd starts a new one, which adopts the running harness processes. The easiest way to update.
@@ -154,5 +180,9 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 bin/selftest          # offline (fake harnesses) + CLI contract: free, about 2 minutes
 bin/selftest --live   # + live test: each harness on its cheapest model, a memory task through agent reply
 ```
+
+Canvas reports:
+- `AGENT_CANVAS_ZIP=<path of the pinned renderer ZIP> bin/selftest` adds the tests with the real renderer and node.
+- `test_host_sandbox_exec_denies_the_network` checks the real `sandbox-exec` profile with the real probe. It is skipped inside agent sandboxes, where nested profiles are not permitted (`sandbox_apply`), so run `bin/selftest` on the host after changing it.
 
 **After updating any harness**, run `bin/selftest`. The contract tests check that each CLI still has every flag `bin/agent` relies on and that the models named in `models.md` are still offered.

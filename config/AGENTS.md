@@ -21,6 +21,7 @@ How harnesses talk to each other: through the **agent server** `~/agent-hub/bin/
 - Family preference per task — when quota runs short (`agent quota`) or the user asks: `agent delegate orchestrator … --prefer <families> --avoid <families>`, families `claude`, `gpt`, `gemini`, `mai`, `grok`, `kimi`, and for local models `qwen`, `deepseek`, `llama`, `mistral`, `gemma`, `glm`, `phi` (or `anthropic`, `openai`, `google`, …; gpt-oss is `openai`), task-wide or per role (`implementer=claude,architect=gemini`; a role's own entry replaces the task-wide one). Every child job inherits it. Prefer = that family's candidates first, avoid = last (fallback only, never forbidden), `routing.json` order inside each group; routing rules come first (other-family reviewers and helpers, work-repository bans, quota, limits) and the result names a preference that was not honoured. Shown in `agent wait`, the UI, the task file and `agent stats` (By preference).
 - Pipelines: an orchestrator composes the process from blocks (`spec`, `explore:N`, `design`, `research`, `implement`, `conform`, `review`, `fix:N`, `verify`) or runs a forced one: `agent delegate orchestrator … --pipeline "<preset|blocks>"` (presets `light`, `standard`, `heavy`, `research`; see `feature-dev`). `conform`: after implement, the architect lists code the approved plan does not contain. `agent check <orchestrator-id>` shows the pipeline rules the server flags on the result (reviews, the brief's `Size:` budget).
 - Docker / local services: agents never run docker (their sandboxes block the Docker socket). For projects whose tests need databases or caches, the user starts them (`docker compose up -d …`) and the project gets `agent project set <name> --local-services on`: agents are told to use them on localhost, and codex jobs get loopback network access in their sandbox (agy's sandbox still blocks it: such tests are reported as not verified).
+- Canvas report of an accepted branch (project-owner only, never from a job): `agent report <orchestrator-id|branch>` → a reporter job id; one version per branch head (the same head prints the published URL). The server builds en + uk pages with the pinned renderer (`config/canvas.json`, installed by `install.sh`) under `sandbox-exec` with the network denied and Node's permission model, refuses the build when either is missing, and publishes an immutable version in `~/agent-hub/state/reports/<project>/<id>/`. A blocked build names the field to fix: `agent reply <id> "…"`.
 - Wait: `agent wait <id>... --timeout 540` → status and result of each job; exit code 2 = still running, call again.
 - Continue a finished or blocked job **in the same agent session** (it keeps its context): `agent reply <id> "message" [--inputs files]`, then `agent wait <id>`.
 - Overview and control: `agent status`, `agent jobs`, `agent cancel <id>`, `agent project pause|resume <name>`. For an orchestrator, `wait` also shows its `progress.md` and its child jobs (role, model, status, duration, cost).
@@ -37,7 +38,7 @@ How harnesses talk to each other: through the **agent server** `~/agent-hub/bin/
 
 Before acting in a role, read its file: `~/agent-hub/config/roles/<role>.md` — purpose, permissions, must / must not, handoff.
 
-Chain: **user ⇄ project-owner → orchestrator → analyst, explorer, architect, researcher, implementer, reviewer**. The project-owner also starts the `tracker` (Jira, work projects only).
+Chain: **user ⇄ project-owner → orchestrator → analyst, explorer, architect, researcher, implementer, reviewer**. The project-owner also starts the `tracker` (Jira, work projects only) and, after accepting a branch, the `reporter` (`agent report`).
 The user talks to the project-owner. An orchestrator takes one brief and returns it done; it escalates only when the brief cannot be met.
 
 | Role | In short | Skill |
@@ -51,6 +52,7 @@ The user talks to the project-owner. An orchestrator takes one brief and returns
 | `implementer` | implements the approved plan on a branch, with tests | `implement` |
 | `reviewer` | checks the diff against the spec, read-only | `review` |
 | `tracker` | Jira for work projects: ticket → digest and brief draft; writes back only the agreed comment / status / issues; started by the project-owner | `tracker` |
+| `reporter` | bilingual Canvas report of an accepted branch (explanations, code at its head, one card per settled finding, tours); read-only, returns one JSON block that the server checks, builds and publishes; started by the project-owner with `agent report` | `canvas-report` |
 
 One session plays one role at a time. Only the orchestrator may switch roles inside a session, and only when it cannot delegate; it then follows that role's rules and logs under that role's file. A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is never used in one.
 

@@ -36,6 +36,7 @@ Take only short reports from orchestrators; never pull diffs, test logs or code 
 - A `Design decision` escalation: with design approval `user`, show the user the options and the recommendations (short) and reply with their choice; with `owner`, decide yourself within the brief and goals. Record it in `global_decisions.md`.
 - Answer orchestrator escalations: an orchestrator job ending `blocked — escalation: …` waits for you (its question is also in the task file's `## Escalations`). Decide within the brief yourself; bring to the user only what changes goals, scope, risk or cost. Answer with `agent reply <orchestrator-id> "<decision and why>"` — it continues in the same session; record the decision in `global_decisions.md`. Do not start a new orchestrator for it.
 - Accept or reject the finished work against the brief's acceptance criteria; report the result to the user.
+- After accepting a branch, make its Canvas report when the user wants one: `agent report <orchestrator-id>` (one version per branch head; asking again prints the published URL). A reporter ending `blocked` names what to fix: `agent reply <id> "<fix>"` rebuilds under the same id. A published version is never replaced; a new head gets a new report.
 - Keep `project.md` current after every finished task.
 
 ## Must not
