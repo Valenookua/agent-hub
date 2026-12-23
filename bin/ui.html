@@ -137,32 +137,21 @@ const FAILISH=['failed','timeout','blocked','rejected','cancelled'];
 // groups of attempts start collapsed: for them the set stores "expanded"
 function gOpen(k){return COLL.has(k)}
 // chronological steps of an orchestrator: consecutive jobs of the same role form one step (pairs, parallel explorers)
-// a job continued with `agent reply` appears once per turn, where that turn ran (same id, _t = turn, _of = turns);
-// with branch b only its views there (branch_views: per turn, from that turn's runs on b), or the neutral row
-function turnViews(k,b){if(b&&onB(k,b)){const vs=k.on[b];
-  return vs.map(v=>Object.assign(jobOn(k,b),{turn:v.n,harness:v.harness,model:v.model,effort:v.effort,status:v.status,seconds:v.seconds,tokens:v.tokens,
-   cost:v.cost?v.cost.toFixed(4):null,first:v.first,status_line:v.last?k.status_line:'',
-   preference_note:v.last?k.preference_note:null,by_preference:v.last&&v.by_preference,_t:v.n||1,_of:vs.length,_start:v.start||k.created||''}))}
- if(b&&!onB(k,b))k=neutral(k);
- if(!(k.turns&&k.turns.length>1))return [Object.assign({},k,{_t:k.turn||1,_of:1,_start:k.created||''})];
+// a job continued with `agent reply` appears once per turn, where that turn ran (same id, _t = turn, _of = turns)
+function turnViews(k){if(!(k.turns&&k.turns.length>1))return [Object.assign({},k,{_t:k.turn||1,_of:1,_start:k.created||''})];
  return k.turns.map(t=>Object.assign({},k,{turn:t.n,status:t.status,seconds:t.seconds,tokens:t.tokens,first:t.first||k.first,_t:t.n,_of:k.turns.length,_start:t.start||k.created||''}))}
-// branches come from the server's run records (branch_views); NOB: runs with none recorded, shown as "unknown"
+// branch filter: a whole job counts on one branch (ran_on: --branch, else the checkout at its first start; later
+// turns and fallbacks keep it); NOB: none recorded or found, shown as "unknown"; a job that never started is on none
 const NOB='(no branch)';
 function bLabel(b){return b===NOB?'unknown':b}
-function onB(j,b){return (j.branches||[]).includes(b)}
-// a job that did not run on b, shown only to keep the tree: role and id, nothing of another branch
+function onB(j,b){return j.ran_on===b}
+// a job on another branch, shown only to keep the tree: role and id, nothing of that branch
 function neutral(k){return Object.assign({},k,{status:'other branch',harness:'',model:'',effort:null,seconds:null,tokens:null,cost:null,first:'',task:'',
  status_line:'',preference_note:null,by_preference:false,turn:0,turns:[],_neutral:true})}
-// a job as it ran on b: model, status, time, tokens and cost of its views there only; the latest attempt's result
-// lines only if that attempt ran on b.
-function jobOn(k,b){if(!b)return k;if(!onB(k,b))return neutral(k);
- const vs=k.on[b],v=vs[vs.length-1],L=vs.some(x=>x.last),sum=f=>vs.reduce((a,x)=>a+(x[f]||0),0),c=sum('cost');
- return Object.assign({},k,{harness:v.harness,model:v.model,effort:v.effort,status:v.status,turn:v.n,seconds:sum('seconds'),tokens:sum('tokens'),cost:c?c.toFixed(4):null,
-  first:L?k.first:'',status_line:L?k.status_line:'',preference_note:L?k.preference_note:null,by_preference:L&&v.by_preference})}
-// what a project shows on b: the jobs that ran there plus their ancestors (the tree), each as it ran on b
+// what a project shows on b: its jobs there plus their ancestors (the tree), the ancestors on other branches neutral
 function branchView(all,b){if(!b)return all;const byId=Object.fromEntries(all.map(j=>[j.id,j])),keep=new Set();
  for(const j of all)if(onB(j,b))for(let x=j;x&&!keep.has(x.id);x=byId[x.parent])keep.add(x.id);
- return all.filter(j=>keep.has(j.id)).map(j=>jobOn(j,b))}
+ return all.filter(j=>keep.has(j.id)).map(j=>onB(j,b)?j:neutral(j))}
 // on a branch, tasks follow agent usage's membership: every task file a job or one of its ancestors names
 function tasksOf(all){const byId=Object.fromEntries(all.map(j=>[j.id,j]));
  return j=>{const s=new Set();for(let x=j;x;x=byId[x.parent])for(const t of x.task_files||[])s.add(t);return s}}
@@ -171,7 +160,7 @@ function topsOf(js,f,mem){const byId=Object.fromEntries(js.map(j=>[j.id,j]));ret
 // task files that hold a job that ran on b
 function bTasks(all,b){const mem=tasksOf(all);return new Set(all.filter(j=>onB(j,b)).flatMap(j=>[...mem(j)]))}
 function branchList(all,files){const mem=tasksOf(all),m=new Map();
- for(const j of all)for(const b of j.branches||[]){if(!m.has(b))m.set(b,new Set());for(const t of mem(j))if(!files||files.has(t))m.get(b).add(t)}
+ for(const j of all){const b=j.ran_on;if(!b)continue;if(!m.has(b))m.set(b,new Set());for(const t of mem(j))if(!files||files.has(t))m.get(b).add(t)}
  return [...m].map(([b,s])=>({branch:b,tasks:s.size})).sort((x,y)=>(x.branch===NOB)-(y.branch===NOB)||(x.branch<y.branch?-1:1))}
 function branchSel(p,all,cls){const w=el('div',cls||'bsel'),s=el('select'),cur=F.branch[p]||'';
  const bl=branchList(all,new Set((data.tasks||[]).filter(t=>t.project===p).map(t=>t.file)));
@@ -182,7 +171,7 @@ function branchSel(p,all,cls){const w=el('div',cls||'bsel'),s=el('select'),cur=F
  w.append(el('span','','⎇'),s);return w}
 function openJob(x,ev){if(ev)ev.stopPropagation();sel={project:x.project,id:x.id,turn:x._of>1?x._t:null};if(sel.turn)tab='history';render();loadDetail()}
 function isSel(j){return sel&&sel.id===j.id&&(!sel.turn||!(j._of>1)||sel.turn===j._t)}
-function stepsOf(jobs,id,b){const kids=jobs.filter(x=>x.parent===id).flatMap(k=>turnViews(k,b)).sort((a,b)=>a._start<b._start?-1:a._start>b._start?1:(a.id<b.id?-1:1)),out=[];
+function stepsOf(jobs,id){const kids=jobs.filter(x=>x.parent===id).flatMap(turnViews).sort((a,b)=>a._start<b._start?-1:a._start>b._start?1:(a.id<b.id?-1:1)),out=[];
  let reviews=0,fixes=0;
  for(const k of kids){const last=out[out.length-1];if(last&&last.role===k.role){last.jobs.push(k);continue}
   let label='';if((k.role==='implementer'||k.role==='researcher')&&reviews){fixes++;label='fix '+fixes}else if(k.role==='reviewer'){reviews++;if(fixes)label='re-review '+fixes}
@@ -208,11 +197,11 @@ function groupRow(key,role,list,step){const last=list[list.length-1],r=el('div',
   c.onclick=ev=>openJob(x,ev);chips.append(c)}
  r.append(l1,chips,el('div','l2',FAILISH.includes(last.status)||last.status==='done'?(last.first||last.task):last.task));
  r.onclick=()=>toggle(key);return r}
-function stages(jobs,id,b){const box=el('div','kids');
- for(const s of stepsOf(jobs,id,b)){const list=s.jobs;
-  if(list.length===1){box.append(jobRow(list[0],jobs,s));if(!isColl('j:'+list[0].id)&&jobs.some(x=>x.parent===list[0].id))box.append(stages(jobs,list[0].id,b));continue}
+function stages(jobs,id){const box=el('div','kids');
+ for(const s of stepsOf(jobs,id)){const list=s.jobs;
+  if(list.length===1){box.append(jobRow(list[0],jobs,s));if(!isColl('j:'+list[0].id)&&jobs.some(x=>x.parent===list[0].id))box.append(stages(jobs,list[0].id));continue}
   const key='s:'+id+':'+s.n;box.append(groupRow(key,s.role,list,s));
-  if(stepOpen(key,list.length)){const inner=el('div','kids');for(const k of list){inner.append(jobRow(k,jobs));if(!isColl('j:'+k.id)&&jobs.some(x=>x.parent===k.id))inner.append(stages(jobs,k.id,b))}box.append(inner)}}
+  if(stepOpen(key,list.length)){const inner=el('div','kids');for(const k of list){inner.append(jobRow(k,jobs));if(!isColl('j:'+k.id)&&jobs.some(x=>x.parent===k.id))inner.append(stages(jobs,k.id))}box.append(inner)}}
  return box}
 // flow graph of one orchestrator: columns = steps in order, bus lines between columns
 const SCROLLERS='.gwrap,pre,.md table';
@@ -230,9 +219,9 @@ function cliTok(n){n=n||0;
   return (m%0.5===0.125?m-0.005:m).toFixed(2)+'M'}
  if(n<1e3)return String(n);const q=Math.floor(n/1e3),r=n%1e3;return (r>500||r===500&&q%2?q+1:q)+'K'}
 function fmtTok(n){return !n?'':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?Math.round(n/1e3)+'K':String(n)}
-function flowGraph(root,jobs,b){const steps=stepsOf(jobs,root.id,b),NS='http://www.w3.org/2000/svg';
+function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w3.org/2000/svg';
  const W=176,H=60,GX=56,GY=14,PAD=14,HEAD=22;
- const cols=[{role:root.role,label:'',jobs:[jobOn(root,b)],n:0},...steps];
+ const cols=[{role:root.role,label:'',jobs:[root],n:0},...steps];
  const maxN=Math.max(...cols.map(c=>c.jobs.length)),NARC=cols.reduce((n,c)=>n+c.jobs.filter(j=>j._of>1&&j._t>1).length,0),ARC=NARC?16+NARC*7:0;const width=PAD*2+cols.length*W+(cols.length-1)*GX,height=PAD*2+HEAD+maxN*H+(maxN-1)*GY+ARC;
  const svg=document.createElementNS(NS,'svg');svg.setAttribute('width',width);svg.setAttribute('height',height);
  const mk=(t,a,txt)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e};
@@ -267,7 +256,7 @@ function flowGraph(root,jobs,b){const steps=stepsOf(jobs,root.id,b),NS='http://w
  const hl=s=>{svg.classList.toggle('hl',!!s);svg.querySelectorAll('[data-s]').forEach(e=>e.classList.toggle('on',!!s&&e.dataset.s===s))};
  svg.querySelectorAll('g.node').forEach(g=>{g.onmouseenter=()=>hl(g.dataset.s);g.onmouseleave=()=>hl('')});
  const w=el('div','gwrap');w.append(svg);return w}
-function rootRows(L,roots,asc,b){for(const r of roots){L.append(jobRow(r,asc));if(!isColl('j:'+r.id)&&asc.some(x=>x.parent===r.id))L.append(stages(asc,r.id,b))}}
+function rootRows(L,roots,asc){for(const r of roots){L.append(jobRow(r,asc));if(!isColl('j:'+r.id)&&asc.some(x=>x.parent===r.id))L.append(stages(asc,r.id))}}
 function taskRow(t,jobsOfTask){const key='t:'+t.project+'/'+t.file,r=el('div','task'+(sel&&sel.task===t.file&&sel.project===t.project?' sel':''));
  const l1=el('div','l1');const tb=el('span','trk trk-'+(t.preset||(t.pipeline?'custom':'none')),t.pipeline?(t.preset||'custom')+(t.changed?' +':''):'pipeline?');tb.title='pipeline: '+(t.pipeline||'not chosen yet')+' — '+t.how+(t.changed?' (extended from: '+t.started_as+')':'');
  l1.append(caret(key,1),tb,el('span','ttl',t.title),el('span','sp'));
@@ -275,7 +264,7 @@ function taskRow(t,jobsOfTask){const key='t:'+t.project+'/'+t.file,r=el('div','t
  l1.append(el('span','m',jobsOfTask.filter(x=>!x._neutral).length+' jobs'+(run?', '+run+' running':'')));if(t.status)l1.append(el('span','st task-'+t.status,t.status));
  const l2=el('div','l2',t.file),brs=taskBranches(jobsOfTask);if(brs.length){const b=el('span','br','⎇ '+brs.join(', '));b.title='branch'+(brs.length>1?'es':'')+' of this task';l2.append(b)}
  r.append(l1,l2);r.onclick=()=>{sel={project:t.project,task:t.file};render();loadDetail()};return r}
-function taskBranches(list){return [...new Set(list.flatMap(x=>x.branches||[]).filter(b=>b!==NOB))]}
+function taskBranches(list){return [...new Set(list.map(x=>x.branch).filter(Boolean))]}
 // ---- filters, attention, pipeline progress, findings, notifications
 const FINAL=['done','blocked','failed','timeout','cancelled','rejected','interrupted'];
 // tags: projects with any of them, as `agent project list --tag a --tag b`
@@ -289,12 +278,12 @@ function projOk(n){return tagMatch(data.projects.find(p=>p.name===n),F.tags)}
 function filtersOn(){return !!(F.q||F.status||F.role)}
 function words(h){return F.q.split(/\s+/).filter(Boolean).every(w=>h.includes(w))}
 function jobMatch(j){if(F.proj&&j.project!==F.proj)return false;if(!projOk(j.project))return false;
- const b=F.branch[j.project];if(b&&!onB(j,b))return false;j=jobOn(j,b);
+ const b=F.branch[j.project];if(b&&!onB(j,b))return false;
  if(F.status==='active'&&!['running','queued'].includes(j.status))return false;
  if(F.status==='failed'&&!FAILISH.includes(j.status))return false;
  if(F.status==='done'&&j.status!=='done')return false;
  if(F.role&&j.role!==F.role)return false;
- return !F.q||words([j.id,j.role,j.slot,j.task,j.first,j.harness,j.model,j.branch,j.task_file,j.status_line,...(j.branches||[])].join(' ').toLowerCase())}
+ return !F.q||words([j.id,j.role,j.slot,j.task,j.first,j.harness,j.model,j.branch,j.task_file,j.status_line].join(' ').toLowerCase())}
 function taskMatch(t){if(F.proj&&t.project!==F.proj)return false;if(F.status||F.role||!F.q||!projOk(t.project))return false;
  const b=F.branch[t.project];if(b&&!bTasks(data.jobs.filter(j=>j.project===t.project),b).has(t.file))return false;
  return words([t.title,t.file,t.pipeline,t.status].join(' ').toLowerCase())}
@@ -324,8 +313,8 @@ function attention(d,all){const out=[],byId=Object.fromEntries(d.jobs.map(j=>[j.
   const roots=d.jobs.filter(j=>j.project===t.project&&j.role==='orchestrator'&&j.task_file===t.file).sort((a,b)=>a.id<b.id?-1:1),last=roots[roots.length-1];
   if(last&&last.status==='done')out.push({key:['accept',t.project,t.file,last.id].join(':'),kind:'accept',project:t.project,task:t,title:t.title,
    text:'finished — not accepted by the project-owner yet (Status: '+(t.status||'—')+')',when:last.created})}
- // a project's branch: a job item if its latest attempt ran there, a task item if the task has a job there
- const brOk=a=>{const b=F.branch[a.project];return !b||(a.job?a.job.latest===b:bTasks(d.jobs.filter(j=>j.project===a.project),b).has(a.task.file))};
+ // a project's branch: a job item if the job is on it, a task item if the task has a job on it
+ const brOk=a=>{const b=F.branch[a.project];return !b||(a.job?onB(a.job,b):bTasks(d.jobs.filter(j=>j.project===a.project),b).has(a.task.file))};
  return all?out:out.filter(a=>!DISMISSED.has(a.key)&&(!F.proj||a.project===F.proj)&&projOk(a.project)&&brOk(a))}
 function attnBox(items){const b=el('div','attn'),open=!COLL.has('attn');const h=el('div','ah',(open?'▾ ':'▸ ')+'Needs attention ('+items.length+')');
  h.onclick=()=>toggle('attn');b.append(h);if(!open)return b;
@@ -339,9 +328,9 @@ const BLOCK_ROLE={spec:'analyst',explore:'explorer',design:'architect',research:
 function pipeState(list,rootFinal){if(!list.length)return rootFinal?'skipped':'pending';
  if(list.some(x=>['running','queued'].includes(x.status)))return 'running';return list.some(x=>x.status==='done')?'done':'failed'}
 function pipeOf(root){if(root.pipeline)return root.pipeline;const t=(data.tasks||[]).find(t=>t.project===root.project&&t.file===root.task_file);return t?t.pipeline:null}
-function pipelineBar(pipe,root,jobs,b){const w=el('div','pipe');w.append(el('span','m','pipeline:'));
+function pipelineBar(pipe,root,jobs){const w=el('div','pipe');w.append(el('span','m','pipeline:'));
  if(!pipe){w.append(el('span','pb pending','not chosen yet'));return w}
- const steps=stepsOf(jobs.filter(j=>!j._neutral),root.id,b),rootFinal=FINAL.includes(root.status),used=new Set();
+ const steps=stepsOf(jobs.filter(j=>!j._neutral),root.id),rootFinal=FINAL.includes(root.status),used=new Set();
  pipe.split(/\s*>\s*/).forEach((b,i)=>{const [name,arg]=b.split(':');let list=[],label=b,st;
   if(name==='fix'){const ss=steps.filter(s=>/^(fix|re-review) /.test(s.label)),n=steps.filter(s=>/^fix /.test(s.label)).length;
    list=ss.flatMap(s=>s.jobs);label='fix '+n+'/'+arg;st=n?pipeState(list,rootFinal):(rootFinal?'done':'pending')}
@@ -393,7 +382,7 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   for(const t of ts){const box=el('div','tbox'),pj=tree(t.project),m=F.branch[t.project]&&tasksOf(pj),
    ids=new Set(m?pj.filter(j=>m(j).has(t.file)).map(j=>j.id):pj.filter(j=>j.task_file===t.file).flatMap(r=>[r.id,...descendants(pj,r.id).map(j=>j.id)]));
    box.append(taskRow(t,pj.filter(j=>ids.has(j.id))));L.append(box)}
-  for(const j of js.slice(0,300))L.append(jobRow(jobOn(j,F.branch[j.project]),tree(j.project)));return}
+  for(const j of js.slice(0,300))L.append(jobRow(j,tree(j.project)));return}
  const cut=Date.now()-864e5,old=$('#hideold').checked;
  const names=[...new Set([...data.projects.map(p=>p.name),...data.jobs.map(j=>j.project)])];
  for(const n of names){if(F.proj&&n!==F.proj)continue;if(!projOk(n))continue;
@@ -408,7 +397,7 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   for(const [v,k,c] of [[tasks.length,'tasks'],[jobs.filter(j=>!j._neutral).length,'jobs'],[run,'running',run?'on':''],[q,'queued',q?'on':''],[p?p.parallel:'–','parallel']]){const s=el('span','pm'+(c?' '+c:''));s.append(el('b','',String(v)),document.createTextNode(' '+k));pm.append(s)}
   h.append(el('span','pbreak'),pm);h.onclick=()=>toggle('p:'+n);L.append(h);
   if(isColl('p:'+n))continue;
-  if(br||all.some(j=>j.branches?.length))L.append(branchSel(n,all,'pbr'));
+  if(br||all.some(j=>j.ran_on))L.append(branchSel(n,all,'pbr'));
   const asc=[...jobs].sort((a,b)=>a.id<b.id?-1:1),byId=Object.fromEntries(asc.map(j=>[j.id,j]));
   const rootOf=j=>{let x=j;while(x.parent&&byId[x.parent])x=byId[x.parent];return x};
   const taskOf=j=>rootOf(j).task_file,inT=(j,f)=>br?mem(j).has(f):taskOf(j)===f;
@@ -416,12 +405,12 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   const latest=t=>Math.max(t.mtime*1000,...asc.filter(j=>inT(j,t.file)).map(j=>new Date(j.created).getTime()));
   for(const t of [...tasks].sort((a,b)=>latest(b)-latest(a))){const tj=asc.filter(j=>inT(j,t.file));
    const box=el('div','tbox');box.append(taskRow(t,tj));L.append(box);
-   if(!isColl('t:'+n+'/'+t.file))rootRows(box,br?topsOf(asc,t.file,mem).reverse():roots.filter(r=>r.task_file===t.file),asc,br)}
+   if(!isColl('t:'+n+'/'+t.file))rootRows(box,br?topsOf(asc,t.file,mem).reverse():roots.filter(r=>r.task_file===t.file),asc)}
   const otherJobs=br?branchView(asc.filter(j=>!tasks.some(t=>inT(j,t.file))),br):asc;
   const other=br?otherJobs.filter(j=>!otherJobs.some(p=>p.id===j.parent)).reverse():roots.filter(r=>!tasks.some(t=>t.file===r.task_file));
   if(other.length){const key='o:'+n,oh=el('div','task');const l1=el('div','l1');
    l1.append(caret(key,1),el('span','ttl','Other jobs'),el('span','sp'),el('span','m',(br?otherJobs.filter(j=>!j._neutral):other).length+' without a task file'));oh.append(l1);
-   oh.onclick=()=>toggle(key);const box=el('div','tbox');box.append(oh);L.append(box);if(!isColl(key))rootRows(box,other,otherJobs,br)}}}
+   oh.onclick=()=>toggle(key);const box=el('div','tbox');box.append(oh);L.append(box);if(!isColl(key))rootRows(box,other,otherJobs)}}}
 function setAll(collapse){if(!data)return;const keys=[...data.projects.map(p=>'p:'+p.name),...(data.tasks||[]).map(t=>'t:'+t.project+'/'+t.file),
  ...new Set(data.jobs.map(j=>'o:'+j.project)),...data.jobs.filter(j=>data.jobs.some(x=>x.parent===j.id)).map(j=>'j:'+j.id)];
  const parents=[...new Set(data.jobs.filter(j=>j.parent).map(j=>j.parent))];
@@ -474,12 +463,11 @@ async function loadTask(request){const b=F.branch[sel.project]||'';  // the pane
  if(t.usage&&t.usage.runs)D.append(usageStrip(t.usage),modelTable(t.usage.by_model||[],'mods:task',t.usage.time_split?SPLIT:''));
  const nf=(t.findings||[]).length,sw=el('div','viewsw');for(const [k,n] of [['graph','Flow graph'],['find','Findings'+(nf?' ('+nf+')':'')],['brief','Brief & report'],['res','Resources']]){const b=el('button',taskView===k?'on':'',n);b.onclick=()=>{taskView=k;localStorage.setItem('agenthub.taskview',k);loadDetail()};sw.append(b)}D.append(sw);
  if(taskView==='graph'){if(!roots.length)D.append(view(b?'(no jobs of this task ran on '+bLabel(b)+')':'(no orchestrator for this task yet)'));
-  for(const r of roots){if(roots.length>1)D.append(el('h3','',r.id+' · '+r.status));if(r.role==='orchestrator')D.append(pipelineBar(pipeOf(r),r,pj,b));D.append(flowGraph(r,pj,b))}}
+  for(const r of roots){if(roots.length>1)D.append(el('h3','',r.id+' · '+r.status));if(r.role==='orchestrator')D.append(pipelineBar(pipeOf(r),r,pj));D.append(flowGraph(r,pj))}}
  else if(taskView==='find')D.append(findingsView(t.findings,t.project));
  else if(taskView==='res')D.append(view(t.usage_md||'(no usage)'));else D.append(view(t.text));D.scrollTop=keepY;gRestore(D,keepX)}
 let es=null,esKey=null;
 function liveClose(){if(es){es.close();es=null;esKey=null}}
-function liveNotice(b){return view('(on another branch: the current attempt runs on '+bLabel(b)+')')}
 function liveOpen(j,D){const key=j.project+'/'+j.id;const bar=el('div','termbar'),dot=el('span','dot'),st=el('span','','connecting…');
  const endOnly=/end of turn/.test(j.output_mode||'');
  const mode=el('span','mode'+(endOnly?' warn':''),'output: '+(j.output_mode||'unknown'));
@@ -503,44 +491,32 @@ function liveOpen(j,D){const key=j.project+'/'+j.id;const bar=el('div','termbar'
  stream.onerror=()=>{st.textContent='disconnected';dot.className='dot off'}}
 async function loadDetail(force){if(force)lastDraw='';const request=++detailRequest;if(!sel)return;if(sel.overview){liveClose();return loadOverview(force,request)}
  if(sel.task){liveClose();return loadTask(request)}
- const b=F.branch[sel.project]||'',listed=b&&tab==='live'&&data?.jobs.find(x=>x.project===sel.project&&x.id===sel.id)?.latest;
- if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id){  // keep the live stream; do not re-render
-  if(!listed||listed===b)return;
-  liveClose();$('#detail .live-output')?.replaceChildren(liveNotice(listed));lastDraw=''}
- liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));
+ if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id)return;  // keep the live stream; do not re-render
+ if(tab!=='live')liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));
  if(!r.ok)return;const j=await r.json();if(request!==detailRequest||!sel)return;const D=$('#detail');
- const liveBranch=listed&&listed!==b?listed:j.latest;
- const graphSig=tab==='graph'?JSON.stringify((data?data.jobs:[]).filter(x=>x.project===j.project)):'';
- const sig='j'+tab+$('#raw').checked+JSON.stringify(j)+graphSig+(tab==='live'?liveBranch:'');if(sig===lastDraw)return;lastDraw=sig;
+ const sig='j'+tab+$('#raw').checked+JSON.stringify(j)+(tab==='graph'?JSON.stringify((data?data.jobs:[]).filter(x=>x.project===j.project)):'');if(sig===lastDraw)return;lastDraw=sig;
  const keepY=D.scrollTop,keepX=gScroll(D);D.textContent='';
  if(tab==='graph'&&j.role!=='orchestrator')tab='result';D.append(el('h2','',j.role+' · '+j.id));
- // the panel's branch b: a job that ran on several branches shows only what belongs to its attempts on b
- const multi=!!b&&(j.branches||[]).length>1,cur=!multi||j.latest===b,v=multi?jobOn(j,b):j;
- if(b&&!onB(j,b)){D.append(view('(did not run on '+bLabel(b)+')'));return}
  const m=el('div','meta');const add=(k,v)=>{if(v){m.append(el('div','',k),el('div','',v))}};
- add('status',v.status+(v.turn?' (turn '+v.turn+')':''));add('harness',v.harness+' / '+v.model+(v.effort?' · '+v.effort:''));
- add('families',j.families?j.families+(v.by_preference?' — this pick came from it':''):'');add('not honoured',v.preference_note);
- add('duration',dur(v.seconds));add('output',cur&&j.output_mode);add('cost',v.cost?'$'+v.cost:'');add('branch',multi?'':j.branch);add('branches',multi?j.branches.map(bLabel).join(', '):'');add('parent',j.parent);
- add('workdir',cur&&j.job.workdir);add('session',cur&&j.job.session);add('inputs',(j.job.inputs||[]).join('\n'));D.append(m);
+ add('status',j.status+(j.turn?' (turn '+j.turn+')':''));add('harness',j.harness+' / '+j.model+(j.effort?' · '+j.effort:''));
+ add('families',j.families?j.families+(j.by_preference?' — this pick came from it':''):'');add('not honoured',j.preference_note);
+ add('duration',dur(j.seconds));add('output',j.output_mode);add('cost',j.cost?'$'+j.cost:'');add('branch',j.branch);add('parent',j.parent);
+ add('workdir',j.job.workdir);add('session',j.job.session);add('inputs',(j.job.inputs||[]).join('\n'));D.append(m);
  D.append(el('h3','','Task'),view(j.job.task));
- if(j.progress&&!multi)D.append(el('h3','','Progress'),view(j.progress));
- const ok={result:cur,activity:cur,prompt:!multi||j.prompt_branch===b,commits:!multi,log:!multi};
- const tabs=[...(j.role==='orchestrator'?[['graph','Flow graph']]:[]),['live','Live'],['result','Result'],...(j.commits!=null?[['commits','Commits']]:[]),['activity','Activity'],['history','Turns'],['prompt','Prompt'],['log','Run log']].filter(([k])=>ok[k]!==false);
- if(!tabs.some(([k])=>k===tab))tab='history';
+ if(j.progress)D.append(el('h3','','Progress'),view(j.progress));
+ const tabs=[...(j.role==='orchestrator'?[['graph','Flow graph']]:[]),['live','Live'],['result','Result'],...(j.commits!=null?[['commits','Commits']]:[]),['activity','Activity'],['history','Turns'],['prompt','Prompt'],['log','Run log']];
  const T=el('div','tabs');for(const [k,n] of tabs){const b=el('button',tab===k?'on':'',n);b.onclick=()=>{tab=k;liveClose();loadDetail()};T.append(b)}D.append(T);
- if(tab==='live'){const output=el('div','live-output');D.append(output);if(b&&liveBranch!==b)output.append(liveNotice(liveBranch));else liveOpen(j,output);return}
+ if(tab==='live'){liveOpen(j,D);return}
  if(tab==='commits'&&j.commits==null)tab='result';
  if(tab==='commits'){D.append(el('pre','',j.commits));D.scrollTop=keepY;gRestore(D,keepX);return}
- if(tab==='graph'){const pj=branchView((data?data.jobs:[]).filter(x=>x.project===j.project),b),root=pj.find(x=>x.id===j.id);if(root)D.append(pipelineBar(pipeOf(root),root,pj,b),flowGraph(root,pj,b));else D.append(view('(not in the list)'));D.scrollTop=keepY;gRestore(D,keepX);return}
+ if(tab==='graph'){const pj=branchView((data?data.jobs:[]).filter(x=>x.project===j.project),F.branch[j.project]),root=pj.find(x=>x.id===j.id);if(root)D.append(pipelineBar(pipeOf(root),root,pj),flowGraph(root,pj));else D.append(view('(not in the list)'));D.scrollTop=keepY;gRestore(D,keepX);return}
  if(tab==='activity'||tab==='log'){const pre=el('pre','tail',tab==='activity'?(j.activity.join('\n')||'(no activity)'):(j.run_log||'(empty)'));
   D.append(pre);pre.scrollTop=pre.scrollHeight}
- else if(tab==='history'){const hs=histOn(j.history,multi&&b);if(!hs.length)D.append(view('(single turn)'));
-  for(const h of hs){const hd=el('div','turn',h.name.replace('.md','').replace(/-/g,' '));hd.id='h-'+h.name.replace('.md','');D.append(hd,view(h.text))}
+ else if(tab==='history'){if(!j.history.length)D.append(view('(single turn)'));
+  for(const h of j.history){const hd=el('div','turn',h.name.replace('.md','').replace(/-/g,' '));hd.id='h-'+h.name.replace('.md','');D.append(hd,view(h.text))}
   if(sel.turn&&!sel.scrolled){sel.scrolled=true;const e=document.getElementById('h-turn-'+sel.turn+(sel.turn>1?'-request':'-result'));if(e){D.scrollTop=e.offsetTop-D.offsetTop-8;return}}}
  else D.append(view(tab==='result'?(j.result||'(no result yet)'):j.prompt));
  window.scrollTo(0,0);if(keepY)$('#detail').scrollTop=keepY;gRestore(D,keepX)}
-// history files of a job that ran on several branches: only those its attempts on b wrote (history_branch)
-function histOn(hs,b){return b?hs.filter(h=>h.branch===b):hs}
 function view(text){if($('#raw').checked)return el('pre','',text);const d=el('div','md');d.innerHTML=md(text);return d}
 notifyBtn();$('#notify').onclick=async()=>{if(!window.Notification){alert('This browser has no notifications');return}
  if(notifyOn){notifyOn=false;localStorage.setItem('agenthub.notify','0');notifyBtn();return}

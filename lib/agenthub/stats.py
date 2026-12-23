@@ -1,4 +1,5 @@
 """Role statistics: what each role/model found and how much of it held up, success rates, rework, cost per result."""
+import datetime as dt
 import json
 import re
 
@@ -83,37 +84,19 @@ def fix_commits(project, repo, o, text):
     return [], False
 
 
-def item_owners(d, job, runs):
-    """{ref: index in runs or None}: the last attempt of the turn whose result raised the item last (job_items'
-    last-wins order: history turn results, then result.md for the current turn)."""
-    turn_of = {}
-    for f in turn_results(d):
-        turn_of.update(dict.fromkeys(raised(read(f)), int(re.search(r"turn-(\d+)-", f.name).group(1))))
-    turn_of.update(dict.fromkeys(raised(read(d / "result.md")), job.get("turn")))
-    last = {r.get("turn"): i for i, r in enumerate(runs)}
-    return {ref: last.get(n) for ref, n in turn_of.items()}
-
-
-def task_findings(project, pairs, branch=None):
-    """Every numbered finding / correction of a task's jobs with its outcome from outcomes.jsonl; the model is the
-    owning run's (item_owners); with `branch`, only items whose owner ran on it."""
+def task_findings(project, pairs):
+    """Every numbered finding / correction of a task's jobs with its outcome from outcomes.jsonl."""
     led, out = outcomes(project), []
     repo = (load_project(project) or {}).get("repo")
     for d, j in pairs:
         if j.get("role") not in ITEM_ROLES:
             continue
-        runs = job_runs(d, j, read(d / "status").strip(), usage=False)
-        brs, owners = branches_of(runs, j), item_owners(d, j, runs)
         for ref, (sev, text) in items_with_text(d).items():
-            i = owners.get(ref)
-            if branch is not None and (i is None or brs[i] != branch):
-                continue
-            r = runs[i] if i is not None else j
             o = led.get(f"{j['id']}#{ref}") or {}
             commits, exact = fix_commits(project, repo, o, text) if o.get("outcome") == "fixed" or FIXED_IN.search(text) \
                 else ([], False)
             out.append({"commits": commits, "commits_exact": exact,"ref": ref, "job": j["id"], "role": j.get("role"), "slot": (j.get("route") or {}).get("slot", "main"),
-                        "model": f"{r.get('harness') or j.get('harness')}/{r.get('model') or j.get('model')}", "severity": sev, "text": text,
+                        "model": f"{j.get('harness')}/{j.get('model')}", "severity": sev, "text": text,
                         "outcome": o.get("outcome"), "note": o.get("note"), "by": o.get("by"), "same_as": o.get("same_as")})
     return out
 
@@ -129,6 +112,15 @@ def outcomes(project):
             if isinstance(o, dict) and o.get("ref"):
                 led[o["ref"]] = o
     return led
+
+
+def since_ok(job, days):
+    if not days:
+        return True
+    try:
+        return dt.datetime.fromisoformat(job.get("created")) >= now() - dt.timedelta(days=days)
+    except (TypeError, ValueError):
+        return False
 
 
 def new_row(rows, role, key):
@@ -162,12 +154,12 @@ def per_model(rows):
 
 
 def collect(projects, days=None, branch=None):
-    """Role rows over the projects' jobs (project_jobs: period, branch). With a branch, runs and findings count only
-    where they ran (runs_on, item_owners); job counters (jobs, done, turns, fallbacks) stay whole-job."""
+    """Role rows over the projects' jobs created in the period; with a branch, only the jobs on it (on_branch)."""
     rows = {}
     for project in projects:
         led = outcomes(project)
-        jobs = {d.name: (d, j) for d, j in project_jobs(project, days, branch)}
+        jobs = {f.parent.name: (f.parent, j) for f in sorted((JOBS / project).glob("*/job.json"))
+                if (j := load_job(f.parent)) is not None and since_ok(j, days) and on_branch(f.parent, j, branch)}
         for jid, (d, j) in jobs.items():
             status = read(d / "status").strip()
             role = role_label(j)
@@ -182,12 +174,7 @@ def collect(projects, days=None, branch=None):
             # the task's family preference changed the candidate the scheduler would have started: once per model
             # the job was routed to (each fallback attempt is its own pick; later turns of one attempt are not)
             picked = {job_key} if (j.get("route") or {}).get("by_preference") else set()
-            runs = job_runs(d, j, status)
-            brs = branches_of(runs, j)
-            owners = item_owners(d, j, runs)
-            for r, b in zip(runs, brs, strict=True):  # each run on the model(s) it ran on (fallbacks ran elsewhere), as in usage
-                if branch is not None and b != branch:
-                    continue
+            for r in job_runs(d, j, status):  # each run on the model(s) it ran on (fallbacks ran elsewhere), as in usage
                 if r.get("by_preference") and r.get("harness"):
                     picked.add(model_key(r["harness"], r.get("model") or j.get("model"), r.get("provider")))  # the routed model
                 for mk, p in run_parts(r, j):
@@ -202,12 +189,6 @@ def collect(projects, days=None, branch=None):
                                and (o.get("route") or {}).get("slot", "main") == "main"
                                and (o.get("created") or "") <= (j.get("created") or "")), None)
             for suffix, sev in items.items():
-                i = owners.get(suffix)  # the run that raised it last: its row, and with a branch only if it ran there
-                if branch is not None and (i is None or brs[i] != branch):
-                    continue
-                r = runs[i] if i is not None else None
-                row = new_row(rows, role, model_key(r.get("harness") or j.get("harness"), r.get("model") or j.get("model"),
-                                                    r.get("provider")) if r else job_key)
                 row["raised"][sev] += 1
                 o = led.get(f"{jid}#{suffix}") or {}
                 out = o.get("outcome")

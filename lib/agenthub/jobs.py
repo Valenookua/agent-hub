@@ -20,13 +20,7 @@ def find_job(job_id):
     return None
 
 
-def attempt_key(x):
-    """Identity of one attempt, of a run record or of a job's current attempt: a fallback may restart in the same
-    second, on another harness and model."""
-    return x.get("turn"), x.get("started"), x.get("harness"), x.get("model")
-
-
-NO_BRANCH = "(no branch)"  # runs with no branch recorded or found; the space makes it an impossible git ref
+NO_BRANCH = "(no branch)"  # a job with no branch recorded or found; the space makes it an impossible git ref
 
 
 def job_task_files(project, job):
@@ -36,14 +30,9 @@ def job_task_files(project, job):
                               if isinstance(i, str) and Path(i).parent == tasks_dir))
 
 
-def job_task_file(project, job):
-    """The first task file a job names, else None."""
-    return next(iter(job_task_files(project, job)), None)
-
-
 def task_branch(project, job):
     """Legacy: the **Branch:** `x` line of the job's own task file (not the brief template's `<branch>`)."""
-    f = job_task_file(project, job)
+    f = next(iter(job_task_files(project, job)), None)
     m = f and re.search(r"^[*_\s-]*Branch[*_]*:[*_]*\s*`([^`\n]+)`", read(LOGS / project / "tasks" / f), re.M)
     return m.group(1) if m and m.group(1) != "<branch>" else None
 
@@ -60,21 +49,22 @@ def worktree_branch(project, job):
     return hits[0] if len(hits) == 1 else None
 
 
-def run_branch(run, job, current):
-    """The branch a run started on: its own record (None there = detached HEAD, no fallback); for older records the
-    job's --branch, the checkout recorded at the start of the current attempt, the worktree, the task file's
-    branch line; else NO_BRANCH. No git calls: today's checkout says nothing about an old run."""
-    if "branch" in run:
-        return run["branch"] or NO_BRANCH
-    project = job.get("project") or ""
-    return (job.get("branch") or (job.get("checkout_branch") if current else None)
-            or worktree_branch(project, job) or task_branch(project, job) or NO_BRANCH)
+def job_branch(project, job):
+    """The one branch a job counts on, all its turns and attempts: --branch, else the checkout recorded at its first
+    start (None there: detached HEAD, unknown); older jobs without that record: the worktree, the task file's branch
+    line, else NO_BRANCH. None for a job that never started. No git calls: today's checkout says nothing of old jobs."""
+    if not (job.get("started") or job.get("runs")):
+        return None
+    if job.get("branch"):
+        return job["branch"]
+    if "checkout_branch" in job:
+        return job["checkout_branch"] or NO_BRANCH
+    return worktree_branch(project, job) or task_branch(project, job) or NO_BRANCH
 
 
-def branches_of(runs, job):
-    """run_branch of each run (usage.job_runs), in order; the current attempt is the last run with the job's key."""
-    cur = max((i for i, r in enumerate(runs) if attempt_key(r) == attempt_key(job)), default=None)
-    return [run_branch(r, job, i == cur) for i, r in enumerate(runs)]
+def on_branch(d, job, branch):
+    """True if the job counts on `branch` (job_branch), the whole job; branch None: every job."""
+    return branch is None or job_branch(d.parent.name, job) == branch
 
 
 def job_summary(d):

@@ -1,7 +1,6 @@
 """Resource accounting: tokens and cost per harness run, time per role and model, totals per task."""
 import datetime as dt
 import json
-import re
 from pathlib import Path
 
 from .config import *  # noqa: F401,F403
@@ -142,8 +141,8 @@ def _secs(a, b):
         return 0
 
 
-def run_record(d, job, status, usage=True):
-    """One entry for job.json `runs`: who ran, how long, what it used (usage=False: no stdout parsing)."""
+def run_record(d, job, status):
+    """One entry for job.json `runs`: who ran, how long, what it used."""
     t1 = now().isoformat(timespec="seconds")
     h, model = job.get("harness"), job.get("model")
     return {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model)[1],
@@ -151,91 +150,22 @@ def run_record(d, job, status, usage=True):
             "seconds": _secs(job.get("started"), t1), "status": status,
             # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
             **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
-            # the branch the attempt started on (start_job); None: detached HEAD; absent on older records
-            **({"branch": job["turn_branch"] or None} if "turn_branch" in job else {}),
-            **(run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session")) if usage else {})}
+            **run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session"))}
 
 
-def job_runs(d, job, status, usage=True):
+def job_runs(d, job, status):
     """Recorded runs; a running job adds its live run; jobs from before accounting get one partial entry."""
     runs = list(job.get("runs") or [])
-    recorded = any(attempt_key(x) == attempt_key(job) for x in runs)
+    recorded = any(x.get("turn") == job.get("turn") and x.get("started") == job.get("started") for x in runs)
     if status == "running" and job.get("started") and not recorded:  # reap() saves the run before the status
-        r = run_record(d, job, "running", usage)
+        r = run_record(d, job, "running")
         runs.append(r)
     elif not runs and job.get("started") and job.get("harness") not in (None, "auto"):
-        r = run_record(d, job, status, usage)
+        r = run_record(d, job, status)
         r.update(finished=job.get("finished") or r["finished"], partial=True,
                  seconds=_secs(job.get("started"), job.get("finished") or r["finished"]))
         runs.append(r)
     return runs
-
-
-def branch_views(d, job, status):
-    """A job per branch, from its attempts (job_runs, no stdout parsing): branches (first seen), latest (the last
-    attempt's), on = {branch: [one view per turn, from that turn's runs there only]}. `last` marks the view holding
-    the job's latest attempt (its result.md, status line, preference note); `first` is the summary of the result the
-    view owns (the last attempt of its turn). A job that never started has no branches."""
-    runs = job_runs(d, job, status, usage=False)
-    brs, on = branches_of(runs, job), {}
-    owner = {r.get("turn"): i for i, r in enumerate(runs)}
-    for i, (r, b) in enumerate(zip(runs, brs, strict=True)):
-        n = r.get("turn")
-        v = next((x for x in on.setdefault(b, []) if x["n"] == n), None)
-        if v is None:
-            v = {"n": n, "seconds": 0, "tokens": 0, "cost": 0.0, "start": r.get("started"), "first": ""}
-            on[b].append(v)
-        v.update(harness=r.get("harness"), model=r.get("model"), effort=r.get("effort"), status=r.get("status"),
-                 by_preference=bool(r.get("by_preference")), last=i == len(runs) - 1)
-        v["seconds"] += r.get("seconds") or 0
-        v["tokens"] += sum(r.get(k) or 0 for k in TOKENS)
-        v["cost"] = round(v["cost"] + (r.get("cost_usd") or 0), 4)
-        if owner[n] == i:
-            v["first"] = summary_line(read(d / "result.md" if n == job.get("turn") else
-                                           d / "history" / f"turn-{n}-result.md"))[:200]
-    return {"branches": list(dict.fromkeys(brs)), "latest": brs[-1] if brs else None, "on": on}
-
-
-def history_branch(name, runs, branches):
-    """The branch of the attempt a history file belongs to: fallbackK-* to the K-th first-turn attempt, turn-N-* to
-    the last attempt of turn N (it overwrites the turn's result); None when no such run is recorded."""
-    m = re.match(r"(fallback|turn-)(\d+)-", name)
-    if not m:
-        return None
-    k, fb = int(m.group(2)), m.group(1) == "fallback"
-    idx = [i for i, r in enumerate(runs) if r.get("turn") == (1 if fb else k)]
-    i = (idx[k - 1] if k <= len(idx) else None) if fb else (idx[-1] if idx else None)
-    return None if i is None else branches[i]
-
-
-def since_ok(job, days):
-    if not days:
-        return True
-    try:
-        return dt.datetime.fromisoformat(job.get("created")) >= now() - dt.timedelta(days=days)
-    except (TypeError, ValueError):
-        return False
-
-
-def runs_on(d, job, status, branch=None):
-    """job_runs limited to the runs that started on `branch` (branches_of; None: all)."""
-    runs = job_runs(d, job, status)
-    return runs if branch is None else [r for r, b in zip(runs, branches_of(runs, job), strict=True) if b == branch]
-
-
-def on_branch(d, job, branch):
-    """True if some attempt of the job ran on `branch` (None: any job, also one that never started)."""
-    return branch is None or branch in branches_of(job_runs(d, job, read(d / "status").strip(), usage=False), job)
-
-
-def project_jobs(project, days=None, branch=None):
-    """[(dir, job)] of a project in id order: created in the last `days`, with an attempt on `branch`."""
-    out = []
-    for f in sorted((JOBS / project).glob("*/job.json")):
-        job = load_job(f.parent)
-        if job is not None and since_ok(job, days) and on_branch(f.parent, job, branch):
-            out.append((f.parent, job))
-    return out
 
 
 def _load(project):
@@ -380,12 +310,11 @@ def role_label(job):
     return job.get("role") + ("" if slot == "main" else f".{slot}")
 
 
-def summarize(pairs, branch=None):
-    """Resources of these jobs' runs; with `branch`, only of the runs that started on it (runs_on)."""
+def summarize(pairs):
     by_h, by_m, by_role, t0, t1, n, split = {}, {}, {}, None, None, 0, False
     for d, job in pairs:
         status = read(d / "status").strip()
-        for r in runs_on(d, job, status, branch):
+        for r in job_runs(d, job, status):
             n += 1
             h = r.get("harness") or job.get("harness") or "?"
             a = by_h.setdefault(h, {"provider": PROVIDERS.get(h, h), "runs": 0, "seconds": 0,

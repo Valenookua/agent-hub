@@ -889,11 +889,16 @@ class ServerTest(unittest.TestCase):
         head = lambda w: subprocess.run(["git", "-C", str(w), "symbolic-ref", "--short", "HEAD"], capture_output=True,
                                         text=True, env=self.h.git_env).stdout.strip()
         self.assertEqual((head(wa), head(wb)), ("feat/a-b", "feat/a/b"))
-        # each run records the branch it started on: --branch, else what the repository had checked out
+        # without --branch a job records the checkout at its first start and keeps it: a reply after the checkout
+        # changed stays on the first branch (one branch per job)
         c = self.h.delegate("explorer", "codex", "m", "t")
         self.h.wait(c)
-        self.assertEqual([self.h.job(i)["runs"][-1]["branch"] for i in (a, b, c)],
-                         ["feat/a-b", "feat/a/b", head(self.h.job(c)["workdir"])])
+        first = head(self.h.repo)
+        subprocess.run(["git", "-C", str(self.h.repo), "checkout", "-qb", "feat/later"], check=True, env=self.h.git_env)
+        self.h.agent("reply", c, "more")
+        self.h.wait(c)
+        self.assertEqual((self.h.job(c)["turn"], self.h.job(c)["checkout_branch"], head(self.h.repo)), (2, first, "feat/later"))
+        self.assertTrue(first)
 
     def test_missing_harness_cli_fails_the_job_not_the_server(self):
         self.h.register()
