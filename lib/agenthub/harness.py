@@ -12,9 +12,10 @@ from .util import *  # noqa: F401,F403
 
 
 def workdir_for(job):
-    """Jobs with a branch work in that branch's worktree (shared by implementer and reviewers); others in the repo."""
+    """Jobs with a branch work in that branch's worktree (shared by implementer and reviewers); others in the repo,
+    and so does a reporter: it reads the recorded commits through git and needs no checkout."""
     repo = Path(job["repo"])
-    if not job.get("branch"):
+    if not job.get("branch") or job.get("role") == "reporter":
         return repo
     wt = WORKTREES / job["project"] / slug(job["branch"])
     if wt.exists() and git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != job["branch"]:

@@ -2905,5 +2905,76 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             urllib.request.urlopen, cli.subprocess.run, cli.start_ui = old_open, old_run, old_start
 
 
+class Reports(unittest.TestCase):
+    """Canvas reports: the reporter role, the pinned renderer, checked inputs, restricted builds, the Canvas route."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(dir=TMP))
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AGENT_JOB_ID", None)  # this suite may itself run inside an agent job
+
+    def _repo(self, name):
+        """A repository with main and a branch feat/sum that fixes calc.py: (repo, base, head, git)."""
+        repo = self.d / name
+        repo.mkdir()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+                                      env=env).stdout.strip()
+        g("init", "-q", "-b", "main"); g("config", "user.name", "t"); g("config", "user.email", "t@example.invalid")
+        g("config", "commit.gpgsign", "false")
+        (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+        g("add", "."); g("commit", "-qm", "init")
+        base = g("rev-parse", "HEAD")
+        g("checkout", "-qb", "feat/sum")
+        (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        g("commit", "-qam", "fix: sum")
+        return repo, base, g("rev-parse", "HEAD"), g
+
+    def _project(self, name, repo, tags=()):
+        projects.save_project({"name": name, "repo": str(repo), "tags": list(tags), **config.PROJECT_DEFAULTS})
+        return projects.load_project(name)
+
+    @staticmethod
+    def _job_dir(project, job_id, job, status="queued"):
+        d = config.JOBS / project / job_id
+        d.mkdir(parents=True)
+        jobs.save_job(d, job)
+        (d / "status").write_text(status)
+        return d
+
+    def test_the_reporter_is_started_and_continued_by_the_project_owner_only(self):
+        repo, *_ = self._repo("r1")
+        cfg = self._project("rep1", repo)
+        orch = "20261224-000000-orchestrator-abcd"
+        self.assertIsNone(projects.role_refusal("reporter", cfg, None))
+        self.assertIn("project-owner only", projects.role_refusal("reporter", cfg, orch))
+        self.assertIsNone(projects.harness_refusal("claude-code", cfg, "reporter"))
+        try:  # a work project never gets claude-code, as for every role
+            config.LOCAL_FILE.write_text(json.dumps({"tag_policies": {"work": {"forbidden_harnesses": ["claude-code"]}}}))
+            self.assertIn("work repositories", projects.harness_refusal("claude-code", {**cfg, "tags": ["work"]}, "reporter"))
+        finally:
+            config.LOCAL_FILE.write_text("{}")
+        with self.assertRaises(SystemExit) as cm:
+            cli.cmd_delegate(argparse.Namespace(role="reporter", repo=str(repo)))
+        self.assertIn("agent report", str(cm.exception))
+        rid = "20261224-000000-reporter-abcd"
+        d = self._job_dir("rep1", rid, {"id": rid, "project": "rep1", "role": "reporter", "repo": str(repo),
+                                        "branch": "feat/sum", "session": "s", "harness": "codex", "model": "m"}, "done")
+        a = argparse.Namespace(id=rid, message="fix the block", inputs=[])
+        with patch.dict(os.environ, {"AGENT_JOB_ID": orch}), self.assertRaises(SystemExit) as cm:
+            cli.reply_locked(a, d)
+        self.assertIn("project-owner only", str(cm.exception))
+        (config.REPORTS / "rep1" / rid).mkdir(parents=True)
+        with self.assertRaises(SystemExit) as cm:
+            cli.reply_locked(a, d)
+        self.assertIn("already published (versions are immutable)", str(cm.exception))
+        self.assertFalse((d / "pending_reply.json").exists())
+        self.assertEqual(server.workdir_for({"project": "rep1", "role": "reporter", "repo": str(repo),
+                                             "branch": "feat/sum"}), repo)  # no worktree, no checkout
+        self.assertFalse((config.WORKTREES / "rep1").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

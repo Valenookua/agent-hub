@@ -79,6 +79,8 @@ def role_refusal(role, cfg, parent):
             return "the tracker role (Jira) is for work projects only"
         if parent:
             return "the tracker role is started by the project-owner only, not by another job"
+    if role == "reporter" and parent:
+        return "the reporter is started by the project-owner only (`agent report`), not by another job"
     return None
 
 

@@ -178,6 +178,8 @@ def cmd_project(a):
 def cmd_delegate(a):
     if a.role not in ROLES:
         sys.exit(f"unknown role {a.role}; one of {', '.join(ROLES)}")
+    if a.role == "reporter":
+        sys.exit("reporters are started with `agent report <orchestrator-id|branch>` (project-owner)")
     cfg = project_for_path(a.repo)
     if not cfg:
         sys.exit(f"{Path(a.repo).resolve()} is not a registered project; the project-owner runs `agent project add`")
@@ -295,6 +297,10 @@ def reply_locked(a, d):
         sys.exit(f"job is {st}; reply works on done, blocked, failed or timeout jobs")
     if not job.get("session") and not job.get("not_started"):
         sys.exit("this job has no saved agent session; delegate a new job instead")
+    if job.get("role") == "reporter" and os.environ.get("AGENT_JOB_ID"):
+        sys.exit("refused: a reporter is continued by the project-owner only")
+    if job.get("role") == "reporter" and os.path.lexists(REPORTS / d.parent.name / d.name):
+        sys.exit("refused: already published (versions are immutable); `agent report` makes a new one for a new head")
     why = validate(job, d)[1]  # the server checks again before it starts the turn
     if why:
         sys.exit(f"refused: {why}")
