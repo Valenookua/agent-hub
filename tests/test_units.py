@@ -1034,7 +1034,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         old = routing.routing, routing.sibling_models, routing.down_marks, routing.quota_low
         bound = rules.pop("_bound", {})
         routing.routing, routing.sibling_models = (lambda: rules), (lambda j, r, s: bound.get((r, s), set()))
-        routing.down_marks, routing.quota_low = dict, (lambda c: None)  # other tests leave marks and quota behind
+        routing.down_marks, routing.quota_low = dict, (lambda c, rules=None: None)  # other tests leave marks and quota behind
         try:
             return routing.pick_route(job, {"name": "u", "repo": str(TMP)}, list(running))
         finally:
@@ -1163,7 +1163,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         self._local_routing({"roles": {"explorer": {"main": [luna]}}})
         job = {"id": "j", "project": "u", "role": "explorer", "route": {"slot": "main"}}
         busy = [{"job": {"harness": "codex", "role": "explorer"}}] * projects.harness_limit("codex")
-        with patch.object(routing, "down_marks", dict), patch.object(routing, "quota_low", lambda c: None):
+        with patch.object(routing, "down_marks", dict), patch.object(routing, "quota_low", lambda c, rules=None: None):
             self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, busy), (None, None))  # waits
             self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, []), (luna, None))
 
@@ -1304,6 +1304,25 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
             self.assertEqual(routing.route_problems(job, self._oc("gpt-oss-20b", "local")),
                              "same model family as implementer.main")
             self.assertIsNone(routing.route_problems(job, self._oc("qwen3-coder:30b", "local")))
+
+    def test_one_pick_reads_the_routing_once(self):
+        """An edit between two reads cannot mix versions: candidates, constraints, quota threshold and busy policy of one
+        pick come from the same one."""
+        agy = {"harness": "agy", "model": "gemini-4-neon"}
+        local = {"roles": {"reviewer": {"main": [self._oc("gpt-oss-20b", "local"), agy]}},
+                 "constraints": {"reviewer.main": {"other_family_than": "implementer.main"}}}
+        reads = []
+
+        def read_routing():  # the file is edited right after the first read: no constraints any more
+            reads.append(1)
+            return local if len(reads) == 1 else {"roles": {}}
+        bound = {("implementer", "main"): {"gpt-6.2-sol"}}
+        with patch.object(routing, "routing", read_routing), patch.object(routing, "down_marks", dict), \
+                patch.object(routing, "quota_view", dict), \
+                patch.object(routing, "sibling_models", lambda j, r, s: bound.get((r, s), set())):
+            job = {"id": "j", "project": "u", "role": "reviewer", "route": {"slot": "main"}}
+            self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, []), (agy, None))
+        self.assertEqual(len(reads), 1)
 
     def test_a_local_reviewer_of_the_writers_family_does_not_count_as_foreign(self):
         """A valid routing.local.json without reviewer constraints: the server's pipeline rule still flags the task."""

@@ -389,11 +389,12 @@ def sibling_models(job, role, slot):
     return out
 
 
-def route_problems(job, c):
-    """Why candidate c may not run this routed job (constraints from routing.json), or None."""
+def route_problems(job, c, rules=None):
+    """Why candidate c may not run this routed job (constraints from rules, else the routing in effect), or None."""
     role, slot = job["role"], (job.get("route") or {}).get("slot", "main")
     model = canonical_model(c["model"])  # the same model through another harness is still the same model
-    rule = (routing().get("constraints") or {}).get(f"{role}.{slot}") or {}
+    constraints = (routing() if rules is None else rules).get("constraints") or {}
+    rule = constraints.get(f"{role}.{slot}") or {}
     others = rule.get("other_family_than") or []
     for ref in [others] if isinstance(others, str) else others:  # one "role.slot" or a list of them
         r2, s2 = (ref.split(".") + ["main"])[:2]
@@ -407,7 +408,7 @@ def route_problems(job, c):
     # the other way round: a slot that must differ from this one may already be bound (a helper or second reviewer
     # can start first, or main falls back after it)
     me = f"{role}.{slot}"
-    for other, r in (routing().get("constraints") or {}).items():
+    for other, r in constraints.items():
         r2, s2 = (other.split(".") + ["main"])[:2]
         if me in as_list((r or {}).get("not_same_model_as")) and \
                 model in {canonical_model(m) for m in sibling_models(job, r2, s2)}:
@@ -419,11 +420,12 @@ def route_problems(job, c):
     return None
 
 
-def quota_low(c):
+def quota_low(c, rules=None):
     """Why a candidate's subscription is (nearly) used up, from the last known quota of its harness, or of its
-    provider on opencode (`opencode@<provider>`); None if fine or unknown."""
+    provider on opencode (`opencode@<provider>`); None if fine or unknown. The threshold from rules, else the routing
+    in effect."""
     e = quota_view().get(mark_keys(c)[0])
-    min_left = routing().get("quota_min_remaining_pct", 10)
+    min_left = (routing() if rules is None else rules).get("quota_min_remaining_pct", 10)
     for k, w in ((e or {}).get("windows") or {}).items():
         if w.get("status") == "rejected" or 100 - (w.get("used") or 0) < min_left:
             return f"quota: {k} window {w.get('used', 0):.0f}% used"
@@ -431,18 +433,21 @@ def quota_low(c):
 
 
 def pick_route(job, cfg, running):
-    """(candidate, None) to start now; (None, None) to wait; (None, reason) when nothing can ever run it."""
-    route = job.get("route") or {}
+    """(candidate, None) to start now; (None, None) to wait; (None, reason) when nothing can ever run it.
+    The routing is read once: candidates, constraints, quota threshold and busy policy of one pick come from the same
+    version of the file, also while it is being edited."""
+    rules, route = routing(), job.get("route") or {}
     marks, tried = down_marks(), set(route.get("tried") or [])
     route.pop("by_preference", None); route.pop("preference_note", None)  # from an earlier pick (before a fallback)
     busy = lambda h: sum(x["job"]["harness"] == h and x["job"]["role"] != "orchestrator" for x in running) \
         >= harness_limit(h)
-    listed, usable, skipped = candidates(job["role"], route.get("slot", "main"), cfg["name"]), [], []
+    listed, usable, skipped = candidates(job["role"], route.get("slot", "main"), cfg["name"], rules), [], []
     for c in listed:
         why = ("tried" if ckey(c) in tried else None) or harness_refusal(c["harness"], cfg, job["role"]) \
-            or (f"down: {is_down(c, marks)['reason'][:80]}" if is_down(c, marks) else None) or route_problems(job, c)
+            or (f"down: {is_down(c, marks)['reason'][:80]}" if is_down(c, marks) else None) \
+            or route_problems(job, c, rules)
         (skipped if why else usable).append((c, why))
-    low = [(c, w) for c, _ in usable if (w := quota_low(c))]
+    low = [(c, w) for c, _ in usable if (w := quota_low(c, rules))]
     if low and len(low) < len(usable):  # prefer candidates with quota left; if none has, try anyway
         usable = [(c, w) for c, w in usable if c not in [x for x, _ in low]]
         skipped += low
@@ -457,7 +462,7 @@ def pick_route(job, cfg, running):
                                                      prefer, avoid, rank)
         return None, never + (f"; family preference {note}" if note else "")
     normal = [c for c, _ in usable]
-    when_busy = routing().get("when_busy")
+    when_busy = rules.get("when_busy")
 
     def choose(ordered):  # the busy policy on either order; avoided families come last, so they are reached last
         first = ordered[0]
