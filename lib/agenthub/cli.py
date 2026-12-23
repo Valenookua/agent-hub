@@ -150,7 +150,8 @@ def cmd_project(a):
                   f"timeout={c['timeout_min']}m orchestrator-timeout={c.get('orchestrator_timeout_min') or 3 * c['timeout_min']}m "
                   f"design-approval={c.get('design_approval') or 'auto'} local-services={'on' if c.get('local_services') else 'off'}")
     else:
-        if not load_project(a.target or ""):  # checked before the lock: no lock file for a name never registered
+        name = a.target or ""
+        if not (PROJECTS / f"{name}.json").exists():  # no lock file for a name never registered
             sys.exit(f"no such project: {a.target}")
         tagging = a.tags is not None or a.add_tag or a.remove_tag
 
@@ -165,7 +166,7 @@ def cmd_project(a):
             else:
                 cfg["paused"] = a.action == "pause"
             return cfg
-        old, cfg = update_project(a.target, change)
+        old, cfg = update_project(name, change)
         if a.action == "set":
             print(json.dumps(cfg, indent=2))
         elif a.action == "remove":

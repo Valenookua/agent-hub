@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -169,17 +170,46 @@ class Units(unittest.TestCase):
         repo.mkdir()
         projects.save_project({**projects.PROJECT_DEFAULTS, "name": "race", "repo": str(repo), "paused": True,
                                "tags": []})
-        agent, resume = Path(__file__).resolve().parents[1] / "bin" / "agent", []
+        agent = Path(__file__).resolve().parents[1] / "bin" / "agent"
+        resume = None
+        probe = """\
+import fcntl
+import runpy
+import sys
 
-        def add_client(cfg):  # the first writer, holding the lock while the resume starts
-            resume.append(subprocess.Popen([sys.executable, str(agent), "project", "resume", "race"],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
-            with self.assertRaises(subprocess.TimeoutExpired):  # it waits for the lock: nothing read or saved yet
-                resume[0].wait(timeout=1.5)
+flock = fcntl.flock
+
+def check_contention(fd, operation):
+    try:
+        flock(fd, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("resume lock is held", flush=True)
+        flock(fd, operation)
+    else:
+        raise AssertionError("resume acquired the lock before the tag writer released it")
+
+fcntl.flock = check_contention
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+        def add_client(cfg):
+            nonlocal resume
+            resume = subprocess.Popen([sys.executable, "-c", probe, str(agent), "project", "resume", "race"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertTrue(select.select([resume.stdout], [], [], 10)[0], "resume did not reach the project lock")
+            self.assertEqual(resume.stdout.readline().strip(), "resume lock is held")
             return {**cfg, "tags": ["client"]}
-        projects.update_project("race", add_client)
-        out, err = resume[0].communicate(timeout=30)
-        self.assertEqual((resume[0].returncode, out.strip()), (0, "race resumed"), err)
+
+        try:
+            projects.update_project("race", add_client)
+            out, err = resume.communicate(timeout=10)
+            self.assertEqual((resume.returncode, out.strip()), (0, "race resumed"), err)
+        finally:
+            if resume is not None:
+                if resume.poll() is None:
+                    resume.kill()
+                resume.communicate()
         cfg = projects.load_project("race")
         self.assertEqual((cfg["tags"], cfg["paused"]), (["client"], False))
 
@@ -200,7 +230,6 @@ class Units(unittest.TestCase):
                 project(action, target, **kw)
             return str(e.exception.code)
         gone = TMP / "gone-repo"  # moved or unmounted: its remotes cannot be read
-        gone.mkdir()
         projects.save_project({**projects.PROJECT_DEFAULTS, "name": "gone", "repo": str(gone), "tags": ["work"]})
         new = TMP / "newrepo"
         subprocess.run(["git", "init", "-q", str(new)], check=True, capture_output=True,
