@@ -186,6 +186,8 @@ def collect_result(r):
             if e.get("type") == "error":
                 err = e.get("error") or {}
                 error = f"opencode error: {err.get('message') or err.get('type') or 'unknown'}"
+                if is_local(route) and (why := connect_reason(f"{error}\n{opencode_error(e)}")):
+                    error = f"opencode error: {why}"  # never the raw text: it can carry an endpoint's credentials
             if e.get("type") == "text":
                 texts.setdefault(key, []).append(part.get("text", ""))
             if not is_local(opencode_step(e, part, named)[1] or route):  # the local provider costs nothing

@@ -261,7 +261,7 @@ def pipeline_problems(project, root):
 
 
 def local_startup_failure(r):
-    """("model", line) when a run on the local provider reports, before its model answered anything, that the model
+    """("model", reason) when a run on the local provider reports, before its model answered anything, that the model
     server cannot be reached: an explicit error event in stdout.log or this turn's run.log, so the server stops it
     at once instead of at its timeout. Off for every other provider and, for good, once the run printed a text,
     tool or step-finish event (slow or busy work is never stopped). Nothing is probed: a run that retries without
@@ -283,7 +283,7 @@ def local_startup_failure(r):
     if any(map(is_answer, events)):
         r["answered"] = True
         return None
-    line = connect_line("\n".join([*(opencode_error(e) for e in events), stderr]))
+    line = connect_reason("\n".join([*(opencode_error(e) for e in events), stderr]))
     # A complete answer event can start before the tail, especially with a large text or tool result.
     if line and len(raw) > 20000 and any(map(is_answer, json_events(raw))):
         r["answered"] = True

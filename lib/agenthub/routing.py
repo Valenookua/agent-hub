@@ -522,10 +522,12 @@ def turn_log(d, limit=20000):
     return text[text.rfind("\n===== turn ") + 1:][-limit:]
 
 
-def connect_line(text):
-    """The line saying that a model server cannot be reached (CONNECT_RE), or None."""
+def connect_reason(text):
+    """A fixed reason when text says that a model server cannot be reached (CONNECT_RE), or None. Never the line
+    itself: an adapter's error can carry its endpoint URL with credentials, and the reason reaches down-marks, the
+    server log, fallbacks and job results. Only the matched word (one of CONNECT_RE's) is kept, as a code."""
     m = CONNECT_RE.search(text)
-    return next(l for l in text.splitlines() if m.group(0) in l).strip()[:300] if m else None
+    return f"local model server unreachable ({m.group(0).lower()})" if m else None
 
 
 def harness_failure(d, error, job=None):
@@ -537,9 +539,9 @@ def harness_failure(d, error, job=None):
         return None  # the agent itself answered: not a harness failure
     if job and is_local(provider_of(job)):
         errors = [m for e in json_events(read(d / "stdout.log")[-20000:]) if (m := opencode_error(e))]
-        line = connect_line("\n".join([error or "", turn_log(d), *errors]))
-        if line:
-            return "model", line
+        why = connect_reason("\n".join([error or "", turn_log(d), *errors]))
+        if why:
+            return "model", why
     # claude prints a rate_limit_event on every run, also when it is allowed: telemetry, not an error
     out = "\n".join(l for l in read(d / "stdout.log")[-20000:].splitlines() if '"rate_limit_event"' not in l)[-4000:]
     text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], out]))

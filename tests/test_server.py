@@ -1314,13 +1314,21 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.h.wait(e1, timeout=15).returncode, 0)
         self.assertLess(time.time() - t0, 15)
         self.assertEqual((self.h.status(e1), self.h.job(e1)["harness"]), ("done", "codex"))
-        self.assertIn("opencode/local/qwen3-coder:30b → model: Cannot connect to API: connect ECONNREFUSED", self.h.result(e1))
-        self.assertIn("SERVER: stopped early: Cannot connect to API",
-                      (self.h.job_dir(e1) / "history" / "fallback1-result.md").read_text())
-        marks = json.loads((self.h.hub / "state" / "run" / "harness_down.json").read_text())
-        self.assertEqual(marks["opencode@local/qwen3-coder:30b"]["kind"], "model")
-        self.assertRegex(self.h.agent("routing").stdout.split("Down now:")[1], r"\n  opencode@local/qwen3-coder:30b +model ")
+        why = "local model server unreachable (cannot connect)"  # fixed: never the error's text
+        self.assertIn(f"opencode/local/qwen3-coder:30b → model: {why}", self.h.result(e1))
+        early = (self.h.job_dir(e1) / "history" / "fallback1-result.md").read_text()
+        self.assertIn(f"SERVER: stopped early: {why}", early)
+        down = self.h.hub / "state" / "run" / "harness_down.json"
+        marks = json.loads(down.read_text())
+        self.assertEqual((marks["opencode@local/qwen3-coder:30b"]["kind"], marks["opencode@local/qwen3-coder:30b"]["reason"]),
+                         ("model", why))
+        shown = self.h.agent("routing").stdout
+        self.assertRegex(shown.split("Down now:")[1], r"\n  opencode@local/qwen3-coder:30b +model ")
         self.assertIn("| opencode — local | 1 |", self.h.agent("usage", e1).stdout)
+        for where, text in (("marks", down.read_text()), ("routing", shown), ("server log", self.server_log()),
+                            ("result", self.h.result(e1)), ("stopped run", early), ("wait", self.h.wait(e1).stdout),
+                            ("job", (self.h.job_dir(e1) / "job.json").read_text())):
+            self.assertNotIn("SENTINEL", text, where)
 
     def test_a_slow_local_model_run_is_never_stopped_early(self):
         self.h.env["FAKE_SLOW"] = "3"

@@ -184,9 +184,10 @@ def main():
         provider = (after(argv, "-m") or "").split("/", 1)[0]
         if (STATE / f"down-provider-{provider}").exists() and provider == "local":  # its model server is not running
             ev("step_start", {"type": "step-start"})
+            # the endpoint in the message carries a made-up credential, which must never leave stdout.log
             print(json.dumps({"type": "error", "sessionID": session, "error": {"name": "APIError", "data": {
-                "message": "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434", "isRetryable": True}}}),
-                flush=True)
+                "message": "Cannot connect to API http://u:SENTINEL-SECRET@127.0.0.1:11434/v1: connect ECONNREFUSED",
+                "isRetryable": True}}}), flush=True)
             time.sleep(float(os.environ.get("FAKE_SLOW", "30")))  # retrying, as opencode may do
             sys.exit(1)
         if (STATE / f"down-provider-{provider}").exists():  # one provider of opencode out of quota

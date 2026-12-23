@@ -1336,7 +1336,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
             (self.d / "run.log").write_text(log)
             r = r or {"d": self.d, "job": self._oc("qwen3:8b", provider)}
             return server.local_startup_failure(r), r
-        refused = ("model", "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434")
+        refused = ("model", "local model server unreachable (cannot connect)")  # a fixed reason, not the error's text
         self.assertEqual(watch(start, err)[0], refused)
         self.assertEqual(watch(start, json.dumps(nested))[0], refused)
         for answered in ((start, said, err), (start, tool, err), (start, long_text, err),
@@ -1348,7 +1348,8 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         self.assertIsNone(watch(start, said)[0])  # model text is not the harness's error
         earlier = "\n===== turn 1 10:00:00 =====\nError: connect ECONNREFUSED 127.0.0.1:11434\n\n===== turn 2 10:05:00 =====\n"
         self.assertIsNone(watch(start, log=earlier)[0])  # an earlier turn's run.log
-        self.assertEqual(watch(start, log=earlier + "Error: fetch failed\n")[0], ("model", "Error: fetch failed"))
+        self.assertEqual(watch(start, log=earlier + "Error: fetch failed\n")[0],
+                         ("model", "local model server unreachable (fetch failed)"))
         # at exit: the same errors classify a local run as a model error; nothing changes for other providers
         (self.d / "stdout.log").write_text(err + "\n")
         (self.d / "run.log").write_text(turn)
@@ -1358,6 +1359,23 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
             self.assertIsNone(routing.harness_failure(self.d, "opencode error: connect ECONNREFUSED", job))
         (self.d / "stdout.log").write_text(said + "\n")
         self.assertIsNone(routing.harness_failure(self.d, "opencode produced no output", self._oc("qwen3:8b", "local")))
+
+    def test_a_local_connection_error_never_copies_its_text(self):
+        """An endpoint URL with credentials in the error stays in stdout.log: results, marks and logs get a fixed reason."""
+        secret = "http://u:SENTINEL-SECRET@10.0.0.5:8080/v1"
+        err = json.dumps({"type": "error", "error": {"name": "APIError", "message": f"fetch failed for {secret}",
+                                                     "data": {"message": f"connect ECONNREFUSED {secret}"}}})
+        (self.d / "stdout.log").write_text(err + "\n")
+        (self.d / "run.log").write_text(f"\n===== turn 1 10:00:00 =====\nError: unable to connect to {secret}\n")
+        job = {**self._oc("qwen3:8b", "local"), "turn": 1}
+        error = server.collect_result({"d": self.d, "job": job})
+        why = "local model server unreachable (fetch failed)"
+        self.assertEqual((error, routing.harness_failure(self.d, error, job)), (f"opencode error: {why}", ("model", why)))
+        self.assertNotIn("SENTINEL", (self.d / "result.md").read_text())
+        self.assertEqual(server.local_startup_failure({"d": self.d, "job": job}), ("model", why))
+        # other providers: their error text unchanged (no local endpoint; their classifiers as before)
+        other = {**self._oc("qwen3:8b", "github-copilot"), "turn": 1}
+        self.assertEqual(server.collect_result({"d": self.d, "job": other}), f"opencode error: fetch failed for {secret}")
 
     def test_the_local_provider_costs_nothing(self):
         P, T = "localfree", "2026-12-23T10:00:00"
