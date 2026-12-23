@@ -219,7 +219,8 @@ def reap(r, forced=None):
         if hf:
             kind, why = hf
             mark_down(job["harness"] if kind != "model" else f"{job['harness']}/{job['model']}", kind, why)
-            if job.get("route") and job.get("turn", 1) <= 1 and fallback(d, job, kind, why):
+            if job.get("route") and not job["route"].get("forced") and job.get("turn", 1) <= 1 \
+                    and fallback(d, job, kind, why):
                 return
     if forced:
         status = forced
@@ -532,14 +533,16 @@ def schedule(running, rr, drain=False):
                     job["route"]["bound"] = ckey(c)
                 elif job.get("route"):
                     # a routed job queued with its route bound restarts on it (a reply, a recovery in its session or
-                    # a rerun without one): another slot may count as that model by now
+                    # a rerun without one), a forced one with --slot starts on it: another slot may count as that
+                    # model by now
                     clash = route_problems(job, {"harness": job["harness"], "model": job["model"],
                                                  "effort": job.get("effort")})
                     if clash:
                         queued[name].remove(d)
                         with job_lock(d):  # `agent cancel` may have run since the queue was read: keep its status
                             if read(d / "status").strip() == "queued":
-                                why = (f"not restarted: its route {job['harness']}/{job['model']} breaks a routing "
+                                verb = "restarted" if job.get("turn") else "started"
+                                why = (f"not {verb}: its route {job['harness']}/{job['model']} breaks a routing "
                                        f"rule now ({clash}); delegate a new {job['role']} instead")
                                 (d / "result.md").write_text(f"Summary: not continued — {why}\n\nSERVER: {why}\n\n"
                                                              f"STATUS: blocked — {why}\n")

@@ -121,13 +121,10 @@ def cmd_delegate(a):
     if bool(a.harness) != bool(a.model):
         sys.exit("give both --harness and --model, or neither (then config/routing.json decides)")
     slot = a.slot or "main"
-    if not a.harness:
-        if slot not in slots_of(a.role):
-            sys.exit(f"no slot {slot} for {a.role} in routing.json; slots: {', '.join(slots_of(a.role)) or 'none'}")
-        if not candidates(a.role, slot, cfg["name"]):
-            sys.exit(f"routing.json has no candidates for {a.role}.{slot}")
-    elif a.slot:
-        sys.exit("--slot is for routed jobs; drop it, or drop --harness/--model")
+    if (a.slot or not a.harness) and slot not in slots_of(a.role):
+        sys.exit(f"no slot {slot} for {a.role} in routing.json; slots: {', '.join(slots_of(a.role)) or 'none'}")
+    if not a.harness and not candidates(a.role, slot, cfg["name"]):
+        sys.exit(f"routing.json has no candidates for {a.role}.{slot}")
     if (a.track or a.pipeline or a.design_approval) and a.role != "orchestrator":
         sys.exit("--pipeline, --track and --design-approval are for orchestrator jobs")
     pipeline = preset = None
@@ -151,17 +148,23 @@ def cmd_delegate(a):
     if isinstance(inherited, dict):  # the task's setting reaches every child; a kind given here replaces it
         families = {**inherited, **families}
     job_id = f"{now():%Y%m%d-%H%M%S}-{a.role}-{secrets.token_hex(2)}"
-    d = JOBS / cfg["name"] / job_id
-    d.mkdir(parents=True)
+    # --slot with a forced model: that slot's identity and routing rules, no fallback (route.forced)
+    route = {"slot": slot, "forced": True} if a.harness and a.slot else \
+        None if a.harness else {"slot": slot, "tried": [], "fallbacks": []}
     job = {
         "id": job_id, "project": cfg["name"], "role": a.role, "harness": a.harness or "auto",
-        "model": a.model or f"{a.role}.{slot}", "effort": a.effort,
-        "route": None if a.harness else {"slot": slot, "tried": [], "fallbacks": []}, "repo": cfg["repo"],
+        "model": a.model or f"{a.role}.{slot}", "effort": a.effort, "route": route, "repo": cfg["repo"],
         "track": preset if pipeline else None, "pipeline": pipeline, "design_approval": a.design_approval, "branch": a.branch, "task": a.task,
         "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs],
         "parent": parent, "created": now().isoformat(timespec="seconds"),
         "turn": 0, "session": None, "workdir": None, "families": families or None,
     }
+    clash = route and route.get("forced") and route_problems(job, {"harness": a.harness, "model": a.model})
+    if clash:
+        sys.exit(f"refused: {a.harness}/{a.model} breaks a routing rule of {a.role}.{slot} ({clash}); "
+                 "pick another model, or drop --slot")
+    d = JOBS / cfg["name"] / job_id
+    d.mkdir(parents=True)
     (d / "job.json").write_text(json.dumps(job, indent=2))
     (d / "status").write_text("queued")
     tasks_dir = LOGS / cfg["name"] / "tasks"
@@ -647,7 +650,8 @@ def main():
     s.add_argument("--harness", choices=["codex", "agy", "opencode", "claude-code"],
                    help="omit with --model: config/routing.json picks (see `agent routing`)")
     s.add_argument("--model"); s.add_argument("--effort")
-    s.add_argument("--slot", help="routing slot, default main (architect, implementer, researcher: helper; reviewer: second, third)")
+    s.add_argument("--slot", help="routing slot, default main (architect, implementer, researcher: helper; reviewer: "
+                   "second, third); with --harness/--model the forced model fills that slot and its rules apply")
     s.add_argument("--pipeline", help="orchestrator only: blocks joined by '>' or a preset, e.g. "
                    "'explore:2 > design:pair > implement:pair > review:pair > fix:2' (feature-dev, Pipelines); forced")
     s.add_argument("--track", choices=list(PRESETS), help="orchestrator only: a preset pipeline (same as --pipeline <preset>)")

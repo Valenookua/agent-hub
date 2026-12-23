@@ -980,6 +980,39 @@ class ServerTest(unittest.TestCase):
         self.assertIn("no usable candidate", self.h.result(tr))
         self.assertEqual(len(self.h.job(tr)["route"]["fallbacks"]), 3)  # codex quota → agy quota → opencode licence
 
+    def test_a_forced_model_fills_the_slot_it_names(self):
+        work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
+        self.h.register(work)
+        self.h.start()
+        imp = self.h.delegate("implementer", "agy", "gemini-4-neon-high", "x", "--branch", "feat/s")
+        self.h.wait(imp)
+        rv = lambda h, m, slot, repo=self.h.repo: self.h.agent(
+            "delegate", "reviewer", "--repo", repo, "--branch", "feat/s", "--slot", slot, "--harness", h, "--model", m,
+            "--task", "x", check=False)
+        main = rv("codex", "gpt-6.2-sol", "main").stdout.strip()
+        jobs_dir = self.h.hub / "state" / "jobs" / "repo"
+        n = len(list(jobs_dir.iterdir()))
+        for h, m, why in (("opencode", "gpt-6.2-sol", "same model as reviewer.main"),
+                          ("agy", "gemini-4-hydrogen-xhigh", "same model family as implementer.main")):
+            self.assertIn(f"refused: {h}/{m} breaks a routing rule of reviewer.second ({why})", rv(h, m, "second").stderr)
+        self.assertEqual(len(list(jobs_dir.iterdir())), n)  # refused before any job exists
+        self.assertIn("claude-code may not work in work repositories",
+                      rv("claude-code", "claude-opus-5-5", "second", work).stderr)  # the same ban as without --slot
+        self.assertIn("no slot helper for reviewer", rv("codex", "gpt-6.2-sol", "helper").stderr)
+        second = rv("opencode", "mai-code-2", "second").stdout.strip()
+        self.h.wait(main, second)
+        self.assertEqual([self.h.status(i) for i in (main, second)], ["done", "done"])
+        self.assertEqual((self.h.job(second)["harness"], self.h.job(second)["route"]), ("opencode", {"slot": "second", "forced": True}))
+        third = self.h.route("reviewer", "x", "--branch", "feat/s", "--slot", "third")
+        self.h.wait(third)  # MAI is listed first for third, but the forced second holds it
+        self.assertEqual(self.h.job(third)["model"], "grok-4.7")
+        rows = json.loads(self.h.agent("stats", "--json").stdout)
+        self.assertTrue(any(x["role"] == "reviewer.second" and "mai-code-2" in x["model"] for x in rows))
+        self.h.harness_down("opencode")  # forced: no fallback to the slot's next candidate
+        fourth = rv("opencode", "kimi-k3.1-pro", "third").stdout.strip()
+        self.h.wait(fourth)
+        self.assertEqual((self.h.status(fourth), self.h.job(fourth)["harness"]), ("failed", "opencode"))
+
     def test_family_preference_is_inherited_honoured_within_the_rules_and_shown(self):
         import subprocess
         import sys

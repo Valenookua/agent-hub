@@ -952,6 +952,27 @@ class Units(unittest.TestCase):
         self.assertEqual(routing.run_model({"model": "mai-code-2", **unnamed}), "mai-code-2")
         self.assertEqual({m["model"]: m["output"] for m in unnamed["models"]}, {"kimi-k3.1-pro": 900, None: 30})
 
+    def test_a_forced_slot_job_starts_only_while_its_rules_hold(self):
+        repo = TMP / "forcedrepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "fr", "repo": str(repo), "parallel": 5})
+        base = {"project": "fr", "repo": str(repo), "role": "reviewer", "parent": "o", "turn": 0}
+        self._job_dir("fr", "m", {**base, "id": "m", "harness": "codex", "model": "gpt-6.2-sol",
+                                  "route": {"slot": "main"}}, "done")  # bound after the forced job was accepted
+        f = self._job_dir("fr", "f", {**base, "id": "f", "harness": "opencode", "model": "gpt-6.2-sol",
+                                      "route": {"slot": "second", "forced": True}})
+        started, old = [], (server.start_job, routing.routing)
+        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        routing.routing = lambda: {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
+        try:
+            server.schedule([], [None])
+            self.assertEqual((started, (f / "status").read_text()), ([], "blocked"))
+            self.assertIn("not started: its route opencode/gpt-6.2-sol breaks a routing rule now (same model as "
+                          "reviewer.main)", (f / "result.md").read_text())
+        finally:
+            server.start_job, routing.routing = old
+            (f / "status").write_text("blocked")
+
     def test_a_reply_never_resumes_a_route_another_slot_holds(self):
         repo = TMP / "replyrepo"
         repo.mkdir()
