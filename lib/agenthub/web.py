@@ -62,9 +62,7 @@ def task_pipeline(project, name, text):
     tasks_dir = LOGS / project / "tasks"
     first = how = None
     for f in sorted((JOBS / project).glob("*-orchestrator-*/job.json")):
-        try:
-            j = json.loads(f.read_text())
-        except ValueError:
+        if (j := load_job(f.parent)) is None:
             continue
         if any(Path(x).parent == tasks_dir and Path(x).name == name for x in j.get("inputs") or []):
             p = j.get("pipeline") or PRESETS.get(j.get("track") or "")

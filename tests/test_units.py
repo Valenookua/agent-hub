@@ -786,10 +786,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                         "inputs": [str(tasks / "t.md")], "checkout_branch": "main"}, "done")
         handler = web.make_ui_handler(8765)
         for i, body in enumerate(("", "{}", "null", "[]"), start=1):
-            jid = f"20261222-100000-reviewer-{i:04}"
+            jid = f"20261222-100000-orchestrator-{i:04}"  # task_pipeline reads orchestrator records too
             d = self._job_dir(project, jid, {}, "done")
             (d / "job.json").write_text(body)
             self.assertEqual(self._http_get(handler, f"/api/job?project={project}&id={jid}")[0], 404)
+        code, _, body = self._http_get(handler, "/api/jobs")
+        self.assertEqual((code, [t["file"] for t in json.loads(body)["tasks"] if t["project"] == project]), (200, ["t.md"]))
         self.assertEqual([j["id"] for j in web.all_jobs() if j["project"] == project], [valid])
         self.assertEqual(web.job_detail(project, valid)["ran_on"], "main")
         for url in (f"/api/overview?project={project}&branch=main", f"/api/task?project={project}&name=t.md&branch=main"):
