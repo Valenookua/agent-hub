@@ -203,20 +203,27 @@ def pipeline_problems(project, root):
     model family checked afterwards, and an implementer branch over the task's size budget."""
     jobs = [j for _, j in task_jobs(project, root=root) if j.get("id") != root]
     out = []
-    budget, budgeted = task_size_budget(project, root), set()
-    for w in jobs:
-        if w.get("role") not in ("implementer", "researcher") or (w.get("route") or {}).get("slot", "main") != "main":
-            continue
-        if read(JOBS / project / w["id"] / "status").strip() != "done" or not w.get("branch"):
-            continue
-        if budget and w["role"] == "implementer" and w["branch"] not in budgeted:
-            budgeted.add(w["branch"])  # the first writer's base covers the whole branch: fix rounds, helpers
-            n, limit = branch_lines(w), int(budget * SIZE_BUDGET_FACTOR)
+    budget = task_size_budget(project, root)
+    if budget:
+        # measured from the earliest implementer start on the branch, whatever its slot or final status: commits of
+        # a blocked, failed or replaced writer count too
+        first = {}
+        for w in sorted(jobs, key=lambda j: j.get("started") or j.get("created") or ""):
+            if w.get("role") == "implementer" and w.get("branch") and (w.get("head_first") or w.get("head_before")):
+                first.setdefault(w["branch"], w)
+        limit = int(budget * SIZE_BUDGET_FACTOR)
+        for w in first.values():
+            n = branch_lines(w)
             if n and n["code"] > limit:
                 out.append(f"implementer {w['id']} on {w['branch']} is over the size budget: {n['code']} changed lines "
                            f"of code (added + deleted; tests {n['tests']} and docs {n['docs']} not counted) > {limit} "
                            f"= {SIZE_BUDGET_FACTOR} × {budget} from the task file's `Size:` line; escalate to the "
                            "project-owner before reporting")
+    for w in jobs:
+        if w.get("role") not in ("implementer", "researcher") or (w.get("route") or {}).get("slot", "main") != "main":
+            continue
+        if read(JOBS / project / w["id"] / "status").strip() != "done" or not w.get("branch"):
+            continue
         # a review counts only if it succeeded and its last turn started after every writer on the branch (main,
         # helper, fix rounds) had finished: it saw the final revision
         last_write = max((o.get("finished") or "" for o in jobs if o.get("role") in ("implementer", "researcher")

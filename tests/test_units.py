@@ -750,12 +750,15 @@ class Units(unittest.TestCase):
         g("add", "."); g("commit", "-qm", "work")
         tf = config.LOGS / P / "tasks" / "2026-12-23-s.md"
         tf.parent.mkdir(parents=True)
-        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/s", "repo": str(repo), **k},
-                                          "done")
+        def mk(i, st="done", **k):
+            self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/s", "repo": str(repo), **k}, st)
+
         mk("so", role="orchestrator", harness="codex", model="m", inputs=[str(tf)], started="2026-12-22T10:00:00")
-        mk("sw", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high", head_first=base,
+        mk("sw0", "cancelled", role="implementer", parent="so", harness="auto", model="implementer.main")  # no base
+        # the writer that made every commit stopped on a plan gap; its replacement finished without a change
+        mk("sw", "blocked", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high", head_first=base,
            started="2026-12-22T10:01:00", finished="2026-12-22T10:05:00")
-        mk("sw2", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high",  # a later fix job
+        mk("sw2", role="implementer", parent="so", harness="agy", model="gemini-4-neon-high",
            head_first=g("rev-parse", "HEAD"), started="2026-12-22T10:05:10", finished="2026-12-22T10:05:30")
         for i, m in (("sr1", "gpt-6.2-sol"), ("sr2", "mai-code-2")):
             mk(i, role="reviewer", parent="so", harness="x", model=m, started="2026-12-22T10:06:00",
@@ -771,7 +774,7 @@ class Units(unittest.TestCase):
             return ex.exception.code, server.pipeline_problems(P, "so")
 
         code, over = check("Size: small — about 10–13 lines of code plus tests; the rest is text.")
-        self.assertEqual((code, len(over)), (1, 1))  # once per branch, from the first writer's base
+        self.assertEqual((code, len(over)), (1, 1))  # once per branch, from the earliest implementer base
         self.assertEqual(over[0], "implementer sw on feat/s is over the size budget: 21 changed lines of code "
                                   "(added + deleted; tests 101 and docs 100 not counted) > 19 = 1.5 × 13 from the task "
                                   "file's `Size:` line; escalate to the project-owner before reporting")
