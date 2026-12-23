@@ -1104,6 +1104,20 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         page({"agenthub.filters": json.dumps({"view": "x", "branch": {"p": 5}, "bproj": {}})}, r"""
  assert.equal(F.view,'tasks');assert.equal(sel,null);
  answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),[]);""")
+        # Branch rows stay all-time, even for a project known only from old jobs.
+        page({}, r"""
+ LIST.projects[0].tags=['personal'];LIST.jobs.push({...tJob('c','archive'),created:'2000-01-01T00:00:00Z'});
+ $('#hideold').checked=true;
+ answer('/api/jobs',LIST);await tick();
+ $('#fproj').onchange({target:{value:'archive'}});$('#vbranches').onclick();
+ const url='/api/branches?project=archive';assert.deepEqual([...pending.keys()].filter(u=>u.startsWith('/api/branches')), [url]);
+ answer(url,{project:'archive',branches:[tRow('old','unknown',null,null)]});await tick();
+ assert.equal(bRows('old').length,1);
+ F.tags=['personal'];
+ $('#fproj').onchange({target:{value:''}});
+ assert.equal(bRows('old').length,0);assert(!pending.has('/api/branches?project=q'));
+ answer('/api/branches?project=p',P_ROWS);await tick();
+ assert.equal(bRows('A').length,1);""")
 
     def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
         self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"
