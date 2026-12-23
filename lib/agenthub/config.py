@@ -64,6 +64,8 @@ ROLES = {  # role -> (skill, writes code?)
 
 
 REPORTS = STATE / "reports"  # canvas reports: requests/ (provenance), published versions, .staging (server only)
+VENDOR = HOME / "vendor" / "context-canvas"  # <tag>/canvas-build.mjs, unpacked by bin/install.sh
+CANVAS_FILE = CONFIG / "canvas.json"  # the renderer's pinned tag, url and digests
 
 
 FINAL = {"done", "blocked", "failed", "timeout", "cancelled", "rejected"}

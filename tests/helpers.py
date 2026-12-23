@@ -22,6 +22,7 @@ class Hub:
             shutil.copytree(HUB_SRC / "config" / sub, self.hub / "config" / sub)
         shutil.copy(HUB_SRC / "config" / "models.md", self.hub / "config" / "models.md")
         shutil.copy(HUB_SRC / "config" / "routing.json", self.hub / "config" / "routing.json")
+        shutil.copy(HUB_SRC / "config" / "canvas.json", self.hub / "config" / "canvas.json")
         # work organisations live in the machine's local.json; tests use made-up ones
         (self.hub / "local.json").write_text(json.dumps({"work": {"github_orgs": ["example-corp", "example-labs"], "paths": [],
                                                                   "forbidden_harnesses": ["claude-code"]},

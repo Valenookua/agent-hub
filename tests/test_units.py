@@ -8,10 +8,13 @@ import os
 import re
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +24,7 @@ os.environ["AGENT_HUB"] = str(TMP / "hub")
 (TMP / "hub" / "local.json").write_text("{}")  # no work repositories (without the file nothing may start)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-from agenthub import cli, config, jobs, live, pipeline, projects, quota, routing, server, stats, usage, web  # noqa: E402
+from agenthub import cli, config, jobs, live, pipeline, projects, quota, report, routing, server, stats, usage, web  # noqa: E402
 
 
 def tearDownModule():
@@ -2974,6 +2977,121 @@ class Reports(unittest.TestCase):
         self.assertEqual(server.workdir_for({"project": "rep1", "role": "reporter", "repo": str(repo),
                                              "branch": "feat/sum"}), repo)  # no worktree, no checkout
         self.assertFalse((config.WORKTREES / "rep1").exists())
+
+    # ------------------------------------------------------------ the pinned renderer
+
+    def _pin(self, renderer=b"// renderer\n", extra=(), **over):
+        """A test ZIP and a canvas.json that pins it, no renderer installed: (zip bytes, pin)."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z, warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # duplicate names on purpose
+            z.writestr(report.RENDERER, renderer)
+            z.writestr("LICENSE", "MIT")
+            for name, data in extra:
+                z.writestr(name, data)
+        data = buf.getvalue()
+        pin = {"tag": "v0.0.1-test.1", "url": "https://example.invalid/renderer.zip",
+               "sha256": hashlib.sha256(data).hexdigest(), "renderer_sha256": hashlib.sha256(renderer).hexdigest(), **over}
+        config.CANVAS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.CANVAS_FILE.write_text(json.dumps(pin))
+        self._no_vendor()
+        self.addCleanup(self._no_vendor)
+        self.addCleanup(config.CANVAS_FILE.unlink, missing_ok=True)
+        return data, pin
+
+    @staticmethod
+    def _no_vendor():
+        p = config.VENDOR.parent
+        p.unlink() if p.is_symlink() else shutil.rmtree(p, ignore_errors=True)
+
+    def test_install_checks_both_digests_and_keeps_a_good_install(self):
+        data, pin = self._pin()
+        offline = lambda url: (_ for _ in ()).throw(OSError("offline"))
+        self.assertEqual(report.verified_renderer()[0], None)
+        self.assertFalse(report.install_renderer(fetch=offline)[0])  # offline, nothing installed: not ok, no traceback
+        self.assertTrue(report.install_renderer(fetch=lambda url: data)[0])
+        f = config.VENDOR / pin["tag"] / report.RENDERER
+        self.assertEqual(report.verified_renderer(), (f, None))
+        self.assertEqual(sorted(p.name for p in f.parent.iterdir()), ["LICENSE", report.RENDERER])
+        self.assertEqual(report.install_renderer(fetch=offline), (True, f"ok      renderer {pin['tag']}"))  # no download
+        f.write_bytes(b"tampered")  # a bad install is replaced only by a verified download, never removed first
+        self.assertIn("does not match", report.verified_renderer()[1])
+        self.assertFalse(report.install_renderer(fetch=offline)[0])
+        self.assertFalse(report.install_renderer(fetch=lambda url: data + b"x")[0])
+        self.assertEqual(f.read_bytes(), b"tampered")
+        self.assertTrue(report.install_renderer(fetch=lambda url: data)[0])
+        self.assertEqual(report.verified_renderer()[0], f)
+        f.unlink(); f.symlink_to(self.d / "elsewhere.mjs")
+        (self.d / "elsewhere.mjs").write_bytes(b"// renderer\n")  # right digest, but through a symlink
+        self.assertIn("symlink", report.verified_renderer()[1])
+
+    def test_install_refuses_a_bad_zip_or_pin_and_unpacks_nothing(self):
+        data, pin = self._pin()
+        self.assertIn("pinned sha256", report.install_renderer(fetch=lambda url: data + b"x")[1])
+        link = zipfile.ZipInfo("link.mjs")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        cases = [({"renderer_sha256": "0" * 64}, (), "renderer_sha256"),
+                 ({}, [("../evil.mjs", "x")], "unexpected members"), ({}, [("sub/x.mjs", "x")], "unexpected members"),
+                 ({}, [("dir/", "")], "unexpected members"), ({}, [(link, "/etc/passwd")], "unexpected members"),
+                 ({}, [(report.RENDERER, "// other")], "unexpected members"),  # a duplicate member
+                 ({}, [(f"f{i}", "x") for i in range(10)], "unexpected members")]
+        for over, extra, why in cases:
+            with self.subTest(why=why, extra=[getattr(n, "filename", n) for n, _ in extra][:2]):
+                data, pin = self._pin(extra=extra, **over)
+                ok, msg = report.install_renderer(fetch=lambda url, data=data: data)
+                self.assertFalse(ok)
+                self.assertIn(why, msg)
+                self.assertFalse((config.VENDOR / pin["tag"]).exists())
+        for bad in ({"url": "http://example.invalid/r.zip"}, {"tag": "../x"}, {"sha256": "x"}):
+            with self.subTest(pin=bad):
+                data, pin = self._pin(**bad)
+                self.assertFalse(report.install_renderer(fetch=lambda url, data=data: data)[0])
+                self.assertIn("canvas.json", report.verified_renderer()[1])
+        data, pin = self._pin()
+        other = self.d / "other"
+        other.mkdir()
+        config.VENDOR.parent.mkdir(parents=True)
+        config.VENDOR.symlink_to(other)
+        ok, msg = report.install_renderer(fetch=lambda url: data)
+        self.assertEqual((ok, list(other.iterdir())), (False, []))
+        self.assertIn("symlink", msg)
+
+    def test_install_sh_goes_on_when_the_renderer_cannot_be_installed(self):
+        """The install.sh section as written: an unreachable download warns and the script continues (set -e)."""
+        root = Path(__file__).resolve().parents[1]
+        sh = (root / "bin" / "install.sh").read_text()
+        block = sh[sh.index('echo "== Canvas renderer'):]
+        block = block[:block.index("\nfi\n") + 4]
+        hub = self.d / "hub"
+        (hub / "config").mkdir(parents=True)
+        (hub / "local.json").write_text("{}")
+        pin = json.loads((root / "config" / "canvas.json").read_text())
+        (hub / "config" / "canvas.json").write_text(json.dumps({**pin, "url": "https://127.0.0.1:9/renderer.zip"}))
+        r = subprocess.run(["bash", "-c", "set -euo pipefail\nDRY=0\n" + block + "echo after"], capture_output=True,
+                           text=True, timeout=120, env={**os.environ, "REPO": str(root), "HUB": str(hub)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("renderer not installed", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("after"), r.stdout)
+        self.assertFalse((hub / "vendor" / "context-canvas" / pin["tag"]).exists())
+
+    def _install_real(self):
+        """The real pinned renderer from AGENT_CANVAS_ZIP, or skip."""
+        z = os.environ.get("AGENT_CANVAS_ZIP")
+        if not z:
+            self.skipTest("AGENT_CANVAS_ZIP is not set (path of the real renderer ZIP)")
+        config.CANVAS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path(__file__).resolve().parents[1] / "config" / "canvas.json", config.CANVAS_FILE)
+        self.addCleanup(config.CANVAS_FILE.unlink, missing_ok=True)
+        self._no_vendor()
+        self.addCleanup(self._no_vendor)
+        ok, msg = report.install_renderer(fetch=lambda url: Path(z).read_bytes())
+        self.assertTrue(ok, msg)
+        return report.verified_renderer()[0]
+
+    def test_install_of_the_real_pinned_zip(self):
+        f = self._install_real()
+        self.assertEqual(sorted(p.name for p in f.parent.iterdir()),
+                         ["INTEGRATION.md", "LICENSE", "canvas-build.mjs", "canvas-review-1.schema.json"])
 
 
 if __name__ == "__main__":
