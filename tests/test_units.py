@@ -99,6 +99,64 @@ class Units(unittest.TestCase):
         job.update(turn_branch=None)  # detached HEAD
         self.assertIsNone(usage.run_record(self.d, job, "done")["branch"])
 
+    def test_branch_views_keep_each_attempt_on_its_own_branch(self):
+        P, T = "bv", "2026-12-22T10:00:00"
+        run = lambda turn, h, m, st, **k: {"turn": turn, "harness": h, "model": m, "started": T, "status": st,
+                                            "seconds": 10, "input": 5, "cost_usd": 0.5, **k}
+        views = lambda job, status: usage.branch_views(config.JOBS / P / "none", job, status)
+        # same-second fallback: A failed on a, B runs on b; each view has its own model, status, time and cost
+        job = {"project": P, "turn": 1, "harness": "agy", "model": "m2", "started": T, "turn_branch": "b",
+               "runs": [run(1, "codex", "m1", "failed", branch="a")]}
+        v = views(job, "running")
+        self.assertEqual((v["branches"], v["latest"]), (["a", "b"], "b"))
+        self.assertEqual([(x["model"], x["status"], x["cost"], x["last"]) for x in v["on"]["a"]], [("m1", "failed", 0.5, False)])
+        self.assertEqual([(x["model"], x["status"], x["cost"], x["last"]) for x in v["on"]["b"]], [("m2", "running", 0.0, True)])
+        job["runs"].append(run(1, "agy", "m2", "done", branch="b"))  # B recorded, status not yet changed
+        self.assertEqual(len(views(job, "running")["on"]["b"]), 1)
+        # legacy records: the start-time checkout belongs to the current attempt only
+        legacy = {**job, "runs": [run(1, "codex", "m1", "failed")], "checkout_branch": "b"}
+        del legacy["turn_branch"]
+        self.assertEqual(views(legacy, "running")["branches"], [jobs.NO_BRANCH, "b"])
+        # a reply on another branch: one view per turn, on the branch it ran on
+        reply = {"project": P, "turn": 2, "harness": "codex", "model": "m", "started": T,
+                 "runs": [run(1, "codex", "m", "done", branch="a"), run(2, "codex", "m", "done", branch="b")]}
+        self.assertEqual({b: [x["n"] for x in vs] for b, vs in views(reply, "done")["on"].items()}, {"a": [1], "b": [2]})
+        # never started, with or without --branch: no branch; queued fallback / reply: only the recorded attempts
+        for never in ({"project": P, "branch": "feat/x"}, {"project": P}):
+            self.assertEqual(views(never, "queued"), {"branches": [], "latest": None, "on": {}})
+        queued = {"project": P, "turn": 0, "harness": "auto", "model": "explorer.main", "started": None,
+                  "runs": [run(1, "codex", "m1", "failed", branch="a")]}
+        self.assertEqual(views(queued, "queued")["branches"], ["a"])
+        self.assertEqual(views({**reply, "turn": 2, "started": None}, "queued")["on"].keys(), {"a", "b"})
+        # a real branch literally named like the unknown bucket stays apart from it
+        odd = {"project": P, "turn": 2, "runs": [run(1, "c", "m", "done", branch="(unknown)"), run(2, "c", "m", "done")]}
+        self.assertEqual(views(odd, "done")["branches"], ["(unknown)", jobs.NO_BRANCH])
+
+    def test_legacy_runs_find_their_branch_from_records_only(self):
+        P = "lb"
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "t.md").write_text("# t\n- **Branch:** `feat/from-task`\n")
+        (tasks / "tpl.md").write_text("# t\n- **Branch:** `<branch>`\n")
+        sha = lambda b: hashlib.sha1(b.encode()).hexdigest()[:8]
+        for i, b in (("j1", "feat/a-b"), ("j2", "feat/a/b"), ("j3", "feat/solo")):  # recorded --branch names
+            self._job_dir(P, i, {"id": i, "project": P, "branch": b}, "done")
+        wt = config.WORKTREES / P
+        old = {"turn": 1}  # a run recorded before runs carried their branch
+        rb = lambda **job: jobs.run_branch(old, {"project": P, **job}, False)
+        self.assertEqual(rb(workdir=str(wt / "feat-solo")), "feat/solo")  # worktree only, plain folder
+        self.assertEqual(rb(workdir=str(wt / "feat-a-b")), jobs.NO_BRANCH)  # two branches share that slug
+        self.assertEqual(rb(workdir=str(wt / f"feat-a-b-{sha('feat/a/b')}")), "feat/a/b")  # the hashed folder
+        self.assertEqual(rb(workdir="/elsewhere/feat-solo"), jobs.NO_BRANCH)
+        self.assertEqual(rb(inputs=[str(tasks / "t.md")]), "feat/from-task")  # task file only
+        self.assertEqual(rb(inputs=[str(tasks / "tpl.md")]), jobs.NO_BRANCH)  # the brief template's placeholder
+        self.assertEqual(rb(), jobs.NO_BRANCH)  # no evidence
+        self.assertEqual(rb(branch="feat/x", inputs=[str(tasks / "t.md")]), "feat/x")
+        self.assertEqual(rb(checkout_branch="main"), jobs.NO_BRANCH)  # not the current attempt
+        # an explicit None (detached HEAD) is never overridden
+        self.assertEqual(jobs.run_branch({"branch": None}, {"project": P, "branch": "feat/x",
+                                                            "inputs": [str(tasks / "t.md")]}, True), jobs.NO_BRANCH)
+
     def test_last_fallback_leaves_the_run_to_reap(self):
         job = {"id": "x", "role": "explorer", "turn": 1, "harness": "codex", "model": "m", "started": None,
                "route": {"bound": "codex/m", "tried": ["a", "b", "c", "d"]}}

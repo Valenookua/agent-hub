@@ -1,6 +1,7 @@
 """Resource accounting: tokens and cost per harness run, time per role and model, totals per task."""
 import datetime as dt
 import json
+import re
 from pathlib import Path
 
 from .config import *  # noqa: F401,F403
@@ -168,6 +169,43 @@ def job_runs(d, job, status, usage=True):
                  seconds=_secs(job.get("started"), job.get("finished") or r["finished"]))
         runs.append(r)
     return runs
+
+
+def branch_views(d, job, status):
+    """A job per branch, from its attempts (job_runs, no stdout parsing): branches (first seen), latest (the last
+    attempt's), on = {branch: [one view per turn, from that turn's runs there only]}. `last` marks the view holding
+    the job's latest attempt (its result.md, status line, preference note); `first` is the summary of the result the
+    view owns (the last attempt of its turn). A job that never started has no branches."""
+    runs = job_runs(d, job, status, usage=False)
+    brs, on = branches_of(runs, job), {}
+    owner = {r.get("turn"): i for i, r in enumerate(runs)}
+    for i, (r, b) in enumerate(zip(runs, brs)):
+        n = r.get("turn")
+        v = next((x for x in on.setdefault(b, []) if x["n"] == n), None)
+        if v is None:
+            v = {"n": n, "seconds": 0, "tokens": 0, "cost": 0.0, "start": r.get("started"), "first": ""}
+            on[b].append(v)
+        v.update(harness=r.get("harness"), model=r.get("model"), effort=r.get("effort"), status=r.get("status"),
+                 by_preference=bool(r.get("by_preference")), last=i == len(runs) - 1)
+        v["seconds"] += r.get("seconds") or 0
+        v["tokens"] += sum(r.get(k) or 0 for k in TOKENS)
+        v["cost"] = round(v["cost"] + (r.get("cost_usd") or 0), 4)
+        if owner[n] == i:
+            v["first"] = summary_line(read(d / "result.md" if n == job.get("turn") else
+                                           d / "history" / f"turn-{n}-result.md"))[:200]
+    return {"branches": list(dict.fromkeys(brs)), "latest": brs[-1] if brs else None, "on": on}
+
+
+def history_branch(name, runs, branches):
+    """The branch of the attempt a history file belongs to: fallbackK-* to the K-th first-turn attempt, turn-N-* to
+    the last attempt of turn N (it overwrites the turn's result); None when no such run is recorded."""
+    m = re.match(r"(fallback|turn-)(\d+)-", name)
+    if not m:
+        return None
+    k, fb = int(m.group(2)), m.group(1) == "fallback"
+    idx = [i for i, r in enumerate(runs) if r.get("turn") == (1 if fb else k)]
+    i = (idx[k - 1] if k <= len(idx) else None) if fb else (idx[-1] if idx else None)
+    return None if i is None else branches[i]
 
 
 def task_jobs(project, root=None, task=None):

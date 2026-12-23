@@ -2,6 +2,7 @@
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,52 @@ def attempt_key(x):
     return x.get("turn"), x.get("started"), x.get("harness"), x.get("model")
 
 
+NO_BRANCH = "(no branch)"  # runs with no branch recorded or found; the space makes it an impossible git ref
+
+
+def job_task_file(project, job):
+    """The task file a job names: the first of its inputs in the project's tasks folder, else None."""
+    tasks_dir = LOGS / project / "tasks"
+    return next((Path(i).name for i in job.get("inputs") or [] if isinstance(i, str) and Path(i).parent == tasks_dir),
+                None)
+
+
+def task_branch(project, job):
+    """Legacy: the **Branch:** `x` line of the job's own task file (not the brief template's `<branch>`)."""
+    f = job_task_file(project, job)
+    m = f and re.search(r"^[*_\s-]*Branch[*_]*:[*_]*\s*`([^`\n]+)`", read(LOGS / project / "tasks" / f), re.M)
+    return m.group(1) if m and m.group(1) != "<branch>" else None
+
+
+def worktree_branch(project, job):
+    """Legacy: the recorded --branch whose worktree folder (workdir_for: slug, or slug-sha1[:8]) is the job's saved
+    workdir; None when none or several match."""
+    wd = Path(job.get("workdir") or "")
+    if not job.get("workdir") or wd.parent != WORKTREES / project:
+        return None
+    names = {b for f in (JOBS / project).glob("*/job.json") for b in [(load_job(f.parent) or {}).get("branch")]
+             if isinstance(b, str) and b}
+    hits = [b for b in names if wd.name in (slug(b), f"{slug(b)}-{hashlib.sha1(b.encode()).hexdigest()[:8]}")]
+    return hits[0] if len(hits) == 1 else None
+
+
+def run_branch(run, job, current):
+    """The branch a run started on: its own record (None there = detached HEAD, no fallback); for older records the
+    job's --branch, the checkout recorded at the start of the current attempt, the worktree, the task file's
+    branch line; else NO_BRANCH. No git calls: today's checkout says nothing about an old run."""
+    if "branch" in run:
+        return run["branch"] or NO_BRANCH
+    project = job.get("project") or ""
+    return (job.get("branch") or (job.get("checkout_branch") if current else None)
+            or worktree_branch(project, job) or task_branch(project, job) or NO_BRANCH)
+
+
+def branches_of(runs, job):
+    """run_branch of each run (usage.job_runs), in order; the current attempt is the last run with the job's key."""
+    cur = max((i for i, r in enumerate(runs) if attempt_key(r) == attempt_key(job)), default=None)
+    return [run_branch(r, job, i == cur) for i, r in enumerate(runs)]
+
+
 def job_summary(d):
     job = json.loads(read(d / "job.json", "{}"))
     status = read(d / "status").strip()
@@ -44,8 +91,7 @@ def job_summary(d):
     res = read(d / "result.md")
     first = summary_line(res)
     st_line = next((l.strip() for l in reversed(res.splitlines()) if l.strip().upper().startswith("STATUS:")), "")
-    tasks_dir = LOGS / d.parent.name / "tasks"
-    task_file = next((Path(i).name for i in job.get("inputs") or [] if Path(i).parent == tasks_dir), None)
+    task_file = job_task_file(d.parent.name, job)
     return {"output_mode": output_mode(job), "task_file": task_file, "id": d.name, "project": d.parent.name, "role": job.get("role"), "harness": job.get("harness"),
             "model": job.get("model"), "effort": job.get("effort"), "status": status, "turn": job.get("turn", 0),
             "parent": job.get("parent"), "branch": job.get("branch") or job.get("checkout_branch"), "track": job.get("track"), "pipeline": job.get("pipeline"), "slot": (job.get("route") or {}).get("slot"),
