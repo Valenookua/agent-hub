@@ -26,10 +26,16 @@ def job_detail(project, job_id):
     if not (d / "job.json").exists():
         return None
     job = json.loads(read(d / "job.json", "{}"))
-    hist = sorted((d / "history").glob("turn-*.md"), key=lambda f: (int(f.name.split("-")[1]), f.name))
-    return {**job_summary(d), "job": job, "prompt": read(d / "prompt.md")[:200000],
+    hist = sorted([*(d / "history").glob("turn-*.md"), *(d / "history").glob("fallback*-result.md")],
+                  key=lambda f: (1, "", int(m.group(1))) if (m := re.match(r"fallback(\d+)-", f.name))
+                  else (int(f.name.split("-")[1]), f.name, 0))
+    runs = job_runs(d, job, read(d / "status").strip(), usage=False)
+    brs = branches_of(runs, job)
+    return {**job_view(d), "job": job, "prompt": read(d / "prompt.md")[:200000],
             "result": read(d / "result.md")[:200000], "progress": read(d / "progress.md")[-20000:],
-            "history": [{"name": f.name, "text": read(f)[:100000]} for f in hist],
+            "history": [{"name": f.name, "text": read(f)[:100000], "branch": history_branch(f.name, runs, brs)}
+                        for f in hist],
+            "prompt_branch": history_branch("turn-1-", runs, brs),  # prompt.md is rewritten at each first-turn start
             "run_log": tail(d / "run.log"), "activity": activity(d, job),
             "children": [c.name for c in children(d)], "commits": job_commits(job)}
 
@@ -111,8 +117,30 @@ def all_tasks():
     return out
 
 
+def project_overview(project, days=None, branch=None):
+    """A project's totals: the sum over its task files of agent usage <task file> (task_groups; a job in two tasks
+    counts in both, untasked jobs not at all), each task scoped to the period and branch before adding up; findings
+    as agent stats --project counts them."""
+    scoped = {t: [p for p in ps if since_ok(p[1], days) and on_branch(*p, branch)]
+              for t, ps in task_groups(project).items()}
+    use = summarize([p for ps in scoped.values() for p in ps], branch)
+    use["wall_seconds"] = sum(summarize(ps, branch)["wall_seconds"] for ps in scoped.values() if ps)
+    states = [task_status(read(LOGS / project / "tasks" / t)) for t, ps in scoped.items()
+              if ps or (not days and branch is None)]
+    return {"project": project, "days": days, "branch": branch, "usage": use,
+            "tasks": {"total": len(states), "done": states.count("done"), "rejected": states.count("rejected"),
+                      "open": sum(s not in ("done", "rejected") for s in states)},
+            "findings_md": "\n".join(findings_table(collect([project], days, branch)))}
+
+
+def job_view(d):
+    """job_summary plus the job per branch (branch_views): what the UI lists and filters."""
+    s = job_summary(d)
+    return {**s, **branch_views(d, load_job(d) or {}, s["status"])}
+
+
 def all_jobs():
-    return sorted((job_summary(d) for d in JOBS.glob("*/*") if (d / "job.json").exists()),
+    return sorted((job_view(d) for d in JOBS.glob("*/*") if (d / "job.json").exists()),
                   key=lambda r: r["id"], reverse=True)
 
 
@@ -320,17 +348,26 @@ def make_ui_handler(port, repo=None):
                                                       "server": server_pid(), "quota": quota_view()}), "application/json")
                 if u.path == "/api/stream":
                     return self.stream(q.get("project", ""), q.get("id", ""))
+                branch = q.get("branch") or None
+                if u.path in ("/api/task", "/api/overview") and branch is not None and len(branch) > 255:
+                    return self.send(400, "{}", "application/json")
                 if u.path == "/api/task":
                     proj, name = q.get("project", ""), q.get("name", "")
                     f = LOGS / proj / "tasks" / name
                     if "/" in proj or proj.startswith(".") or not TASK_NAME.match(name) or not f.exists():
                         return self.send(404, "{}", "application/json")
-                    pairs = task_jobs(proj, task=name)
-                    use = summarize(pairs)
+                    pairs = [p for p in task_jobs(proj, task=name) if on_branch(*p, branch)]
+                    use = summarize(pairs, branch)
                     return self.send(200, json.dumps({"project": proj, "file": name, "path": str(f), "text": read(f),
-                                                      "usage": use, "usage_md": usage_text(use),
-                                                      "findings": task_findings(proj, pairs)}),
+                                                      "branch": branch, "usage": use, "usage_md": usage_text(use),
+                                                      "findings": task_findings(proj, pairs, branch)}),
                                      "application/json")
+                if u.path == "/api/overview":
+                    proj = q.get("project", "")
+                    if not proj or "/" in proj or proj.startswith(".") or not (load_project(proj) or (JOBS / proj).is_dir()):
+                        return self.send(404, "{}", "application/json")
+                    days = int(q["days"]) if q.get("days", "").isdigit() else None
+                    return self.send(200, json.dumps(project_overview(proj, days, branch)), "application/json")
                 if u.path == "/api/stats":
                     proj = q.get("project", "")
                     names = [proj] if proj and load_project(proj) else [c["name"] for c in all_projects()]

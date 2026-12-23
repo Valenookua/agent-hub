@@ -718,6 +718,89 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                          (0, 25, 1))
         self.assertNotIn("## Per model", stats.stats_text(rows, "ps", models=False))
 
+    def test_the_overview_adds_up_agent_usage_over_the_project_tasks(self):
+        import datetime as dt
+        P, repo = "ov", TMP / "ov-repo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo)})
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        for t, st in (("t1", "done"), ("t2", "rejected"), ("t3", "in-progress")):
+            (tasks / f"{t}.md").write_text(f"# {t}\nStatus: {st}\n")
+        recent, old = (dt.datetime.now() - dt.timedelta(days=1)).isoformat(timespec="seconds"), "2026-01-01T10:00:00"
+        run = lambda h, m, b, s, cost, t0: {"turn": 1, "harness": h, "model": m, "started": t0, "finished": t0,
+                                           "seconds": s, "status": "done", "input": s * 10, "cost_usd": cost, "branch": b}
+        job = lambda i, role, created, runs, **k: self._job_dir(P, i, {
+            "id": i, "project": P, "role": role, "harness": runs[-1]["harness"], "model": runs[-1]["model"],
+            "created": created, "started": runs[-1]["started"], "turn": 1, "runs": runs, **k}, "done")
+        job("o1", "orchestrator", old, [run("codex", "astra", "a", 30, 0.0, old)], inputs=[str(tasks / "t1.md")])
+        job("i1", "implementer", recent, [run("opencode", "grok", "b", 50, 0.5, recent)], parent="o1")
+        job("j2", "explorer", recent, [run("agy", "neon", "a", 20, 0.0, recent)],
+            inputs=[str(tasks / "t1.md"), str(tasks / "t2.md")])  # in two tasks: counted in both, as agent usage does
+        job("u1", "explorer", recent, [run("codex", "luna", "a", 99, 0.0, recent)])  # no task: not counted
+        rv = job("r1", "reviewer", recent, [run("codex", "sol", "a", 5, 0.0, recent)], parent="o1")
+        (rv / "result.md").write_text("- [F1] major: x\n")
+
+        def printed(fn, **a):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fn(argparse.Namespace(**a))
+            return out.getvalue()
+
+        def add(uses):
+            tot = {k: round(sum(u["totals"][k] for u in uses), 4) for k in ("agent_seconds", "tokens", "billed_usd", "plan_usd")}
+            models, roles = {}, {}
+            for u in uses:
+                for m in u["by_model"]:
+                    models[m["label"]] = [a + b for a, b in zip(models.get(m["label"], [0, 0, 0]), (m["runs"], m["seconds"], m["tokens"]))]
+                for r in u["by_role"]:
+                    k = (r["role"], r["model"])
+                    roles[k] = [round(a + b, 4) for a, b in zip(roles.get(k, [0] * 5), (r["runs"], r["seconds"], r["tokens"],
+                                                                                     r["billed_usd"], r["plan_usd"]))]
+            return tot, models, roles
+
+        with patch.object(usage, "METERED", {"opencode"}):
+            per_task = [json.loads(printed(cli.cmd_usage, target=t, project=P, json=True)) for t in ("t1.md", "t2.md")]
+            ov = web.project_overview(P)
+            self.assertEqual(add([ov["usage"]]), add(per_task))
+            self.assertEqual(ov["usage"]["totals"]["agent_seconds"], 30 + 50 + 20 + 20 + 5)  # not u1's 99
+            self.assertEqual(ov["usage"]["wall_seconds"], sum(u["wall_seconds"] for u in per_task))
+            self.assertEqual(ov["tasks"], {"total": 3, "done": 1, "rejected": 1, "open": 1})
+            week = web.project_overview(P, days=7)  # the old orchestrator drops out, its in-period children stay
+            self.assertEqual((week["usage"]["totals"]["agent_seconds"], week["tasks"]["total"]), (50 + 20 + 20 + 5, 2))
+            on_b = web.project_overview(P, branch="b")
+            self.assertEqual((on_b["usage"]["totals"]["billed_usd"], on_b["tasks"]["total"], on_b["findings_md"]),
+                             (0.5, 1, ""))
+            self.assertIn(ov["findings_md"], printed(cli.cmd_stats, project=P, days=None, json=False))
+            self.assertIn("| reviewer | codex/sol | 0/1/0/0 |", ov["findings_md"])
+            H = web.make_ui_handler(8765)
+            codes = [self._http_get(H, u)[0] for u in (f"/api/overview?project={P}&days=7&branch=a", "/api/overview?project=nope",
+                                                      "/api/overview?project=../x", f"/api/overview?project={P}&branch=" + "x" * 256,
+                                                      f"/api/task?project={P}&name=t1.md&branch=b")]
+            self.assertEqual(codes, [200, 404, 404, 400, 200])
+            task_b = json.loads(self._http_get(H, f"/api/task?project={P}&name=t1.md&branch=b")[2])
+            self.assertEqual((task_b["usage"]["runs"], task_b["findings"]), (1, []))
+        self.assertEqual({t: [d.name for d, _ in ps] for t, ps in usage.task_groups(P).items()},
+                         {t: [d.name for d, _ in usage.task_jobs(P, task=t)] for t in ("t1.md", "t2.md", "t3.md")})
+
+    def test_job_detail_tags_history_and_prompt_with_the_attempt_that_wrote_them(self):
+        P, i = "hd", "20261222-100000-reviewer-ab12"
+        run = lambda n, m, b, st: {"turn": n, "harness": "codex", "model": m, "started": f"2026-12-22T10:0{n}:00",
+                                   "status": st, "branch": b}
+        d = self._job_dir(P, i, {"id": i, "project": P, "role": "reviewer", "harness": "codex", "model": "m3",
+                                 "turn": 2, "started": "2026-12-22T10:02:00",
+                                 "runs": [run(1, "m1", "a", "failed"), run(1, "m2", "b", "done"), run(2, "m3", "c", "done")]},
+                           "done")
+        (d / "history").mkdir()
+        for f in ("fallback1-result.md", "fallback1-stdout.log", "turn-2-result.md", "turn-1-result.md", "turn-2-request.md"):
+            (d / "history" / f).write_text(f)
+        det = web.job_detail(P, i)
+        self.assertEqual([(h["name"], h["branch"]) for h in det["history"]],
+                         [("fallback1-result.md", "a"), ("turn-1-result.md", "b"), ("turn-2-request.md", "c"),
+                          ("turn-2-result.md", "c")])
+        self.assertEqual((det["prompt_branch"], det["branches"], det["latest"]), ("b", ["a", "b", "c"], "c"))
+        self.assertEqual([(v["n"], v["model"], v["first"]) for v in det["on"]["b"]], [(1, "m2", "turn-1-result.md")])
+
     def test_usage_stats_orchestrator_block_and_ui_agree_on_one_task(self):
         from unittest import mock
         P, repo = "pu", TMP / "pu-repo"
