@@ -983,6 +983,7 @@ class ServerTest(unittest.TestCase):
     def test_a_forced_model_fills_the_slot_it_names(self):
         work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
         self.h.register(work)
+        self.h.env["CLAUDE_BIN"] = str(self.h.tmp / "no-such-claude")  # a forced job whose harness cannot start
         self.h.start()
         imp = self.h.delegate("implementer", "agy", "gemini-4-neon-high", "x", "--branch", "feat/s")
         self.h.wait(imp)
@@ -1010,6 +1011,12 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(any(x["role"] == "reviewer.second" and "mai-code-2" in x["model"] for x in rows))
         usage = json.loads(self.h.agent("usage", second, "--json").stdout)["by_role"]
         self.assertEqual([x["role"] for x in usage], ["reviewer.second"])  # agent usage, its block and the UI agree
+        gone = rv("claude-code", "claude-opus-5-5", "second").stdout.strip()
+        self.h.wait(gone)  # failed before it ran: it holds no model, so third may take Opus
+        self.assertIn("cannot run", self.h.result(gone))
+        late = rv("claude-code", "claude-opus-5-5", "third")
+        self.assertEqual((late.returncode, late.stderr), (0, ""))
+        self.h.wait(late.stdout.strip())
         self.h.harness_down("opencode")  # forced: no fallback to the slot's next candidate
         fourth = rv("opencode", "kimi-k3.1-pro", "third").stdout.strip()
         self.h.wait(fourth)
