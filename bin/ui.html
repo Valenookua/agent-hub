@@ -139,9 +139,10 @@ function gOpen(k){return COLL.has(k)}
 // chronological steps of an orchestrator: consecutive jobs of the same role form one step (pairs, parallel explorers)
 // a job continued with `agent reply` appears once per turn, where that turn ran (same id, _t = turn, _of = turns);
 // with branch b only its views there (branch_views: per turn, from that turn's runs on b), or the neutral row
-function turnViews(k,b){if(b&&onB(k,b)&&k.branches.length>1){const vs=k.on[b];
-  return vs.map(v=>Object.assign(jobOn(k,b),vs.length===1?{}:{turn:v.n,harness:v.harness,model:v.model,effort:v.effort,status:v.status,seconds:v.seconds,tokens:v.tokens,
-   cost:v.cost?v.cost.toFixed(4):null,first:v.first},{_t:v.n||1,_of:vs.length,_start:v.start||k.created||''}))}
+function turnViews(k,b){if(b&&onB(k,b)){const vs=k.on[b];
+  return vs.map(v=>Object.assign(jobOn(k,b),{turn:v.n,harness:v.harness,model:v.model,effort:v.effort,status:v.status,seconds:v.seconds,tokens:v.tokens,
+   cost:v.cost?v.cost.toFixed(4):null,first:v.first,status_line:v.last?k.status_line:'',
+   preference_note:v.last?k.preference_note:null,by_preference:v.last&&v.by_preference,_t:v.n||1,_of:vs.length,_start:v.start||k.created||''}))}
  if(b&&!onB(k,b))k=neutral(k);
  if(!(k.turns&&k.turns.length>1))return [Object.assign({},k,{_t:k.turn||1,_of:1,_start:k.created||''})];
  return k.turns.map(t=>Object.assign({},k,{turn:t.n,status:t.status,seconds:t.seconds,tokens:t.tokens,first:t.first||k.first,_t:t.n,_of:k.turns.length,_start:t.start||k.created||''}))}
@@ -154,11 +155,11 @@ function rootFn(js){const byId=Object.fromEntries(js.map(j=>[j.id,j]));return j=
 function neutral(k){return Object.assign({},k,{status:'other branch',harness:'',model:'',effort:null,seconds:null,tokens:null,cost:null,first:'',task:'',
  status_line:'',preference_note:null,by_preference:false,turn:0,turns:[],_neutral:true})}
 // a job as it ran on b: model, status, time, tokens and cost of its views there only; the latest attempt's result
-// lines only if that attempt ran on b. A job that ran only on b stays as it is.
-function jobOn(k,b){if(!b)return k;if(!onB(k,b))return neutral(k);if(k.branches.length===1)return k;
+// lines only if that attempt ran on b.
+function jobOn(k,b){if(!b)return k;if(!onB(k,b))return neutral(k);
  const vs=k.on[b],v=vs[vs.length-1],L=vs.some(x=>x.last),sum=f=>vs.reduce((a,x)=>a+(x[f]||0),0),c=sum('cost');
  return Object.assign({},k,{harness:v.harness,model:v.model,effort:v.effort,status:v.status,turn:v.n,seconds:sum('seconds'),tokens:sum('tokens'),cost:c?c.toFixed(4):null,
-  first:L?k.first:v.first,status_line:L?k.status_line:'',preference_note:L?k.preference_note:null,by_preference:v.by_preference})}
+  first:L?k.first:'',status_line:L?k.status_line:'',preference_note:L?k.preference_note:null,by_preference:L&&v.by_preference})}
 // what a project shows on b: the jobs that ran there plus their ancestors (the tree), each as it ran on b
 function branchView(all,b){if(!b)return all;const byId=Object.fromEntries(all.map(j=>[j.id,j])),keep=new Set();
  for(const j of all)if(onB(j,b))for(let x=j;x&&!keep.has(x.id);x=byId[x.parent])keep.add(x.id);
@@ -194,11 +195,11 @@ function jobRow(j,jobs,step){const kids=jobs.filter(x=>x.parent===j.id),r=el('di
 function stepOpen(key,n){return n<=3?!COLL.has(key):COLL.has(key)}  // pairs open by default, long retry lists closed
 function groupRow(key,role,list,step){const last=list[list.length-1],r=el('div','job grp r-'+role);
  const l1=el('div','l1');l1.append(el('span','num',String(step.n)),caret(key,1));l1.lastChild.textContent=stepOpen(key,list.length)?'▾':'▸';l1.lastChild.onclick=ev=>toggle(key,ev);
- const slots=[...new Set(list.map(x=>x.slot||'main'))];
- l1.append(el('span','role',role),...(step.label?[el('span','lbl',step.label)]:[]),el('span','m',slots.length>1?slots.join(' + '):'×'+list.length),el('span','sp'));
+ const actual=list.filter(x=>!x._neutral),slots=[...new Set(actual.map(x=>x.slot||'main'))];
+ l1.append(el('span','role',role),...(step.label?[el('span','lbl',step.label)]:[]),el('span','m',slots.length>1?slots.join(' + '):'×'+actual.length),el('span','sp'));
  const secs=list.reduce((a,x)=>a+(x.seconds||0),0),cost=list.reduce((a,x)=>a+(+x.cost||0),0);
  l1.append(el('span','m',dur(secs)+(cost?' $'+cost.toFixed(4):'')),el('span','st '+last.status,last.status));
- const chips=el('div','chips');for(const x of list){const c=el('span','chip st '+x.status,x.harness+'/'+x.model.replace(/^gemini-4-|^gpt-|^claude-/,'')+(x._of>1?' t'+x._t:'')+' '+x.status);
+ const chips=el('div','chips');for(const x of list){const c=el('span','chip st '+x.status,(x._neutral?'':x.harness+'/'+(x.model||'').replace(/^gemini-4-|^gpt-|^claude-/,'')+(x._of>1?' t'+x._t:'')+' ')+x.status);
   c.onclick=ev=>openJob(x,ev);chips.append(c)}
  r.append(l1,chips,el('div','l2',FAILISH.includes(last.status)||last.status==='done'?(last.first||last.task):last.task));
  r.onclick=()=>toggle(key);return r}
@@ -212,7 +213,7 @@ function stages(jobs,id,b){const box=el('div','kids');
 const SCROLLERS='.gwrap,pre,.md table';
 function gScroll(D){return [...D.querySelectorAll(SCROLLERS)].map(w=>[w.scrollLeft,w.scrollTop,w.scrollHeight-w.scrollTop-w.clientHeight<30])}
 function gRestore(D,xs){[...D.querySelectorAll(SCROLLERS)].forEach((w,i)=>{const x=xs[i];if(!x)return;w.scrollLeft=x[0];w.scrollTop=w.classList.contains('tail')&&x[2]?w.scrollHeight:x[1]})}
-let lastDraw='';  // skip re-rendering when nothing changed: keeps scroll positions and text selection
+let lastDraw='',detailRequest=0;  // preserve scroll positions and discard superseded detail responses
 // costs at the 4 decimals they are accounted in, as `agent usage` prints them (fmt_usd): rows add up to the totals
 function usd(x){return '$'+x.toFixed(4)}
 // time and tokens of the usage views as `agent usage` prints them (util.fmt_secs, usage.fmt_tokens; Python rounds
@@ -335,7 +336,7 @@ function pipeState(list,rootFinal){if(!list.length)return rootFinal?'skipped':'p
 function pipeOf(root){if(root.pipeline)return root.pipeline;const t=(data.tasks||[]).find(t=>t.project===root.project&&t.file===root.task_file);return t?t.pipeline:null}
 function pipelineBar(pipe,root,jobs,b){const w=el('div','pipe');w.append(el('span','m','pipeline:'));
  if(!pipe){w.append(el('span','pb pending','not chosen yet'));return w}
- const steps=stepsOf(jobs,root.id,b),rootFinal=FINAL.includes(root.status),used=new Set();
+ const steps=stepsOf(jobs.filter(j=>!j._neutral),root.id,b),rootFinal=FINAL.includes(root.status),used=new Set();
  pipe.split(/\s*>\s*/).forEach((b,i)=>{const [name,arg]=b.split(':');let list=[],label=b,st;
   if(name==='fix'){const ss=steps.filter(s=>/^(fix|re-review) /.test(s.label)),n=steps.filter(s=>/^fix /.test(s.label)).length;
    list=ss.flatMap(s=>s.jobs);label='fix '+n+'/'+arg;st=n?pipeState(list,rootFinal):(rootFinal?'done':'pending')}
@@ -383,8 +384,10 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
  $('#q').value!==F.q&&document.activeElement!==$('#q')&&($('#q').value=F.q);$('#fproj').value=F.proj;$('#fstatus').value=F.status;$('#frole').value=F.role;
  const att=attention(data);if(att.length)L.append(attnBox(att));
  if(filtersOn()){const js=data.jobs.filter(jobMatch),ts=(data.tasks||[]).filter(taskMatch);L.append(el('div','proj',ts.length+' tasks · '+js.length+' jobs match'));
-  for(const t of ts){const box=el('div','tbox');{const pj=data.jobs.filter(j=>j.project===t.project),rs=pj.filter(j=>j.task_file===t.file);box.append(taskRow(t,rs.concat(...rs.map(r=>descendants(pj,r.id)))))}L.append(box)}
-  for(const j of js.slice(0,300))L.append(jobRow(jobOn(j,F.branch[j.project]),data.jobs));return}
+  const trees=new Map();const tree=p=>{if(!trees.has(p))trees.set(p,branchView(data.jobs.filter(j=>j.project===p),F.branch[p]));return trees.get(p)};
+  for(const t of ts){const box=el('div','tbox'),pj=tree(t.project),ids=new Set(pj.filter(j=>j.task_file===t.file).flatMap(r=>[r.id,...descendants(pj,r.id).map(j=>j.id)]));
+   box.append(taskRow(t,pj.filter(j=>ids.has(j.id))));L.append(box)}
+  for(const j of js.slice(0,300))L.append(jobRow(jobOn(j,F.branch[j.project]),tree(j.project)));return}
  const cut=Date.now()-864e5,old=$('#hideold').checked;
  const names=[...new Set([...data.projects.map(p=>p.name),...data.jobs.map(j=>j.project)])];
  for(const n of names){if(F.proj&&n!==F.proj)continue;if(!projOk(n))continue;
@@ -449,9 +452,9 @@ function roleTable(rows){const d=el('details','mods');d.open=rows.length<=8;d.ap
  const tb=el('table','fnd'),hr=el('tr');for(const h of ['role','harness/model','runs','agent time','tokens','billed','plan-covered'])hr.append(el('th','',h));tb.append(hr);
  for(const r of rows){const tr=el('tr');for(const v of [r.role,r.model,String(r.runs),cliSecs(r.seconds),cliTok(r.tokens),r.billed_usd?usd(r.billed_usd):'—',r.plan_usd?'≈'+usd(r.plan_usd):'—'])tr.append(el('td','',v));tb.append(tr)}
  d.append(tb);return d}
-async function loadTask(){const b=F.branch[sel.project]||'';  // the panel's branch: resources, findings and graph on it
+async function loadTask(request){const b=F.branch[sel.project]||'';  // the panel's branch: resources, findings and graph on it
  const r=await fetch('/api/task?project='+encodeURIComponent(sel.project)+'&name='+encodeURIComponent(sel.task)+(b?'&branch='+encodeURIComponent(b):''));
- if(!r.ok)return;const t=await r.json();const D=$('#detail');
+ if(!r.ok)return;const t=await r.json();if(request!==detailRequest||!sel)return;const D=$('#detail');
  const sig='t'+taskView+$('#raw').checked+JSON.stringify(t)+(taskView==='graph'?JSON.stringify((data?data.jobs:[]).filter(j=>j.project===t.project)):'');if(sig===lastDraw)return;lastDraw=sig;
  const keepY=D.scrollTop,keepX=gScroll(D);D.textContent='';
  const all=(data?data.jobs:[]).filter(j=>j.project===t.project),pj=branchView(all,b);
@@ -460,7 +463,7 @@ async function loadTask(){const b=F.branch[sel.project]||'';  // the panel's bra
  const roots=pj.filter(j=>j.role==='orchestrator'&&j.task_file===t.file).sort((a,b)=>a.id<b.id?-1:1);
  {const fs=[...new Set(roots.map(r=>r.families).filter(Boolean))];if(fs.length)m.append(el('div','','families'),el('div','',fs.join(' | ')))}
  if(t.usage&&t.usage.runs)D.append(usageStrip(t.usage),modelTable(t.usage.by_model||[],'mods:task',t.usage.time_split?SPLIT:''));
- const nf=(t.findings||[]).length,sw=el('div','viewsw');for(const [k,n] of [['graph','Flow graph'],['find','Findings'+(nf?' ('+nf+')':'')],['brief','Brief & report'],['res','Resources']]){const b=el('button',taskView===k?'on':'',n);b.onclick=()=>{taskView=k;localStorage.setItem('agenthub.taskview',k);loadTask()};sw.append(b)}D.append(sw);
+ const nf=(t.findings||[]).length,sw=el('div','viewsw');for(const [k,n] of [['graph','Flow graph'],['find','Findings'+(nf?' ('+nf+')':'')],['brief','Brief & report'],['res','Resources']]){const b=el('button',taskView===k?'on':'',n);b.onclick=()=>{taskView=k;localStorage.setItem('agenthub.taskview',k);loadDetail()};sw.append(b)}D.append(sw);
  if(taskView==='graph'){if(!roots.length)D.append(view(b?'(no orchestrator of this task ran on '+bLabel(b)+')':'(no orchestrator for this task yet)'));
   for(const r of roots){if(roots.length>1)D.append(el('h3','',r.id+' · '+r.status));D.append(pipelineBar(pipeOf(r),r,pj,b),flowGraph(r,pj,b))}}
  else if(taskView==='find')D.append(findingsView(t.findings,t.project));
@@ -483,21 +486,21 @@ function liveOpen(j,D){const key=j.project+'/'+j.id;const bar=el('div','termbar'
  mdcb.onchange=()=>{localStorage.setItem('agenthub.livemd',mdcb.checked?'1':'0');const y=term.scrollTop;
   term.textContent='';if(endOnly)term.append(el('div','info','# this job runs in the old agy mode: output appears only when the turn ends'));
   for(const [k,t] of lines)term.append(node(k,t));term.scrollTop=cb.checked?term.scrollHeight:y};
- liveClose();esKey=key;es=new EventSource('/api/stream?project='+encodeURIComponent(j.project)+'&id='+encodeURIComponent(j.id));
- es.onopen=()=>{st.textContent='live';dot.className='dot'};
- es.onmessage=ev=>{const m=JSON.parse(ev.data);put(m.k,m.t)};
- es.addEventListener('end',ev=>{const m=JSON.parse(ev.data);put('end','── job '+m.t+' ──');st.textContent='finished: '+m.t;dot.className='dot off';liveClose()});
- es.onerror=()=>{st.textContent='disconnected';dot.className='dot off'}}
-async function loadDetail(force){if(force)lastDraw='';if(!sel)return;if(sel.overview){liveClose();return loadOverview(force)}
- if(sel.task){liveClose();return loadTask()}
+ liveClose();esKey=key;const stream=es=new EventSource('/api/stream?project='+encodeURIComponent(j.project)+'&id='+encodeURIComponent(j.id));
+ stream.onopen=()=>{st.textContent='live';dot.className='dot'};
+ stream.onmessage=ev=>{const m=JSON.parse(ev.data);put(m.k,m.t)};
+ stream.addEventListener('end',ev=>{const m=JSON.parse(ev.data);put('end','── job '+m.t+' ──');st.textContent='finished: '+m.t;dot.className='dot off';if(es===stream)liveClose()});
+ stream.onerror=()=>{st.textContent='disconnected';dot.className='dot off'}}
+async function loadDetail(force){if(force)lastDraw='';const request=++detailRequest;if(!sel)return;if(sel.overview){liveClose();return loadOverview(force,request)}
+ if(sel.task){liveClose();return loadTask(request)}
  if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id)return;  // keep the live stream; do not re-render
  if(tab!=='live')liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));
- if(!r.ok)return;const j=await r.json();const D=$('#detail');
+ if(!r.ok)return;const j=await r.json();if(request!==detailRequest||!sel)return;const D=$('#detail');
  const sig='j'+tab+$('#raw').checked+JSON.stringify(j)+(tab==='graph'?JSON.stringify((data?data.jobs:[]).filter(x=>x.project===j.project)):'');if(sig===lastDraw)return;lastDraw=sig;
  const keepY=D.scrollTop,keepX=gScroll(D);D.textContent='';
  if(tab==='graph'&&j.role!=='orchestrator')tab='result';D.append(el('h2','',j.role+' · '+j.id));
  // the panel's branch b: a job that ran on several branches shows only what belongs to its attempts on b
- const b=F.branch[j.project]||'',multi=!!b&&(j.branches||[]).length>1,cur=!multi||j.latest===b,v=jobOn(j,b);
+ const b=F.branch[j.project]||'',multi=!!b&&(j.branches||[]).length>1,cur=!multi||j.latest===b,v=multi?jobOn(j,b):j;
  if(b&&!onB(j,b)){D.append(view('(did not run on '+bLabel(b)+')'));return}
  const m=el('div','meta');const add=(k,v)=>{if(v){m.append(el('div','',k),el('div','',v))}};
  add('status',v.status+(v.turn?' (turn '+v.turn+')':''));add('harness',v.harness+' / '+v.model+(v.effort?' · '+v.effort:''));
@@ -536,11 +539,11 @@ function periodSel(v,on){const s=el('select');for(const [k,n] of PERIODS)s.appen
 // fetched again when the project's jobs change, else at most every 30 s
 const OVF=Object.assign({days:''},JSON.parse(localStorage.getItem('agenthub.overviewf')||'{}'));let ovKey='',ovAt=0;
 function openOverview(n){liveClose();sel={project:n,overview:true};render();loadDetail(true)}
-async function loadOverview(force){const p=sel.project,b=F.branch[p]||'',pj=(data?data.jobs:[]).filter(j=>j.project===p);
+async function loadOverview(force,request){const p=sel.project,b=F.branch[p]||'',pj=(data?data.jobs:[]).filter(j=>j.project===p);
  const key=[p,OVF.days,b,$('#raw').checked,pj.map(j=>j.id+j.status+j.tokens).join()].join('|');
  if(!force&&key===ovKey&&Date.now()-ovAt<30000)return;
  const r=await fetch('/api/overview?project='+encodeURIComponent(p)+'&days='+encodeURIComponent(OVF.days)+(b?'&branch='+encodeURIComponent(b):''));
- if(!r.ok||!sel||!sel.overview||sel.project!==p)return;const o=await r.json();ovKey=key;ovAt=Date.now();lastDraw='o';
+ if(!r.ok)return;const o=await r.json();if(request!==detailRequest||!sel)return;ovKey=key;ovAt=Date.now();lastDraw='o';
  const D=$('#detail'),keepY=D.scrollTop;D.textContent='';const bar=el('div','statsbar');
  bar.append(el('b','','Project · '+p),periodSel(OVF.days,v=>{OVF.days=v;localStorage.setItem('agenthub.overviewf',JSON.stringify(OVF));loadDetail(true)}),branchSel(p,branchList(pj)));
  const T=o.tasks,S=el('div','kpis'),k=(v,l)=>{const x=el('div','kpi');x.append(el('b','',String(v)),el('span','',l));S.append(x)};

@@ -880,7 +880,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 job("r2", "reviewer", "o2", {"A": [view(1, "codex", "r2", "running", 1, 0, "", True)]}),
                 job("q", "explorer", None, {"(unknown)": [view(1, "codex", "q", "done", 1, 0, "", True)]}),
                 job("n", "explorer", None, {"(no branch)": [view(1, "codex", "n", "done", 1, 0, "", True)]}),
-                {**job("never", "explorer", None, {"Z": []}), "branches": [], "on": {}, "latest": None}]
+                {**job("never", "explorer", None, {"Z": []}), "branches": [], "on": {}, "latest": None},
+                {**job("queued", "reviewer", None, {"Q": [view(1, "codex", "prior", "failed", 5, 0.25, "", True)]}),
+                 "status": "queued", "harness": "auto", "model": "reviewer.main"}]
         hist = [{"name": "fallback1-result.md", "branch": "A"}, {"name": "turn-1-result.md", "branch": "B"}]
         got = self._ui_render(
             "const A=branchView(d.jobs,'A'),pick=j=>[j.id,j.model,j.status,j.cost,j.first,j.status_line];"
@@ -889,6 +891,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "all:stepsOf(d.jobs,'o','').map(s=>s.jobs.map(j=>[j.id,j._t])),"
             "neutral:pick(A.find(j=>j.id==='o2')),r2:stepsOf(A,'o2','A').map(s=>s.jobs.map(j=>j.id)),"
             "hist:histOn(d.hist,'A').map(h=>h.name),"
+            "queued:turnViews(d.jobs.at(-1),'Q').map(pick),"
             "unk:[branchView(d.jobs,'(unknown)').map(j=>j.id),branchView(d.jobs,NOB).map(j=>j.id)],"
             "never:['A','B','(unknown)',NOB].map(b=>branchView(d.jobs,b).some(j=>j.id==='never')),"
             "list:branchList(d.jobs).map(b=>[bLabel(b.branch),b.tasks]),tasks:[...bTasks(d.jobs,'A')]}",
@@ -901,7 +904,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((got["r2"], got["hist"]), ([["r2"]], ["fallback1-result.md"]))
         self.assertEqual(got["unk"], [["q"], ["n"]])  # a branch named "(unknown)" and no record: two buckets
         self.assertEqual(got["never"], [False] * 4)  # never started: under no branch
-        self.assertEqual(got["list"], [["(unknown)", 0], ["A", 2], ["B", 2], ["unknown", 0]])
+        self.assertEqual(got["list"], [["(unknown)", 0], ["A", 2], ["B", 2], ["Q", 0], ["unknown", 0]])
+        self.assertEqual(got["queued"][0][:4], ["queued", "prior", "failed", "0.2500"])
         self.assertEqual(got["tasks"], ["t.md", "u.md"])
 
     def test_the_ui_branch_and_period_survive_a_reload(self):
@@ -917,6 +921,73 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         bad = self._ui_render("out=F.branch", prelude=stub + restore + "\n",
                               **{"agenthub.filters": json.dumps({"branch": ["x"]})})
         self.assertEqual(bad, {})
+
+    def test_rendered_branch_counts_and_detail_responses_follow_the_selection(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        stub = """
+const assert=require('node:assert/strict');
+class Element {
+ constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
+ append(...nodes){this.children.push(...nodes)}
+ querySelectorAll(){return []}
+ get lastChild(){return this.children.at(-1)}
+ set textContent(t){this.text=t;this.children=[]}
+ get textContent(){return [this.text,...this.children].map(x=>x?.textContent??x??'').join(' ')}
+}
+const elements={};
+const document={querySelector:s=>elements[s]??=new Element(),createElement:()=>new Element(),
+ createTextNode:s=>s,addEventListener(){}};
+const localStorage={getItem(){return null},setItem(){}};
+const window={scrollTo(){}};
+const Option=Element;
+const setInterval=()=>{};
+const pending=new Map();
+const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,json:async()=>body})));
+"""
+        assertions = r"""
+(async()=>{
+ const job=(id,parent,branch)=>({id,parent,project:'p',role:'reviewer',harness:'codex',model:'m',
+  branches:[branch],latest:branch,on:{[branch]:[{n:1,harness:'codex',model:'m',status:'done',last:true}]},
+  task_file:parent?null:'t.md',status:'done',first:'',task:'',job:{}});
+ const a=job('a',null,'A'),b=job('b','a','B');
+ data={projects:[{name:'p'}],jobs:[a,b],tasks:[{file:'t.md',title:'task',project:'p',status:'done'}]};
+ F.branch.p='A';F.q='task';render();assert.match($('#list').textContent,/1 jobs/);
+ F.q='reviewer';COLL.add('j:a');render();assert.doesNotMatch($('#list').textContent,/\+1 jobs/);
+ F.q='';
+ const task=branch=>({branch,file:'t.md',path:'t.md',project:'p',text:branch,findings:[]});
+ const answer=(url,body)=>{assert(pending.has(url),url);pending.get(url)(body)};
+ taskView='brief';sel={project:'p',task:'t.md'};
+ const oldTask=loadDetail();F.branch.p='B';const newTask=loadDetail(true);
+ answer('/api/task?project=p&name=t.md&branch=B',task('B'));await newTask;
+ answer('/api/task?project=p&name=t.md&branch=A',task('A'));await oldTask;
+ assert.match($('#detail').textContent,/only branch B/);
+ sel={project:'p',overview:true};const oldPeriod=loadDetail(true);
+ OVF.days='7';const week=loadDetail(true);
+ const overview=total=>({tasks:{total,done:0,rejected:0,open:0},usage:{}});
+ answer('/api/overview?project=p&days=7&branch=B',overview(7));await week;
+ answer('/api/overview?project=p&days=&branch=B',overview(30));await oldPeriod;
+ assert.match($('#detail').textContent,/7 tasks/);
+ sel={project:'p',id:'a'};const oldJob=loadDetail();
+ sel={project:'p',id:'b'};const newJob=loadDetail();
+ answer('/api/job?project=p&id=b',b);await newJob;
+ answer('/api/job?project=p&id=a',a);await oldJob;
+ assert.match($('#detail').textContent,/reviewer · b/);
+ const fallback={...b,branches:['A','B'],on:{...b.on,A:[{n:1,harness:'agy',model:'prior',status:'failed',cost:0.25}]},
+  prompt_branch:'B',job:{workdir:'B workdir',session:'B session'},output_mode:'B output mode',result:'B result',
+  history:[{name:'fallback1-result.md',branch:'A',text:'A history'},
+   {name:'turn-1-result.md',branch:'B',text:'B history'}]};
+ F.branch.p='A';$('#raw').checked=true;tab='result';const prior=loadDetail(true);
+ answer('/api/job?project=p&id=b',fallback);await prior;
+ const text=$('#detail').textContent;
+ assert.match(text,/agy \/ prior/);assert.match(text,/\$0\.2500/);assert.match(text,/A history/);
+ assert.doesNotMatch(text,/B (workdir|session|output mode|result|history)|\b(Live|Prompt|Result)\b/);
+})().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
+"""
+        result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
         self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"
