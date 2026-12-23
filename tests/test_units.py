@@ -795,6 +795,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for url in (f"/api/overview?project={project}&branch=main", f"/api/task?project={project}&name=t.md&branch=main"):
             code, _, body = self._http_get(handler, url)
             self.assertEqual((code, json.loads(body)["usage"]["runs"]), (200, 1))
+        child = "20261222-100001-implementer-0000"  # job detail lists children past the broken siblings
+        self._job_dir(project, child, {"id": child, "project": project, "role": "implementer", "parent": valid})
+        self.assertEqual(web.job_detail(project, valid)["children"], [child])
 
     def _ui_render(self, expr, prelude="", **data):
         """Evaluate expr (setting `out`) with the UI's number formatters and branch projection under node, on data

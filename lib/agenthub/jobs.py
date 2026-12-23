@@ -164,7 +164,7 @@ def problem_line(text, status):
 
 def children(d):
     return sorted((c for c in d.parent.iterdir() if c.is_dir() and
-                   (load_job(c) or {}).get("parent") == d.name), key=lambda c: c.name)
+                   json.loads(read(c / "job.json", "{}")).get("parent") == d.name), key=lambda c: c.name)
 
 
 def jobs_table(d):

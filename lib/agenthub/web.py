@@ -35,7 +35,9 @@ def job_detail(project, job_id):
             "result": read(d / "result.md")[:200000], "progress": read(d / "progress.md")[-20000:],
             "history": [{"name": f.name, "text": read(f)[:100000]} for f in hist],
             "run_log": tail(d / "run.log"), "activity": activity(d, job),
-            "children": [c.name for c in children(d)], "commits": job_commits(job)}
+            "children": sorted(c.name for c in d.parent.iterdir()
+                               if c.is_dir() and (load_job(c) or {}).get("parent") == job_id),
+            "commits": job_commits(job)}
 
 
 def job_commits(job):
