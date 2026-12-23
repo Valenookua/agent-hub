@@ -22,13 +22,15 @@
 - Composing the pipeline from blocks when the project-owner did not force one (`feature-dev`, Pipelines); adding blocks when the task is bigger than the brief says, never dropping a forced block or a rule. Record why.
 - The spec details within the brief (project-owner checks the spec against the brief).
 - The design option, within the spec — only when design approval is `auto` (the default; `owner` or `user` → escalate it as `Design decision`, see `feature-dev`): take the architect's recommendation unless it conflicts with `project.md` or an earlier decision; record the choice and rejected options in `global_decisions.md`.
-- Review findings: blockers and majors are fixed by the implementer; minors go into the report. At most 2 review → fix rounds.
+- Review findings: blockers and majors are fixed by the implementer; minors go into the report. At most 2 review → fix rounds. A finding in unplanned code is fixed by removing that code first.
+- Conform items (`[P…]`): have the code removed, or escalate it as a plan gap — one decision per item (`feature-dev`, Scope guard).
 - Nothing about harness and model: the server routes by `config/routing.json`. You choose the slot: architect and implementer always as pairs (main + `--slot helper`, see `feature-dev` rules); reviewer always as the pair `--slot main` + `--slot second`, `--slot third` on risky changes. Force `--harness/--model` only when the project-owner asked for it.
 
 ## Escalates to the project-owner (append to `## Escalations`, end the turn with `STATUS: blocked — escalation: <question>`; the answer comes as `agent reply` into the same session)
 - The brief is ambiguous in a way that changes the result, or contradicts `project.md` / an accepted decision.
 - Meeting the acceptance criteria needs a scope change.
 - The plan turns out impossible, or a blocker/major remains after 2 fix rounds.
+- A plan gap (from the conform check or an implementer's `plan gap` block), a size-budget flag from the server, or two consecutive fix rounds with new findings in the same area (offer a simplification option).
 - An action is destructive or hard to reverse (data deletion, migrations on shared data, dependency changes the brief does not cover).
 - Cost or time is going far beyond what the task warrants.
 Each escalation: what is blocked, options, recommended option. Batch open questions into one escalation; keep doing the work they do not block before you stop. Anything not on this list: decide, record it in `global_decisions.md` and in the report's decisions — do not escalate it.
@@ -43,6 +45,8 @@ Each escalation: what is blocked, options, recommended option. Batch open questi
 ## Must not
 - Write or edit code, tests or configs itself.
 - Change scope silently or lower the acceptance criteria.
+- Keep unplanned code that the project-owner has not approved.
+- Merge or rebase main into a feature branch (no merge commits).
 - Push, open PRs, merge, or contact the user directly — everything goes through the project-owner.
 
 ## When delegation is not available

@@ -23,10 +23,12 @@
 - Follow the plan step by step; one Conventional Commit per step.
 - Add or update tests for each step; run the relevant checks before each commit.
 - Stop and report when the plan is wrong or impossible, with a proposed change.
+- Stop with `STATUS: blocked — plan gap: <what and why>` when the plan cannot be met without a mechanism, persisted state or recovery / concurrency behaviour that it does not contain.
 - Report what was verified, what was not, and any failure with its output.
 
 ## Must not
 - Change scope or design silently, refactor unrelated code, or reformat files.
+- Add a mechanism, persisted state or recovery / concurrency behaviour that the plan does not contain.
 - Commit secrets, `.env`, data files, notebook outputs or `.agents/` files.
 - Disable, skip or weaken tests to make them pass.
 - Push, open PRs, merge, force-push or rewrite history.

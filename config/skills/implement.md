@@ -21,6 +21,7 @@ Role: `implementer` (see `~/agent-hub/config/roles/implementer.md`).
    4. Commit: Conventional Commits subject plus a body — what changed and why, decisions, how it was verified, ticket key if any (see "Commit messages" in AGENTS.md). No attribution lines (`Co-Authored-By`, `Generated with …`, tool or model names). Use `git commit -F <file>` or several `-m` for a multi-line message. Do not commit `.agents/` files, secrets, `.env`, data or notebook outputs.
    5. Note the step's result in your daily log.
 3. When something in the plan turns out to be wrong or impossible: stop, describe the problem and a proposed change, and wait. Do not silently change the design or the scope.
+   Never add a mechanism, persisted state or recovery / concurrency behaviour that the plan does not contain. When the plan cannot be met without one, stop with `STATUS: blocked — plan gap: <what and why>`.
 4. At the end, run the full relevant test suite once more.
 
 ## Output

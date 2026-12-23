@@ -1,6 +1,6 @@
 ---
 name: design
-description: Turn an approved spec plus an exploration brief into 2–3 concrete implementation options with trade-offs, propose defaults for the remaining design questions, and have one option chosen. Read-only. Use after `spec` and `explore`, before `implement`.
+description: Turn an approved spec plus an exploration brief into 2–3 concrete implementation options with trade-offs, propose defaults for the remaining design questions, and have one option chosen; after implementation, check the diff against the approved plan (`conform`). Read-only. Use after `spec` and `explore`, before `implement`, and for `conform` after it.
 ---
 
 # Design the implementation
@@ -33,3 +33,11 @@ The approved spec and the exploration brief(s). If either is missing, say so and
 
 ## Implementation plan format (after approval)
 Ordered steps; each step is one commit-sized unit with: what changes, which files, how it is verified (test or command), which acceptance criteria it covers.
+
+## Plan conformance (`conform` block)
+After implement, before review. Input: the approved plan (or the brief / spec the orchestrator names as the plan) and the branch. Read the diff (`git diff <base>...<branch>`) and list everything the plan does not contain: new mechanisms, new persisted state or files, behaviour changes outside the scope, recovery / concurrency changes. Do not judge code quality; that is the review.
+```markdown
+- [P1] `path:line` — <what is not in the plan> — remove
+- [P2] `path:line` — <what> — plan gap: <why the plan cannot be met without it>
+```
+If everything is in the plan, say `no unplanned code`.

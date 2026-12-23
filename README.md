@@ -28,7 +28,7 @@ lib/agenthub/               server code, modules in dependency order (each impor
   util.py                   time, files, git, text
   projects.py               projects, work repositories and forbidden harnesses, git identity and signing
   quota.py                  subscription quota: 5-hour and 7-day windows of claude-code, codex, agy (agent quota)
-  pipeline.py               pipelines from blocks (spec, explore, design, research, implement, review, fix, verify) and presets
+  pipeline.py               pipelines from blocks (spec, explore, design, research, implement, conform, review, fix, verify) and presets
   routing.py                routing.json: candidates, harnesses that are down, failure classification
   jobs.py                   job files, summaries, per-turn data, log lines when a job ends
   prompts.py                role prompts
@@ -123,6 +123,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 - `agent tail <id>` — the same in the terminal, in colour (`--new` only new lines, `--no-color`); exits when the job ends.
 - `agent wait <id>` for an orchestrator shows its `progress.md` and child jobs.
 - `agent quota [--probe]`, `agent usage <orchestrator-id | task file>`, `agent stats [--project <p>] [--days N]`.
+- `agent check <orchestrator-id>` — the pipeline rules the server flags when the orchestrator finishes (reviews, size budget).
 - Logs: every job writes a `Summary:` line (the first line of its result); the server adds status, duration, cost and the failure reason (`PROBLEM:`).
 
 ## Restarts and recovery

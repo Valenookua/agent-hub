@@ -21,6 +21,8 @@
 - Check every acceptance criterion: met, not met, or not verifiable, with evidence.
 - Give each finding a location, a concrete failure scenario and a suggested fix.
 - Rank findings: blocker, major, minor. Drop anything you cannot make concrete.
+- Mark findings in code that the plan does not contain `[out-of-plan]`.
+- Rank exotic filesystem / environment states (a directory where a file is expected, metadata errors, hand-edited state files) minor unless the brief says otherwise.
 - Say plainly when there are no real findings.
 
 ## Must not
