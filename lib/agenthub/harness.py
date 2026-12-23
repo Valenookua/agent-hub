@@ -93,6 +93,14 @@ def claude_result_cost(event):
     return event.get("total_cost_usd") or 0
 
 
+def opencode_message(event, part):
+    return event.get("sessionID") or part.get("sessionID"), part.get("messageID") or event.get("messageID")
+
+
+def opencode_answer(texts, session):
+    return next((key for key in reversed(texts) if key[0] in (None, session)), (None, None))
+
+
 def collect_result(r):
     """Write result.md, remember the agent session id, add up cost. Returns an error text or None."""
     d, job = r["d"], r["job"]
@@ -146,15 +154,16 @@ def collect_result(r):
                 e = json.loads(l)
             except ValueError:
                 continue
-            session = session or e.get("sessionID")
+            part = e.get("part") or {}
+            key = opencode_message(e, part)
+            session = session or key[0]
             if e.get("type") == "error":
                 err = e.get("error") or {}
                 error = f"opencode error: {err.get('message') or err.get('type') or 'unknown'}"
-            part = e.get("part", {})
             if e.get("type") == "text":
-                texts.setdefault(part.get("messageID"), []).append(part.get("text", ""))
+                texts.setdefault(key, []).append(part.get("text", ""))
             cost += part.get("cost") or 0
-        last = list(texts.values())[-1] if texts else []
+        last = texts.get(opencode_answer(texts, session), [])
         (d / "result.md").write_text("\n".join(last).strip() + "\n")
         if error and not "".join(last).strip():
             (d / "result.md").write_text(f"SERVER: {error}. See {d / 'stdout.log'}.\n")

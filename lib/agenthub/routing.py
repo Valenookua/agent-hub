@@ -175,8 +175,11 @@ def can_continue(job, status):
 def bound_models(job, status):
     """Models a sibling job holds: the one it counts as (job_model) and, while it can still run a turn (can_continue),
     the model it is routed to: a reply or recovery runs the route, whatever an earlier turn ran."""
+    resumable = can_continue(job, status)
+    if (job.get("route") or {}).get("forced") and not job.get("turn") and not resumable:
+        return set()
     out = {job_model(job, status)}
-    if can_continue(job, status):
+    if resumable:
         out.add(canonical_model(job.get("model")))
     return out
 

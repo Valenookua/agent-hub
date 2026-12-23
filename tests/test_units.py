@@ -931,19 +931,22 @@ class Units(unittest.TestCase):
         the model of its own event or its message, and a final message that names no model counts as the route."""
         S = "ses_main"
         named = lambda m: {"modelID": m} if m else {}
-        text = lambda msg, body, m=None: {"type": "text", "sessionID": S, "part": {
-            "type": "text", "sessionID": S, "messageID": msg, "text": body, **named(m)}}
+        text = lambda msg, body, m=None, sid=S: {"type": "text", "sessionID": sid, "part": {
+            "type": "text", "sessionID": sid, "messageID": msg, "text": body, **named(m)}}
         step = lambda msg, out, m=None: {"type": "step_finish", "sessionID": S, "part": {
             "type": "step-finish", "sessionID": S, "messageID": msg, "tokens": {"output": out}, **named(m)}}
         raw = lambda final_model: "\n".join(json.dumps(e) for e in (
             text("msg_setup", "reading the diff"), step("msg_setup", 900, "kimi-k3.1-pro"),
-            text("msg_final", "Summary: review\n\nSTATUS: done", final_model), step("msg_final", 30)))
+            text("msg_final", "Summary: review\n\nSTATUS: done", final_model),
+            {**step("msg_final", 30), "providerID": "openrouter"},
+            text("msg_final", "helper output", "grok-4.7", "ses_child")))
         (self.d / "stdout.log").write_text(raw("gpt-6.2-sol"))
         self.assertIsNone(server.collect_result({"d": self.d, "job": {"harness": "opencode", "turn": 1}}))
-        self.assertIn("STATUS: done", (self.d / "result.md").read_text())  # the review collected is msg_final
+        self.assertEqual((self.d / "result.md").read_text(), "Summary: review\n\nSTATUS: done\n")
         u = usage.run_usage("opencode", raw("gpt-6.2-sol"))
         self.assertEqual(u["primary_model"], "gpt-6.2-sol")  # its step names no model, its message does
         self.assertEqual({m["model"]: m["output"] for m in u["models"]}, {"kimi-k3.1-pro": 900, "gpt-6.2-sol": 30})
+        self.assertEqual(u["models"][1]["provider"], "openrouter")
         run = {"turn": 1, "harness": "opencode", "model": "kimi-k3.1-pro", "status": "done", **u}
         self.assertEqual(routing.job_model({"harness": "opencode", "model": "kimi-k3.1-pro", "runs": [run]}),
                          "gpt-6.2-sol")
@@ -969,6 +972,7 @@ class Units(unittest.TestCase):
             self.assertEqual((started, (f / "status").read_text()), ([], "blocked"))
             self.assertIn("not started: its route opencode/gpt-6.2-sol breaks a routing rule now (same model as "
                           "reviewer.main)", (f / "result.md").read_text())
+            self.assertEqual(routing.bound_models(jobs.load_job(f), "blocked"), set())
         finally:
             server.start_job, routing.routing = old
             (f / "status").write_text("blocked")

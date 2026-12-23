@@ -40,7 +40,7 @@ def run_usage(harness, raw):
     become the identity.
     OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route; its
     providerID is kept apart in `provider` (modelID is never split: OpenRouter's x-ai/grok-4.7 is one model id).
-    A model without providerID uses the route's provider. A step without a model uses the full route passed via `-m`.
+    A model without providerID uses the route's provider. A step without model metadata uses the route passed via `-m`.
     Model switches are visible only when the events report them. Current versions print no model in these events
     (checked 2026-12-23), so in practice an opencode run counts to its route; opencode's session storage and exports
     are never read (they hold the conversation)."""
@@ -82,28 +82,33 @@ def run_usage(harness, raw):
             per_model(reported, u["input"], u["cached"], u["output"])
             u["primary_model"] = reported
     elif harness == "opencode":
-        events, named, texts = list(_events(raw)), {}, []
+        events, named, texts, main = list(_events(raw)), {}, {}, None
         own = lambda e, p: (p.get("modelID") or e.get("modelID"), p.get("providerID") or e.get("providerID"))
         for e in events:  # the model behind each message, from any event naming both (a step may name none itself)
             p = e.get("part") or {}
-            if p.get("messageID") and own(e, p)[0]:
-                named[p["messageID"]] = own(e, p)
+            key = opencode_message(e, p)
+            main = main or key[0]
+            mid, provider = own(e, p)
+            if key[1] and mid:
+                old_model, old_provider = named.get(key, (None, None))
+                named[key] = mid, provider or (old_provider if mid == old_model else None)
             if e.get("type") == "text":
-                texts.append(p.get("messageID"))
-        final = list(dict.fromkeys(texts))[-1] if texts else None  # the message collect_result takes as the result
-        main = None  # the run's own session: the first one its events name
+                texts[key] = None
+        final = opencode_answer(texts, main)
+        if final in named:
+            u["primary_model"] = named[final][0]
         for e in events:
             p = e.get("part") or {}
-            sid = e.get("sessionID") or p.get("sessionID")
-            main = main or sid
             if p.get("type") == "step-finish":
+                key = opencode_message(e, p)
                 t = p.get("tokens") or {}
                 step = (t.get("input") or 0, (t.get("cache") or {}).get("read") or 0,
                         (t.get("output") or 0) + (t.get("reasoning") or 0), p.get("cost") or 0)
                 u["input"] += step[0]; u["cached"] += step[1]; u["output"] += step[2]; u["cost_usd"] += step[3]
-                mid, provider = own(e, p) if own(e, p)[0] else named.get(p.get("messageID"), (None, None))
-                if mid and final and p.get("messageID") == final and sid in (None, main):
-                    u["primary_model"] = mid  # the model that wrote the collected result, not the session's first
+                mid, provider = own(e, p)
+                message_model, message_provider = named.get(key, (None, None))
+                mid = mid or message_model
+                provider = provider or (message_provider if mid == message_model else None)
                 # kept apart: an OpenRouter modelID such as x-ai/grok-4.7 names no provider
                 per_model(mid, *step, provider=provider)
     elif harness == "claude-code":
