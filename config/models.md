@@ -12,7 +12,7 @@ Source of truth: **`config/routing.json`** — an ordered priority list per role
 <!-- routing:begin -->
 | Role | Slot | Priority (first = preferred) |
 |---|---|---|
-| orchestrator | main | codex `gpt-6.3-astra` low |
+| orchestrator | main | codex `gpt-6.3-astra` high |
 | analyst | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6.2-sol` medium → opencode `gemini-4-hydrogen` high |
 | explorer | main | claude-code `claude-sonnet-5-5` high → agy `gemini-4-hydrogen-high` → codex `gpt-6-luna` medium → opencode `gemini-4-hydrogen` high |
 | architect | main | claude-code `claude-opus-5-5` xhigh → agy `gemini-4-neon-high` → codex `gpt-6.3-astra` high → opencode `gemini-4-neon` high |
@@ -21,9 +21,9 @@ Source of truth: **`config/routing.json`** — an ordered priority list per role
 | implementer | helper | claude-code `claude-opus-5-5` xhigh → codex `gpt-6.2-sol` high → opencode `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
 | researcher | main | claude-code `claude-opus-5-5` high → codex `gpt-6.3-astra` high → agy `gemini-4-carbon-high` → opencode `gemini-4-carbon` high → opencode `gpt-6.2-sol` high |
 | researcher | helper | agy `gemini-4-carbon-high` → codex `gpt-6.3-astra` high → opencode `gemini-4-carbon` high → opencode `grok-4.7` high |
-| reviewer | main | codex `gpt-6.2-sol` high → opencode `mai-code-2` high → opencode `grok-4.7` high → opencode `kimi-k3.1-pro` high |
-| reviewer | second | agy `gemini-4-hydrogen-xhigh` → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `mai-code-2` high |
-| reviewer | third | opencode `mai-code-2` high → opencode `grok-4.7` high → opencode `kimi-k3.1-pro` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high |
+| reviewer | main | codex `gpt-6.2-sol` high → agy `gemini-4-neon-xhigh` → opencode `gemini-4-neon` high → opencode `mai-code-2` high → opencode `kimi-k3.1-pro` high |
+| reviewer | second | agy `gemini-4-neon-xhigh` → opencode `gemini-4-neon` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `mai-code-2` high |
+| reviewer | third | opencode `mai-code-2` high → opencode `kimi-k3.1-pro` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high |
 | tracker | main | codex `gpt-6-luna` medium → agy `gemini-4-hydrogen-high` → opencode `mai-code-2` medium |
 
 Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.main']; `reviewer.second` other_family_than ['implementer.main', 'researcher.main'], not_same_model_as reviewer.main; `reviewer.third` not_same_model_as ['reviewer.main', 'reviewer.second']; `architect.helper` other_family_than architect.main; `implementer.helper` other_family_than implementer.main; `researcher.helper` other_family_than researcher.main
@@ -44,10 +44,10 @@ Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.
 
 ## Rules
 
-- **Independent review.** At least two reviewers (different models) must come from a different model family than the implementer: `reviewer.main` and `reviewer.second` are both routed that way, and the server flags a task where fewer did. Models are compared by one canonical id, whichever harness runs them (provider prefix, effort suffixes such as `-high` / `#high` and dated snapshots dropped): `gemini-4-neon-high` on agy and `gemini-4-neon` on opencode are the same model, never two reviewers. A finished job counts once, as the model its harness reports running the session on its completed turn (never a helper model, however many tokens it wrote), or the routed model when that turn names none. While a job can still run a turn (queued, running, interrupted, or finished with a session `agent reply` can resume), routing reserves its routed model and the model from its latest successful turn; a reply or recovery restart whose route breaks a routing rule by then is not started (blocked, with the reason). Gemini family: Neon, Hydrogen, Carbon. OpenAI: Sol, Astra, Luna. Anthropic: Opus, Sonnet, Haiku. Others: MAI (Microsoft), Grok (xAI), Kimi (Moonshot). With a Gemini implementer the pair is Sol + Opus (Sol + MAI in work repositories); with a Claude or OpenAI implementer Hydrogen joins the pair.
+- **Independent review.** At least two reviewers (different models) must come from a different model family than the implementer: `reviewer.main` and `reviewer.second` are both routed that way, and the server flags a task where fewer did. Models are compared by one canonical id, whichever harness runs them (provider prefix, effort suffixes such as `-high` / `#high` and dated snapshots dropped): `gemini-4-neon-high` on agy and `gemini-4-neon` on opencode are the same model, never two reviewers. A finished job counts once, as the model its harness reports running the session on its completed turn (never a helper model, however many tokens it wrote), or the routed model when that turn names none. While a job can still run a turn (queued, running, interrupted, or finished with a session `agent reply` can resume), routing reserves its routed model and the model from its latest successful turn; a reply or recovery restart whose route breaks a routing rule by then is not started (blocked, with the reason). Gemini family: Neon, Hydrogen, Carbon. OpenAI: Sol, Astra, Luna. Anthropic: Opus, Sonnet, Haiku. Others: MAI (Microsoft), Grok (xAI), Kimi (Moonshot). With a Claude implementer the pair is Sol + Neon; with a Gemini implementer Sol + Opus (Sol + MAI in work repositories); with an OpenAI implementer Neon + Opus (Neon + MAI in work repositories). Neon runs on agy and falls back to opencode when agy is short of quota.
 - **Review pair.** Main and second review the same diff independently; the orchestrator merges the findings, keeps a finding if either reviewer makes it concrete, and marks findings both raised as higher confidence.
 - **Architect pair.** The architect drafts (`architect.main`); `architect.helper` reviews the options before the orchestrator chooses. Two families on design on purpose.
-- **Fallback** is automatic, in the order of `routing.json` (subscription harnesses before metered opencode in every list, except `reviewer.third`: it prefers models of other families — MAI, Grok, Kimi through OpenCode — because a third reviewer is there to find what the first two miss). A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is skipped there: the next candidate runs.
+- **Fallback** is automatic, in the order of `routing.json` (subscription harnesses before metered opencode in every list, except `reviewer.third`: it prefers models of other families — MAI, Kimi through OpenCode — because a third reviewer is there to find what the first two miss). A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is skipped there: the next candidate runs.
 - **Cost guard for opencode.** Keep sessions under ~200K context (auto compaction is configured), one session per task step, no long idle sessions (cold cache after a pause is expensive).
 - Record which model did what in the daily log file name (`<role>-<harness>-<model>.md`).
 
@@ -55,7 +55,7 @@ Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.
 
 ```bash
 # codex — effort via config override; -C sets the repo
-codex exec -C <repo> -m gpt-6.3-astra -c model_reasoning_effort=low "<prompt>"
+codex exec -C <repo> -m gpt-6.3-astra -c model_reasoning_effort=high "<prompt>"
 codex exec -C <repo> -m gpt-6.2-sol   -c model_reasoning_effort=high "<prompt>"
 codex exec -C <repo> -m gpt-6-luna "<prompt>"
 
