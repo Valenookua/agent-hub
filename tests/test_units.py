@@ -903,10 +903,12 @@ class Units(unittest.TestCase):
         self.assertEqual(cc["primary_model"], "claude-opus-5-5")
         self.assertEqual({m["model"]: (m["output"], m["cost_usd"]) for m in cc["models"]},  # its usage is kept
                          {"claude-opus-5-5": (100, 0.4), "claude-haiku-4-5-20251001": (900, 0.1)})
-        step = lambda sid, mid: {"type": "step_finish", "sessionID": sid,
-                                 "part": {"type": "step-finish", "sessionID": sid, "modelID": mid, "tokens": {"output": 9}}}
+        step = lambda sid, mid: {"type": "step_finish", "sessionID": sid, "part": {
+            "type": "step-finish", "sessionID": sid, "messageID": f"msg_{sid}", "modelID": mid, "tokens": {"output": 9}}}
+        text = lambda sid: {"type": "text", "sessionID": sid, "part": {"type": "text", "messageID": f"msg_{sid}"}}
         oc = usage.run_usage("opencode", ev({"type": "step_start", "sessionID": "ses_main", "part": {"type": "step-start"}},
-                                            step("ses_child", "grok-4.7"), step("ses_main", "gpt-6.2-sol")))
+                                            text("ses_child"), step("ses_child", "grok-4.7"),
+                                            text("ses_main"), step("ses_main", "gpt-6.2-sol")))
         self.assertEqual(oc["primary_model"], "gpt-6.2-sol")  # its own session, not a helper session that spoke first
         self.assertNotIn("primary_model", usage.run_usage("codex", ev({"type": "turn.completed", "usage": {}})))
         # a Gemini writer reviewed by Opus (with a busier Haiku helper) and by Opus again through opencode: one model
@@ -923,6 +925,32 @@ class Units(unittest.TestCase):
         self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
         mk("r3", role="reviewer", harness="codex", model="gpt-6.2-sol")
         self.assertEqual(server.pipeline_problems(P, "o"), [])
+
+    def test_an_opencode_model_switch_counts_as_the_model_that_answered(self):
+        """[F9] Kimi sets up, Sol writes the review in the same session: the reviewer is Sol, each step's usage goes to
+        the model of its own event or its message, and a final message that names no model counts as the route."""
+        S = "ses_main"
+        named = lambda m: {"modelID": m} if m else {}
+        text = lambda msg, body, m=None: {"type": "text", "sessionID": S, "part": {
+            "type": "text", "sessionID": S, "messageID": msg, "text": body, **named(m)}}
+        step = lambda msg, out, m=None: {"type": "step_finish", "sessionID": S, "part": {
+            "type": "step-finish", "sessionID": S, "messageID": msg, "tokens": {"output": out}, **named(m)}}
+        raw = lambda final_model: "\n".join(json.dumps(e) for e in (
+            text("msg_setup", "reading the diff"), step("msg_setup", 900, "kimi-k3.1-pro"),
+            text("msg_final", "Summary: review\n\nSTATUS: done", final_model), step("msg_final", 30)))
+        (self.d / "stdout.log").write_text(raw("gpt-6.2-sol"))
+        self.assertIsNone(server.collect_result({"d": self.d, "job": {"harness": "opencode", "turn": 1}}))
+        self.assertIn("STATUS: done", (self.d / "result.md").read_text())  # the review collected is msg_final
+        u = usage.run_usage("opencode", raw("gpt-6.2-sol"))
+        self.assertEqual(u["primary_model"], "gpt-6.2-sol")  # its step names no model, its message does
+        self.assertEqual({m["model"]: m["output"] for m in u["models"]}, {"kimi-k3.1-pro": 900, "gpt-6.2-sol": 30})
+        run = {"turn": 1, "harness": "opencode", "model": "kimi-k3.1-pro", "status": "done", **u}
+        self.assertEqual(routing.job_model({"harness": "opencode", "model": "kimi-k3.1-pro", "runs": [run]}),
+                         "gpt-6.2-sol")
+        unnamed = usage.run_usage("opencode", raw(None))
+        self.assertNotIn("primary_model", unnamed)  # not the earlier Kimi message: the forced or routed model
+        self.assertEqual(routing.run_model({"model": "mai-code-2", **unnamed}), "mai-code-2")
+        self.assertEqual({m["model"]: m["output"] for m in unnamed["models"]}, {"kimi-k3.1-pro": 900, None: 30})
 
     def test_a_reply_never_resumes_a_route_another_slot_holds(self):
         repo = TMP / "replyrepo"

@@ -31,11 +31,13 @@ def run_usage(harness, raw):
     """Tokens of one harness run from its stdout. input = not cached, cached = cache reads, output incl. reasoning.
     cost_usd: what the harness reports (opencode: billed credits; claude-code: notional, the plan pays).
     models: the same numbers per model id as the harness reported it (agy's init event, Claude's per-result usage,
-    opencode steps that name their model; None = a step that named none); absent when it names no model (codex):
-    the run then counts to its routed model.
-    primary_model: the model the harness says ran the session itself (Claude's init event, agy's init event, the first
-    model opencode's own session names), absent when it names none. It is the run's identity in the distinctness rules
-    (routing.run_model); helper models keep their tokens and cost in `models` but never become the identity.
+    opencode steps by the model their own event or their message names; None = no model named); absent when it names
+    no model (codex): the run then counts to its routed model.
+    primary_model: the model the harness says ran the session itself (Claude's init event, agy's init event; opencode:
+    the model of the main-session message whose text is the collected result, so a switch inside the session counts
+    as the model that answered), absent when it names none: the run then counts as routed. It is the run's identity
+    in the distinctness rules (routing.run_model); helper models keep their tokens and cost in `models` but never
+    become the identity.
     OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route; its
     providerID is kept apart in `provider` (modelID is never split: OpenRouter's x-ai/grok-4.7 is one model id).
     A model without providerID uses the route's provider. A step without a model uses the full route passed via `-m`.
@@ -80,8 +82,17 @@ def run_usage(harness, raw):
             per_model(reported, u["input"], u["cached"], u["output"])
             u["primary_model"] = reported
     elif harness == "opencode":
+        events, named, texts = list(_events(raw)), {}, []
+        own = lambda e, p: (p.get("modelID") or e.get("modelID"), p.get("providerID") or e.get("providerID"))
+        for e in events:  # the model behind each message, from any event naming both (a step may name none itself)
+            p = e.get("part") or {}
+            if p.get("messageID") and own(e, p)[0]:
+                named[p["messageID"]] = own(e, p)
+            if e.get("type") == "text":
+                texts.append(p.get("messageID"))
+        final = list(dict.fromkeys(texts))[-1] if texts else None  # the message collect_result takes as the result
         main = None  # the run's own session: the first one its events name
-        for e in _events(raw):
+        for e in events:
             p = e.get("part") or {}
             sid = e.get("sessionID") or p.get("sessionID")
             main = main or sid
@@ -90,11 +101,11 @@ def run_usage(harness, raw):
                 step = (t.get("input") or 0, (t.get("cache") or {}).get("read") or 0,
                         (t.get("output") or 0) + (t.get("reasoning") or 0), p.get("cost") or 0)
                 u["input"] += step[0]; u["cached"] += step[1]; u["output"] += step[2]; u["cost_usd"] += step[3]
-                mid = p.get("modelID") or e.get("modelID")
-                if mid and "primary_model" not in u and sid in (None, main):
-                    u["primary_model"] = mid
+                mid, provider = own(e, p) if own(e, p)[0] else named.get(p.get("messageID"), (None, None))
+                if mid and final and p.get("messageID") == final and sid in (None, main):
+                    u["primary_model"] = mid  # the model that wrote the collected result, not the session's first
                 # kept apart: an OpenRouter modelID such as x-ai/grok-4.7 names no provider
-                per_model(mid, *step, provider=p.get("providerID") or e.get("providerID"))
+                per_model(mid, *step, provider=provider)
     elif harness == "claude-code":
         for e in _events(raw):
             if e.get("type") == "system" and e.get("subtype") == "init" and e.get("model"):
