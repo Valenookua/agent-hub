@@ -297,7 +297,10 @@ def reap(r, forced=None, failure=None):
     if r.get("adopted"):  # not our child: exit code unknown, judge by the result
         rc = 0 if res.strip() and not error else 1
     if failure or (not forced and (error or rc != 0)):
-        hf = failure or harness_failure(d, error, job)
+        if failure and local_unreachable(d)[0]:  # work may arrive between the startup check and the stop
+            hf = None
+        else:
+            hf = failure or harness_failure(d, error, job)
         if hf:
             kind, why = hf
             if failure:  # stopped by the server (local_startup_failure), not by the harness

@@ -550,13 +550,17 @@ def did_work(e):
         or part.get("type") in ("text", "tool", "step-finish")
 
 
+def local_connection_reason(d, events, error=None):
+    return connect_reason("\n".join([error or "", turn_log(d), *map(opencode_error, events)]))
+
+
 def local_unreachable(d, error=None):
     """(worked, reason) of a run on the local provider, from the complete events of its whole stdout.log (an event
     can be longer than any tail): worked once it printed a did_work event; reason (connect_reason) when its error
     events, the harness's error or this turn's run.log say that the model server cannot be reached. Only a run that
     never worked failed at startup: after that its worktree may hold its edits, so it is not retried fresh."""
     events = json_events(read(d / "stdout.log"))
-    return any(map(did_work, events)), connect_reason("\n".join([error or "", turn_log(d), *map(opencode_error, events)]))
+    return any(map(did_work, events)), local_connection_reason(d, events, error)
 
 
 def harness_failure(d, error, job=None):
