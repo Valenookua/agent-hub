@@ -1104,7 +1104,8 @@ class ServerTest(unittest.TestCase):
                          ("explore:2 > design:pair > implement:pair > conform > review:triple > fix:3", None, "light"))
         for bad, why in (("implement > fix:1", "followed by a review"), ("review > fix:5", "allowed"),
                          ("explore:2 > deploy", "unknown block"), ("research:pair", "followed by a review"),
-                         ("conform > implement > review", "implement block before it")):
+                         ("conform > implement > review", "conform goes after an implement block"),
+                         ("implement > review > conform", "before its review")):
             r = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
                              "--pipeline", bad, "--task", "x", check=False)
             self.assertIn(why, r.stderr, bad)

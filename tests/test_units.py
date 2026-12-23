@@ -47,10 +47,14 @@ class Units(unittest.TestCase):
         self.assertNotIn("conform", pipeline.parse_pipeline("research")[0])
         self.assertEqual(pipeline.parse_pipeline("implement:single > conform > review:pair > fix:1 > verify"),
                          ("implement:single > conform > review:pair > fix:1 > verify", None))
-        with self.assertRaisesRegex(ValueError, "conform needs an implement block before it"):
-            pipeline.parse_pipeline("conform > implement > review")
-        with self.assertRaisesRegex(ValueError, "conform needs an implement block before it"):
-            pipeline.parse_pipeline("research > conform > review")
+        for bad in ("conform > implement > review", "research > conform > review",
+                    "implement > review > conform", "implement > review > fix:1 > conform",
+                    "implement > review > implement > review > conform"):
+            with self.assertRaisesRegex(ValueError, "conform goes after an implement block and before its "
+                                                    "review"):
+                pipeline.parse_pipeline(bad)
+        self.assertEqual(pipeline.parse_pipeline("implement > review > implement > conform > review")[0],
+                         "implement:pair > review:pair > implement:pair > conform > review:pair")
         with self.assertRaisesRegex(ValueError, "takes no argument"):
             pipeline.parse_pipeline("implement > conform:pair > review")
         self.assertIn("- `conform` — architect compares the diff", pipeline.pipeline_help())

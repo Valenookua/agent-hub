@@ -81,7 +81,7 @@ def build_prompt(job, d, workdir):
             "delegation append to the task file `### Pipeline` with a line `Pipeline: <blocks>` and one sentence why. "
             "Later you may add blocks: append a new `Pipeline:` line with the reason; never drop a rule.") +
             "\nBlocks and presets (rules: implement / research are followed by review; conform comes after "
-            "implement; at most 3 fix rounds):\n"
+            "implement, before its review; at most 3 fix rounds):\n"
             + pipeline_help())
         cfg_p = load_project(job["project"]) or {}
         # precedence: this job, then the brief (task file), then the project default, then auto

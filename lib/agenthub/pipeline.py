@@ -4,7 +4,8 @@ Syntax: blocks joined by `>`, each `name` or `name:arg`, e.g. `explore:2 > desig
 Presets (the former tracks) are names for common pipelines. Rules every pipeline keeps (also when forced):
   - implement and research are each followed by a review block: at least two reviewers of another model family
     than the writer (both reviewer.main and reviewer.second are routed that way);
-  - conform (the architect's plan-conformance check of the diff) comes after an implement block;
+  - conform (the architect's plan-conformance check of the diff) comes after an implement block and before
+    the review of that implementation;
   - at most MAX_FIX fix rounds, at most MAX_EXPLORE explorers; no empty pipeline;
   - a large change (LARGE_CHANGE_*) is reviewed by at least 3 different models (checked on the result);
   - an implementer branch whose code lines (tests and docs not counted) exceed SIZE_BUDGET_FACTOR × the upper bound
@@ -67,8 +68,10 @@ def parse_pipeline(text, legacy=False):
             raise ValueError(f"{n} must be followed by a review block (another model family checks it)")
         if n == "fix" and "review" not in names[:i]:
             raise ValueError("fix needs a review block before it")
-        if n == "conform" and "implement" not in names[:i]:
-            raise ValueError("conform needs an implement block before it (it checks the diff against the plan)")
+        last_impl = max((j for j in range(i) if names[j] == "implement"), default=None)
+        if n == "conform" and (last_impl is None or "review" in names[last_impl + 1:i]):
+            raise ValueError("conform goes after an implement block and before its review (it checks the diff "
+                             "against the plan before reviewers see it)")
     total = lambda n: sum(int(b.split(":")[1]) for b in blocks if b.split(":")[0] == n)
     if total("fix") > MAX_FIX:
         raise ValueError(f"at most {MAX_FIX} fix rounds in the whole pipeline (got {total('fix')})")
