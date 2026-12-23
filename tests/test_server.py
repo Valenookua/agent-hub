@@ -1006,7 +1006,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((self.h.job(second)["harness"], self.h.job(second)["route"]), ("opencode", {"slot": "second", "forced": True}))
         third = self.h.route("reviewer", "x", "--branch", "feat/s", "--slot", "third")
         self.h.wait(third)  # MAI is listed first for third, but the forced second holds it
-        self.assertEqual(self.h.job(third)["model"], "grok-4.7")
+        self.assertEqual(self.h.job(third)["model"], "kimi-k3.1-pro")
         rows = json.loads(self.h.agent("stats", "--json").stdout)
         self.assertTrue(any(x["role"] == "reviewer.second" and "mai-code-2" in x["model"] for x in rows))
         usage = json.loads(self.h.agent("usage", second, "--json").stdout)["by_role"]
