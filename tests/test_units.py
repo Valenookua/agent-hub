@@ -731,6 +731,40 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(ui["list"], {b: web.project_overview(P, branch=b)["tasks"]["total"] for b in ("a", "b")})
             self.assertEqual((ui["list"], ui["a"], ui["tops"], ui["t1"]),
                              ({"a": 2, "b": 1}, ["t1.md", "t2.md"], ["j2"], ["j2", "o1"]))
+        # Branches view: one row per branch a started job ran on, with the overview's numbers for that branch
+        later = (dt.datetime.now() + dt.timedelta(hours=1)).isoformat(timespec="seconds")
+        self._job_dir(P, "rq", {"id": "rq", "project": P, "role": "implementer", "created": old, "checkout_branch": "c",
+                                "inputs": [str(tasks / "t3.md")],  # requeued: its times are only in runs
+                                "runs": [run("opencode", "grok", 40, 0.25, recent), run("codex", "sol", 7, 0.0, later)]},
+                      "done")
+        job("dt", "explorer", old, None, [run("agy", "neon", 3, 0.0, old)], inputs=[str(tasks / "t3.md")])  # detached
+        self._job_dir(P, "nv", {"id": "nv", "project": P, "role": "explorer", "created": later,
+                                "inputs": [str(tasks / "t2.md")]}, "queued")  # never started: on no branch
+        job("so", "explorer", old, "solo", [run("opencode", "grok", 11, 0.125, old)])  # untasked
+        job("rj", "reviewer", old, "r", [run("codex", "sol", 4, 0.0, old)], inputs=[str(tasks / "t2.md")])
+        with patch.object(usage, "METERED", {"opencode"}):
+            rows = web.project_branches(P)
+            self.assertEqual({r["branch"] for r in rows}, {"a", "b", "c", "r", "solo", jobs.NO_BRANCH})
+            for r in rows:
+                ov = web.project_overview(P, branch=r["branch"])
+                self.assertEqual([r["tasks"], r["wall_seconds"], r["agent_seconds"], r["billed_usd"], r["plan_usd"]],
+                                 [ov["tasks"], ov["usage"]["wall_seconds"],
+                                  *(ov["usage"]["totals"][k] for k in ("agent_seconds", "billed_usd", "plan_usd"))],
+                                 r["branch"])
+            H = web.make_ui_handler(8765)
+            code, _, body = self._http_get(H, f"/api/branches?project={P}")
+            self.assertEqual((code, json.loads(body)), (200, {"project": P, "branches": rows}))
+            self.assertEqual([self._http_get(H, f"/api/branches?project={p}")[0] for p in ("nope", "../x", "")],
+                             [404, 404, 404])
+        by = {r["branch"]: r for r in rows}
+        self.assertEqual(rows, sorted(rows, key=lambda r: (r["last"] or "", r["branch"]), reverse=True))
+        self.assertEqual((rows[0]["branch"], by["c"]["last"]), ("c", later))  # from its runs
+        self.assertEqual((by["c"]["tasks"]["total"], by["c"]["billed_usd"], by["solo"]["tasks"]["total"],
+                          by["solo"]["billed_usd"]), (1, 0.25, 0, 0))  # untasked jobs count nowhere, as in the overview
+        self.assertEqual({b: (r["state"], r["ahead"], r["signing"]) for b, r in by.items()},
+                         {"a": ("unknown", None, None), "b": ("unknown", None, None), "c": ("unknown", None, None),
+                          "solo": ("unknown", None, None), jobs.NO_BRANCH: ("unknown", None, None),
+                          "r": ("rejected", None, None)})  # the repository has no .git: unknown, rejected without git
 
     def test_usage_stats_orchestrator_block_and_ui_agree_on_one_task(self):
         from unittest import mock
@@ -807,7 +841,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        names = "dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|neutral|branchView|tasksOf|topsOf|bTasks|branchList"
+        names = ("dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|neutral|branchView|tasksOf|topsOf|bTasks|"
+                 "branchList|bState|bMeta")
         js = "\n".join([*re.findall(rf"^function (?:{names})\([^\n]*(?:\n [^\n]*)*", ui, re.M),
                         *re.findall(r"^const NOB=.*$", ui, re.M)])
         p = subprocess.run(["node", "-e", "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));" + prelude + js + "\nlet out;"
@@ -867,12 +902,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                               **{"agenthub.filters": json.dumps({"branch": ["x"]})})
         self.assertEqual(bad, {})
 
-    def test_rendered_branch_counts_and_detail_responses_follow_the_selection(self):
-        if not shutil.which("node"):
-            self.skipTest("node is not installed")
-        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
-        stub = """
+    def test_the_ui_branch_row_shows_state_and_overview_numbers(self):
+        rows = [{"state": "open", "ahead": 2, "signing": "mixed"}, {"state": "open", "ahead": 0, "signing": None},
+                {"state": "open", "ahead": None, "signing": None}, {"state": "gone"}, {"state": "rejected"},
+                {"state": "unknown"}]
+        full = {"tasks": {"total": 3, "done": 1, "rejected": 1, "open": 1}, "last": "2026-12-22T10:05:09",
+                "wall_seconds": 3661, "agent_seconds": 90, "billed_usd": 0.5, "plan_usd": 1.25}
+        empty = {"tasks": {"total": 0, "done": 0, "rejected": 0, "open": 0}, "last": None, "wall_seconds": 0,
+                 "agent_seconds": 0, "billed_usd": 0, "plan_usd": 0}
+        got = self._ui_render("out=[d.rows.map(bState),bMeta(d.full),bMeta(d.empty)]", rows=rows, full=full, empty=empty)
+        self.assertEqual(got, [["open · ahead 2 · mixed", "open · ahead 0", "open · ahead ?", "gone", "rejected", "unknown"],
+                               "3 tasks (1 done, 1 rejected, 1 open) · 2026-12-22 10:05 · wall 61m01s · agent 1m30s · "
+                               "$0.5000 billed · ≈$1.2500 plan-covered",
+                               "0 tasks · — · wall 0s · agent 0s · $0.0000 billed"])
+
+    # the whole UI script under node: a stub DOM, fetch answered by hand (pending: url -> answer(body, ok=true)) and a
+    # localStorage that records writes in `store`, seeded from `SEED` when the test defines it
+    _UI_STUB = """
 const assert=require('node:assert/strict');
 class Element {
  constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
@@ -887,15 +933,23 @@ const elements={};
 const document={querySelector:s=>elements[s]??=new Element(),createElement:()=>new Element(),
  createElementNS:()=>new Element(),createTextNode:s=>s,addEventListener(){}};
 const getComputedStyle=()=>({getPropertyValue(){return ''}});
-const localStorage={getItem(){return null},setItem(){}};
+const store=typeof SEED==='object'&&SEED?{...SEED}:{};
+const localStorage={getItem:k=>Object.hasOwn(store,k)?store[k]:null,setItem(k,v){store[k]=String(v)}};
 const window={scrollTo(){}};
 class Option extends Element {constructor(label,value){super();this.textContent=label;this.value=value}}
 const setInterval=()=>{};
 const pending=new Map();
-const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,json:async()=>body})));
+const fetch=url=>new Promise(resolve=>pending.set(url,(body,ok=true)=>resolve({ok,json:async()=>body})));
 const sources=[];
 class EventSource {constructor(url){this.url=url;sources.push(this)} addEventListener(){} close(){this.closed=true}}
 """
+
+    def test_rendered_branch_counts_and_detail_responses_follow_the_selection(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        stub = self._UI_STUB
         assertions = r"""
 (async()=>{
  const job=(id,parent,branch)=>({id,parent,project:'p',role:'reviewer',harness:'codex',model:'m',ran_on:branch,
@@ -971,6 +1025,99 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
 """
         result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_branches_view_survives_reload_per_project(self):
+        """Each page load is a fresh node process on the storage the previous one left: the view, each project's
+        branch and the branch overview opened last come back; a broken stored value falls back to the Tasks view."""
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        helpers = r"""
+const tick=()=>new Promise(r=>setTimeout(r,0));
+const answer=(url,body,ok)=>{assert(pending.has(url),url+' not requested: '+[...pending.keys()]);pending.get(url)(body,ok);pending.delete(url)};
+const tJob=(id,project)=>({id,project,parent:null,role:'reviewer',harness:'codex',model:'m',ran_on:'A',task_file:'t.md',
+ task_files:['t.md'],status:'done',first:'',task:'',job:{},created:'2026-12-22T10:00:00'});
+const LIST={projects:[{name:'p'},{name:'q'}],jobs:[tJob('a','p'),tJob('b','q')],
+ tasks:['p','q'].map(project=>({file:'t.md',title:'task of '+project,project,status:'done',mtime:0}))};
+const tRow=(branch,state,ahead,signing)=>({branch,state,ahead,signing,last:'2026-12-22T10:00:00',
+ tasks:{total:1,done:1,rejected:0,open:0},wall_seconds:60,agent_seconds:30,billed_usd:0.5,plan_usd:0});
+const P_ROWS={project:'p',branches:[tRow('A','open',2,'mixed'),tRow('B','gone',null,null)]};
+const Q_ROWS={project:'q',branches:[tRow('A','open',0,null)]};
+const OV={tasks:{total:1,done:1,rejected:0,open:0},usage:{}};
+const bRows=b=>$('#list').children.filter(x=>(x.className||'').startsWith('task')&&x.textContent.includes('⎇ '+b));
+const tFind=(e,f)=>f(e)?e:(e.children||[]).filter(c=>c&&typeof c==='object').map(c=>tFind(c,f)).find(Boolean)||null;
+const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'));
+"""
+
+        def page(seed, steps):
+            p = subprocess.run(["node", "-e", f"const SEED={json.dumps(seed)};" + self._UI_STUB + script + helpers
+                                + "(async()=>{" + steps + "\nprocess.stdout.write(JSON.stringify(store))})()"
+                                + ".catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+        # 1. fresh: switch to Branches, pick p's branch A: its tree under the row, its overview with the Canvas slot
+        first = page({}, r"""
+ F.branch={};$('#hideold').checked=false;
+ answer('/api/jobs',LIST);await tick();assert.equal(F.view,'tasks');
+ $('#vbranches').onclick();assert.equal(F.view,'branches');
+ answer('/api/branches?project=p',P_ROWS);answer('/api/branches?project=q',Q_ROWS);await tick();
+ let L=$('#list').textContent;
+ for(const s of ['open · ahead 2 · mixed','gone','open · ahead 0','1 task (1 done, 0 rejected, 0 open)'])assert(L.includes(s),s);
+ assert.doesNotMatch(L,/task of/);
+ F.q='no such task';render();assert.equal(bRows('A').length,2);F.q='';  // search, status and role filter tasks only
+ bRows('A')[0].onclick();assert.equal(F.branch.p,'A');assert.equal(F.bproj,'p');
+ L=$('#list').textContent;assert.match(L,/task of p/);assert.doesNotMatch(L,/task of q/);assert.match(bRows('A')[0].className,/sel/);
+ assert.deepEqual(overviews(),['/api/overview?project=p&days=&branch=A']);answer(overviews()[0],OV);await tick();
+ const cv=tFind($('#detail'),e=>e.text==='Canvas');assert(cv&&cv.disabled===true,'disabled Canvas slot');""")
+        self.assertEqual({k: v for k, v in json.loads(first["agenthub.filters"]).items() if k in ("view", "branch", "bproj")},
+                         {"view": "branches", "branch": {"p": "A"}, "bproj": "p"})
+        # 2. reload: the view, row A selected and p's overview on A again; 3. q's overview picker takes its own A
+        second = page(first, r"""
+ assert.equal(F.view,'branches');assert.deepEqual(sel,{project:'p',overview:true});
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),['/api/overview?project=p&days=&branch=A']);
+ answer('/api/branches?project=p',P_ROWS);answer('/api/branches?project=q',Q_ROWS);await tick();
+ assert.match(bRows('A')[0].className,/sel/);assert.doesNotMatch(bRows('A')[1].className,/sel/);
+ answer(overviews()[0],OV);await tick();
+ openOverview('q');assert.equal(F.bproj,undefined);  // q has no branch: a reload would not reopen p's overview
+ answer('/api/overview?project=q&days=',OV);await tick();
+ const pick=tFind($('#detail'),e=>e.title==='tasks and jobs that ran on a branch, as the server recorded it');
+ pick.value='A';pick.onchange();assert.equal(F.bproj,'q');assert.deepEqual(F.branch,{p:'A',q:'A'});
+ answer('/api/overview?project=q&days=&branch=A',OV);await tick();""")
+        # 3. reload: q's overview, p keeps A; 4. a click on q's selected row clears q's branch
+        third = page(second, r"""
+ assert.deepEqual(sel,{project:'q',overview:true});assert.equal(F.branch.p,'A');
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),['/api/overview?project=q&days=&branch=A']);
+ answer('/api/branches?project=q',Q_ROWS);await tick();assert.match($('#list').textContent,/loading branches…/);
+ const qa=bRows('A');assert.equal(qa.length,1);assert.match(qa[0].className,/sel/);qa[0].onclick();
+ assert.deepEqual(F.branch,{p:'A'});assert.equal(F.bproj,undefined);""")
+        # 4. reload: nothing reopens; failed fetches say so and keep the last rows
+        page(third, r"""
+ assert.equal(sel,null);assert.equal(F.view,'branches');
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),[]);
+ answer('/api/branches?project=p',null,false);answer('/api/branches?project=q',Q_ROWS);await tick();
+ assert.match($('#list').textContent,/branches unavailable — retrying/);
+ BR.get('q').at=0;render();answer('/api/branches?project=q',null,false);await tick();
+ assert.match($('#list').textContent,/branch list may be stale: last refresh failed/);assert.equal(bRows('A').length,1);""")
+        # 5. broken stored values: the Tasks view, nothing selected, no exception
+        page({"agenthub.filters": json.dumps({"view": "x", "branch": {"p": 5}, "bproj": {}})}, r"""
+ assert.equal(F.view,'tasks');assert.equal(sel,null);
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),[]);""")
+        # Branch rows stay all-time, even for a project known only from old jobs.
+        page({}, r"""
+ LIST.projects[0].tags=['personal'];LIST.jobs.push({...tJob('c','archive'),created:'2000-01-01T00:00:00Z'});
+ $('#hideold').checked=true;
+ answer('/api/jobs',LIST);await tick();
+ $('#fproj').onchange({target:{value:'archive'}});$('#vbranches').onclick();
+ const url='/api/branches?project=archive';assert.deepEqual([...pending.keys()].filter(u=>u.startsWith('/api/branches')), [url]);
+ answer(url,{project:'archive',branches:[tRow('old','unknown',null,null)]});await tick();
+ assert.equal(bRows('old').length,1);
+ F.tags=['personal'];
+ $('#fproj').onchange({target:{value:''}});
+ assert.equal(bRows('old').length,0);assert(!pending.has('/api/branches?project=q'));
+ answer('/api/branches?project=p',P_ROWS);await tick();
+ assert.equal(bRows('A').length,1);""")
 
     def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
         self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"
@@ -2539,6 +2686,143 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         self.assertEqual(g("config", "--list", "--local").stdout, cfg_before)
         with self.assertRaises(ChildProcessError):
             os.waitpid(-1, os.WNOHANG)
+
+    def _make_branch_repo(self):
+        """main; feat/u: 2 unsigned commits; feat/s, feat/ssh, feat/x509: 1 commit each with a synthetic OpenPGP, SSH
+        or X.509 signature header; feat/m: signed, then unsigned; feat/z = main. Isolated git config."""
+        repo = self.d / "branch-repo"
+        repo.mkdir()
+        gcfg = self.d / "gitconfig"
+        gcfg.write_text("")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=str(gcfg), GIT_CONFIG_NOSYSTEM="1")
+        g = lambda *a, inp=None: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True,
+                                                text=True, input=inp, env=env).stdout.strip()
+        g("init", "-q", "-b", "main")
+        for k, v in (("user.name", "test"), ("user.email", "test@example.invalid"), ("commit.gpgsign", "false")):
+            g("config", k, v)
+        (repo / "f").write_text("x\n")
+        g("add", ".")
+        g("commit", "-qm", "main")
+        main, tree = g("rev-parse", "HEAD"), g("rev-parse", "HEAD^{tree}")
+        who = "test <test@example.invalid> 1700000000 +0000"
+
+        def commit(parent, msg, sig=None):
+            if not sig:
+                return g("commit-tree", tree, "-p", parent, "-m", msg)
+            head = f"tree {tree}\nparent {parent}\nauthor {who}\ncommitter {who}\ngpgsig {sig[0]}\n"
+            return g("hash-object", "-t", "commit", "-w", "--stdin",
+                     inp=head + "".join(f" {l}\n" for l in sig[1:]) + f"\n{msg}\n")
+        pgp = ["-----BEGIN PGP SIGNATURE-----", "", "iQEzBAABCAAdFiEE", "-----END PGP SIGNATURE-----"]
+        ssh = ["-----BEGIN SSH SIGNATURE-----", "U1NIU0lHAAAAAQ", "-----END SSH SIGNATURE-----"]
+        x509 = ["-----BEGIN SIGNED MESSAGE-----", "MIAGCSqGSIb3DQEHAqCAMIACAQEx", "-----END SIGNED MESSAGE-----"]
+        u1 = commit(main, "u1")
+        m1 = commit(main, "m1", pgp)
+        for b, oid in (("feat/u", commit(u1, "u2")), ("feat/s", commit(main, "s", pgp)),
+                       ("feat/ssh", commit(main, "ssh", ssh)), ("feat/x509", commit(main, "x509", x509)),
+                       ("feat/m", commit(m1, "m2")), ("feat/z", main)):
+            g("update-ref", f"refs/heads/{b}", oid)
+        return repo, g
+
+    def test_branch_git_reads_presence_and_runs_no_verifier(self):
+        repo, g = self._make_branch_repo()
+        trap, marker, allowed = self.d / "trap.sh", self.d / "verifier-ran", self.d / "allowed-signers"
+        trap.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+        trap.chmod(0o755)
+        allowed.write_text("")
+        for k in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program"):
+            g("config", k, str(trap))
+        g("config", "gpg.ssh.allowedSignersFile", str(allowed))
+        g("config", "log.showSignature", "true")
+        for b in ("feat/s", "feat/ssh", "feat/x509"):  # control: a plain %G? runs the repository's verifier
+            g("log", "-1", "--format=%G?", b)
+            self.assertTrue(marker.exists(), b)
+            marker.unlink()
+        repo_before, hub_before = self._tree_snapshot(repo), self._tree_snapshot(config.HOME)
+        refs_before, cfg_before = g("for-each-ref"), g("config", "--list", "--local")
+        names = ["feat/u", "feat/s", "feat/ssh", "feat/x509", "feat/m", "feat/z", "feat/gone", jobs.NO_BRANCH]
+        calls, orig = [], web.subprocess.Popen
+        with patch.object(web.subprocess, "Popen", lambda cmd, *a, **kw: (calls.append((list(cmd), kw)),
+                                                                          orig(cmd, *a, **kw))[1]):
+            got = web.branch_git(repo, names)
+        row = lambda state, ahead=None, signing=None: {"state": state, "ahead": ahead, "signing": signing}
+        self.assertEqual(got, {"feat/u": row("open", 2, "unsigned"), "feat/s": row("open", 1, "signed"),
+                               "feat/ssh": row("open", 1, "signed"), "feat/x509": row("open", 1, "signed"),
+                               "feat/m": row("open", 2, "mixed"), "feat/z": row("open", 0),
+                               "feat/gone": row("gone"), jobs.NO_BRANCH: row("unknown")})
+        self.assertFalse(marker.exists())
+        inert = [f"{k}=/usr/bin/false" for k in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program",
+                                                 "gpg.x509.program")]
+        for cmd, kw in calls:
+            self.assertEqual(kw.get("env"), {**web._GIT_SAFE_ENV, "GIT_CEILING_DIRECTORIES": str(repo.parent)})
+            self.assertEqual(kw.get("stderr"), subprocess.DEVNULL)
+            for flag in ("--no-pager", "protocol.allow=never", "log.showSignature=false", *inert):
+                self.assertIn(flag, cmd)
+            sub = cmd[cmd.index("-C") + 2]
+            self.assertIn(sub, {"config", "for-each-ref", "log", "cat-file"})
+            self.assertEqual(kw.get("stdin"), subprocess.PIPE if sub == "cat-file" else subprocess.DEVNULL)
+            self.assertFalse([a for a in cmd if "feat/" in a or jobs.NO_BRANCH in a], cmd)  # no branch name, ever
+            if "--end-of-options" in cmd:
+                for a in cmd[cmd.index("--end-of-options") + 1:]:
+                    self.assertTrue(a in ("refs/heads", "refs/remotes/origin/HEAD", "--")
+                                    or re.fullmatch(r"[0-9a-f]{40}\.\.[0-9a-f]{40}", a), cmd)
+            if sub == "log":
+                for a in ("--no-show-signature", "--format=%H %G?", "--max-count=1001", "--end-of-options"):
+                    self.assertIn(a, cmd)
+        self.assertEqual({c[c.index("-C") + 2] for c, _ in calls}, {"config", "for-each-ref", "log", "cat-file"})
+        self.assertEqual((self._tree_snapshot(repo), self._tree_snapshot(config.HOME)), (repo_before, hub_before))
+        self.assertEqual((g("for-each-ref"), g("config", "--list", "--local")), (refs_before, cfg_before))
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)
+
+    def test_branch_git_degrades_on_limits_timeouts_and_bad_output(self):
+        import time
+        repo, g = self._make_branch_repo()
+        unknown = {"state": "unknown", "ahead": None, "signing": None}
+        with patch.object(web, "_AHEAD_MAX", 1):  # more commits than counted: no truncated number
+            self.assertEqual(web.branch_git(repo, ["feat/u"]), {"feat/u": {**unknown, "state": "open"}})
+        with patch.object(web, "_HDR_CAP", 100):  # the header fallback overflows: ahead kept, signing unknown
+            self.assertEqual(web.branch_git(repo, ["feat/s"]), {"feat/s": {**unknown, "state": "open", "ahead": 1}})
+        with patch.object(web, "_REF_CAP", 10):  # truncated ref listing: unknown, never gone
+            self.assertEqual(web.branch_git(repo, ["feat/u", "feat/gone"]), {"feat/u": unknown, "feat/gone": unknown})
+        g("config", "remote.origin.promisor", "true")
+        self.assertEqual(web.branch_git(repo, ["feat/u", "feat/gone"]), {"feat/u": unknown, "feat/gone": unknown})
+        g("config", "--unset", "remote.origin.promisor")
+        for missing in (self.d / "nope", self.d, None):  # no such path, a folder without .git, no repo registered
+            self.assertEqual(web.branch_git(missing, ["feat/u"]), {"feat/u": unknown})
+        nested = repo / "nested"
+        (nested / ".git").mkdir(parents=True)
+        self.assertEqual(web.branch_git(nested, ["feat/u", "feat/gone"]), {"feat/u": unknown, "feat/gone": unknown})
+        worktree = self.d / "linked"
+        g("worktree", "add", "--detach", str(worktree))
+        self.assertEqual(web.branch_git(worktree, ["feat/u"]), web.branch_git(repo, ["feat/u"]))
+        slow = self.d / "slow-git"
+        slow.write_text("#!/bin/sh\nexec sleep 30\n")
+        slow.chmod(0o755)
+        t0 = time.monotonic()
+        with patch.object(web.shutil, "which", lambda _name: str(slow)):
+            got = web.branch_git(repo, ["feat/u"], budget=0.5)
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(got, {"feat/u": unknown})
+        with self.assertRaises(ChildProcessError):  # killed and reaped
+            os.waitpid(-1, os.WNOHANG)
+        oid, oid2, tree = b"a" * 40, b"c" * 40, b"b" * 40
+        out = lambda data, code=0: lambda args, cap, inp=None: subprocess.CompletedProcess(args, code, data, b"")
+        obj = lambda o, body, kind=b"commit", size=None: \
+            b"%s %s %d\n%s\n" % (o, kind, len(body) if size is None else size, body)
+        signed = b"tree " + tree + b"\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\nmsg\n"
+        cr = b"tree " + tree + b"\nauthor a <a> 1 +0000\rgpgsig x\n\nmsg\n\rgpgsig y\n"  # CR is not a line break
+        self.assertEqual(web._signed_headers(out(obj(oid, signed) + obj(oid2, cr)), [oid, oid2]),
+                         {oid: True, oid2: False})
+        for bad in (obj(oid2, signed), obj(oid, signed, kind=b"tree"), obj(oid, signed, size=len(signed) + 1),
+                    obj(oid, signed) + b"x", oid + b" missing\n", b""):
+            self.assertIsNone(web._signed_headers(out(bad), [oid]), bad)
+        self.assertIsNone(web._signed_headers(out(obj(oid, signed), 128), [oid]))
+        self.assertIsNone(web._signed_headers(lambda *a: None, [oid]))
+        self.assertEqual(web._ahead_signing(out(oid + b" G\n" + oid2 + b" U\n"), "x", "y"),
+                         {"ahead": 2, "signing": "signed"})  # %G? statuses other than N and E are a signature
+        for bad in (oid + b" Z\n", oid + b" G", b"x G\n"):  # unexpected status, incomplete output, not an oid
+            self.assertEqual(web._ahead_signing(out(bad), "x", "y"), {})
 
     def test_cmd_ui_preview_prints_opens_validates_and_never_starts_server(self):
         import urllib.error
