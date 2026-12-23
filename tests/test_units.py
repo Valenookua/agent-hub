@@ -592,6 +592,44 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         job("old", "explorer", "codex", "gpt-6-luna", [], parent="o", finished="2026-12-22T10:01:40")
         return tasks / "t.md"
 
+    def _two_branch_reviewer(self, P, jid, turn1, turn2):
+        """A reviewer whose turn 1 ran on branch a (codex/m1) and its reply turn 2 on b (agy/m2)."""
+        T = "2026-12-22T10:00:00"
+        run = lambda n, h, m, b: {"turn": n, "harness": h, "model": m, "started": T, "finished": T, "seconds": 10 * n,
+                                  "status": "done", "input": 100 * n, "cost_usd": 0.1 * n, "branch": b}
+        d = self._job_dir(P, jid, {"id": jid, "project": P, "role": "reviewer", "harness": "agy", "model": "m2",
+                                   "created": T, "started": T, "turn": 2,
+                                   "runs": [run(1, "codex", "m1", "a"), run(2, "agy", "m2", "b")]}, "done")
+        (d / "history").mkdir()
+        (d / "history" / "turn-1-result.md").write_text(turn1)
+        (d / "history" / "turn-2-result.md").write_text(turn2)
+        (d / "result.md").write_text(turn2)
+        return d
+
+    def test_findings_and_runs_count_on_the_branch_that_raised_them(self):
+        P = "fo"
+        self._two_branch_reviewer(P, "r1", "- [F1] major: x\n", "- [F1] major: x again\n")
+        self._two_branch_reviewer(P, "r2", "- [F1] minor: y\n", "- [F2] nit: z\n")
+        raised = lambda rows: {(r["model"], s): n for r in rows for s, n in r["raised"].items() if n}
+        self.assertEqual(raised(stats.collect([P], branch="a")), {("codex/m1", "minor"): 1})
+        self.assertEqual(raised(stats.collect([P], branch="b")), {("agy/m2", "major"): 1, ("agy/m2", "nit"): 1})
+        self.assertEqual(raised(stats.collect([P])), {("agy/m2", "major"): 1, ("codex/m1", "minor"): 1,
+                                                      ("agy/m2", "nit"): 1})  # [F1] of r1 once, on its owner
+        self.assertEqual(sorted((f["job"], f["ref"], f["model"]) for f in stats.task_findings(P, usage.task_jobs(P, root="r2"), "a")),
+                         [("r2", "F1", "codex/m1")])
+        # runs split exactly: per branch they add up to the whole
+        pairs = usage.project_jobs(P)
+        whole, parts = usage.summarize(pairs), [usage.summarize(pairs, b) for b in ("a", "b")]
+        self.assertEqual(whole["totals"]["tokens"], sum(p["totals"]["tokens"] for p in parts))
+        self.assertEqual(whole["totals"]["plan_usd"], round(sum(p["totals"]["plan_usd"] for p in parts), 4))
+        self.assertEqual(sorted((r["role"], r["model"], r["runs"], r["seconds"]) for r in whole["by_role"]),
+                         sorted((r["role"], r["model"], r["runs"], r["seconds"]) for p in parts for r in p["by_role"]))
+        self.assertEqual([m["label"] for m in parts[0]["by_model"]], ["codex/m1"])
+        self.assertEqual(usage.project_jobs(P, branch="(unknown)"), [])
+        # the findings section of the overview is the one agent stats prints
+        rows = stats.collect([P])
+        self.assertIn("\n".join(stats.findings_table(rows)), stats.stats_text(rows, P))
+
     def test_usage_per_model_adds_up_to_each_provider(self):
         from unittest import mock
         with mock.patch.object(usage, "METERED", {"opencode"}), \
