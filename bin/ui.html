@@ -502,7 +502,7 @@ async function loadDetail(force){if(force)lastDraw='';if(!sel)return;if(sel.over
  const m=el('div','meta');const add=(k,v)=>{if(v){m.append(el('div','',k),el('div','',v))}};
  add('status',v.status+(v.turn?' (turn '+v.turn+')':''));add('harness',v.harness+' / '+v.model+(v.effort?' · '+v.effort:''));
  add('families',j.families?j.families+(v.by_preference?' — this pick came from it':''):'');add('not honoured',v.preference_note);
- add('duration',dur(v.seconds));add('output',j.output_mode);add('cost',v.cost?'$'+v.cost:'');add('branch',j.branch);add('branches',multi?j.branches.map(bLabel).join(', '):'');add('parent',j.parent);
+ add('duration',dur(v.seconds));add('output',cur&&j.output_mode);add('cost',v.cost?'$'+v.cost:'');add('branch',multi?'':j.branch);add('branches',multi?j.branches.map(bLabel).join(', '):'');add('parent',j.parent);
  add('workdir',cur&&j.job.workdir);add('session',cur&&j.job.session);add('inputs',(j.job.inputs||[]).join('\n'));D.append(m);
  D.append(el('h3','','Task'),view(j.job.task));
  if(j.progress&&!multi)D.append(el('h3','','Progress'),view(j.progress));
