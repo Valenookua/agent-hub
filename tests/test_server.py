@@ -1017,6 +1017,10 @@ class ServerTest(unittest.TestCase):
         late = rv("claude-code", "claude-opus-5-5", "third")
         self.assertEqual((late.returncode, late.stderr), (0, ""))
         self.h.wait(late.stdout.strip())
+        redo = self.h.delegate("implementer", "claude-code", "claude-opus-5-5", "x", "--branch", "feat/s", "--slot", "main")
+        self.h.wait(redo)  # a newer forced writer that never ran: the Gemini writer's family still counts
+        self.assertIn("cannot run", self.h.result(redo))
+        self.assertIn("same model family as implementer.main", rv("agy", "gemini-4-hydrogen-xhigh", "second").stderr)
         self.h.harness_down("opencode")  # forced: no fallback to the slot's next candidate
         fourth = rv("opencode", "kimi-k3.1-pro", "third").stdout.strip()
         self.h.wait(fourth)

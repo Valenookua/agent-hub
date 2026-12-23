@@ -187,7 +187,7 @@ def bound_models(job, status):
 
 def sibling_models(job, role, slot):
     """Models (bound_models) already bound to other jobs of the same parent and branch in role.slot (or the latest
-    implementer)."""
+    implementer that holds one: a forced writer that never ran keeps the one before it)."""
     out = set()
     pdir = JOBS / job["project"]
     for c in sorted(pdir.glob("*/job.json")):
@@ -202,7 +202,7 @@ def sibling_models(job, role, slot):
         status = read(c.parent / "status").strip()
         if role in ("implementer", "researcher"):  # the latest one of that slot on this branch (explicit jobs count as main)
             if job.get("branch") and o.get("branch") == job["branch"]:
-                out = bound_models(o, status)
+                out = bound_models(o, status) or out
             continue
         if o.get("parent") == job.get("parent") and o.get("branch") == job.get("branch"):
             out |= bound_models(o, status)
