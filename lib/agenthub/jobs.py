@@ -97,7 +97,8 @@ def job_summary(d):
     first = summary_line(res)
     st_line = next((l.strip() for l in reversed(res.splitlines()) if l.strip().upper().startswith("STATUS:")), "")
     task_files = job_task_files(d.parent.name, job)
-    return {"output_mode": output_mode(job), "task_file": next(iter(task_files), None), "task_files": task_files, "id": d.name, "project": d.parent.name, "role": job.get("role"), "harness": job.get("harness"),
+    return {"output_mode": output_mode(job), "task_file": next(iter(task_files), None),
+            "task_files": [t for t in task_files if TASK_NAME.match(t)], "id": d.name, "project": d.parent.name, "role": job.get("role"), "harness": job.get("harness"),
             "model": job.get("model"), "effort": job.get("effort"), "status": status, "turn": job.get("turn", 0),
             "parent": job.get("parent"), "branch": job.get("branch") or job.get("checkout_branch"), "track": job.get("track"), "pipeline": job.get("pipeline"), "slot": (job.get("route") or {}).get("slot"),
             "tokens": sum(sum(r.get(k) or 0 for k in ("input", "cached", "output")) for r in job.get("runs") or []), "task": (job.get("task") or "")[:300],

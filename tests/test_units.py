@@ -859,7 +859,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        names = ("dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|rootFn|neutral|jobOn|branchView|tasksOf|topsOf"
+        names = ("dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|neutral|jobOn|branchView|tasksOf|topsOf"
                  "|bTasks|branchList|histOn")
         js = "\n".join([*re.findall(rf"^function (?:{names})\([^\n]*(?:\n [^\n]*)*", ui, re.M),
                         *re.findall(r"^const NOB=.*$", ui, re.M)])
@@ -942,6 +942,7 @@ const assert=require('node:assert/strict');
 class Element {
  constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
  append(...nodes){this.children.push(...nodes)}
+ replaceChildren(...nodes){this.children=nodes}
  querySelectorAll(){return []}
  setAttribute(){}
  get lastChild(){return this.children.at(-1)}
@@ -949,12 +950,13 @@ class Element {
  get textContent(){return [this.text,...this.children].map(x=>x?.textContent??x??'').join(' ')}
 }
 const elements={};
-const document={querySelector:s=>elements[s]??=new Element(),createElement:()=>new Element(),
+const document={querySelector:s=>s==='#detail .live-output'?elements['#detail'].children.find(x=>x.className==='live-output'):
+ elements[s]??=new Element(),createElement:()=>new Element(),
  createElementNS:()=>new Element(),createTextNode:s=>s,addEventListener(){}};
 const getComputedStyle=()=>({getPropertyValue(){return ''}});
 const localStorage={getItem(){return null},setItem(){}};
 const window={scrollTo(){}};
-const Option=Element;
+class Option extends Element {constructor(label,value){super();this.textContent=label;this.value=value}}
 const setInterval=()=>{};
 const pending=new Map();
 const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,json:async()=>body})));
@@ -988,6 +990,10 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
  openOverview('p');const tick=loadDetail();  // reopened within 30 s: the tick supersedes the forced request, so it fetches
  answer('/api/overview?project=p&days=7&branch=B',overview(8));await tick;
  assert.match($('#detail').textContent,/8 tasks/);
+ sel=null;const stats=loadStats();openOverview('p');const reopened=loadDetail();
+ answer('/api/overview?project=p&days=7&branch=B',overview(9));await reopened;
+ answer('/api/stats?project=&days=',{md:'stale stats'});await stats;
+ assert.match($('#detail').textContent,/9 tasks/);assert.doesNotMatch($('#detail').textContent,/Stats/);
  sel={project:'p',id:'a'};const oldJob=loadDetail();
  sel={project:'p',id:'b'};const newJob=loadDetail();
  answer('/api/job?project=p&id=b',b);await newJob;
@@ -1007,17 +1013,33 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
  const x=job('x',null,'A'),moved={...x,branches:['A','B'],latest:'B',on:{...x.on,B:[{n:1,harness:'agy',model:'m',status:'running',last:true}]}};
  data.jobs=[a,b,x];sel={project:'p',id:'x'};const open=loadDetail(true);answer('/api/job?project=p&id=x',x);await open;
  await loadDetail();assert.equal(sources.length,1);assert(!sources[0].closed&&!pending.has('/api/job?project=p&id=x'));  // still on A: the stream stays
+ sources[0].onmessage({data:JSON.stringify({k:'out',t:'B output'})});
  data.jobs=[a,b,moved];const tick2=loadDetail();assert(sources[0].closed);  // its fallback started on B
- answer('/api/job?project=p&id=x',moved);await tick2;assert.match($('#detail').textContent,/on another branch/);
+ assert.match($('#detail').textContent,/on another branch/);assert.doesNotMatch($('#detail').textContent,/B output/);
+ answer('/api/job?project=p&id=x',x);await tick2;assert.match($('#detail').textContent,/on another branch/);
+ assert.equal(sources.length,1); // the list has already observed B, even if an older detail response arrives
  F.branch.p='';const all=loadDetail(true);answer('/api/job?project=p&id=x',moved);await all;  // unfiltered: as before
  assert.equal(sources.length,2);assert.doesNotMatch($('#detail').textContent,/another branch/);liveClose();tab='result';F.branch.p='A';
  const root={...job('root',null,'B'),role:'orchestrator'},middle={...job('middle','root','B'),model:'other-model'};
- data.jobs=[root,middle,job('child','middle','A'),job('direct','root','A')];
+ const child=job('child','middle','A');child.on.A[0].model='nested';
+ data.jobs=[root,middle,child,job('direct','root','A')];
  taskView='graph';sel={project:'p',task:'t.md'};const graph=loadDetail(true);
  answer('/api/task?project=p&name=t.md&branch=A',task('A'));await graph;
  assert.match($('#detail').textContent,/other branch/);
  assert.match($('#detail').textContent,/codex\/m/);
+ assert.match($('#detail').textContent,/codex\/nested/);
  assert.doesNotMatch($('#detail').textContent,/other-model|×2/);
+ const solo={...job('solo','outside','A'),created:new Date().toISOString(),task_file:'t.md',task_files:['t.md','shared.md','missing.md']};
+ solo.on.A[0].model='sole-member';
+ data.jobs=[{...job('outside',null,'A'),task_file:null,task_files:[]},solo];
+ data.tasks.push({file:'shared.md',title:'shared',project:'p',status:'done',mtime:0});
+ render();assert.match($('#list').textContent,/A · 2 tasks/);
+ const other=$('#list').children.find(x=>x.textContent.includes('Other jobs'));
+ assert(other);assert.doesNotMatch(other.textContent,/sole-member/);
+ $('#hideold').checked=true;render();assert.match($('#list').textContent,/shared/);
+ sel={project:'p',task:'shared.md'};const shared=loadDetail(true);
+ answer('/api/task?project=p&name=shared.md&branch=A',{...task('A'),file:'shared.md'});await shared;
+ assert.match($('#detail').textContent,/codex\/sole-member/);
 })().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
 """
         result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
