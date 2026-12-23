@@ -19,19 +19,25 @@ from .usage import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
 
 
+def job_view(d, job):
+    return {**job_summary(d, job), "ran_on": job_branch(d.parent.name, job)}
+
+
 def job_detail(project, job_id):
     if not JOB_ID.match(job_id or "") or "/" in project or project.startswith("."):
         return None
     d = JOBS / project / job_id
-    if not (d / "job.json").exists():
+    job = load_job(d)
+    if job is None:
         return None
-    job = json.loads(read(d / "job.json", "{}"))
     hist = sorted((d / "history").glob("turn-*.md"), key=lambda f: (int(f.name.split("-")[1]), f.name))
-    return {**job_summary(d), "job": job, "prompt": read(d / "prompt.md")[:200000],
+    return {**job_view(d, job), "job": job, "prompt": read(d / "prompt.md")[:200000],
             "result": read(d / "result.md")[:200000], "progress": read(d / "progress.md")[-20000:],
             "history": [{"name": f.name, "text": read(f)[:100000]} for f in hist],
             "run_log": tail(d / "run.log"), "activity": activity(d, job),
-            "children": [c.name for c in children(d)], "commits": job_commits(job)}
+            "children": sorted(c.name for c in d.parent.iterdir()
+                               if c.is_dir() and (load_job(c) or {}).get("parent") == job_id),
+            "commits": job_commits(job)}
 
 
 def job_commits(job):
@@ -56,9 +62,7 @@ def task_pipeline(project, name, text):
     tasks_dir = LOGS / project / "tasks"
     first = how = None
     for f in sorted((JOBS / project).glob("*-orchestrator-*/job.json")):
-        try:
-            j = json.loads(f.read_text())
-        except ValueError:
+        if (j := load_job(f.parent)) is None:
             continue
         if any(Path(x).parent == tasks_dir and Path(x).name == name for x in j.get("inputs") or []):
             p = j.get("pipeline") or PRESETS.get(j.get("track") or "")
@@ -111,8 +115,24 @@ def all_tasks():
     return out
 
 
+def project_overview(project, days=None, branch=None):
+    """A project's totals: the sum over its task files of agent usage <task file> (task_groups; a job in two tasks
+    counts in both, untasked jobs not at all), each task scoped to the period and branch before adding up; findings
+    as agent stats --project counts them."""
+    scoped = {t: [p for p in ps if since_ok(p[1], days) and on_branch(*p, branch)]
+              for t, ps in task_groups(project).items()}
+    use = summarize([p for ps in scoped.values() for p in ps])
+    use["wall_seconds"] = sum(summarize(ps)["wall_seconds"] for ps in scoped.values() if ps)
+    states = [task_status(read(LOGS / project / "tasks" / t)) for t, ps in scoped.items()
+              if ps or (not days and branch is None)]
+    return {"project": project, "days": days, "branch": branch, "usage": use,
+            "tasks": {"total": len(states), "done": states.count("done"), "rejected": states.count("rejected"),
+                      "open": sum(s not in ("done", "rejected") for s in states)},
+            "findings_md": "\n".join(findings_table(collect([project], days, branch)))}
+
+
 def all_jobs():
-    return sorted((job_summary(d) for d in JOBS.glob("*/*") if (d / "job.json").exists()),
+    return sorted((job_view(d, job) for d in JOBS.glob("*/*") if (job := load_job(d)) is not None),
                   key=lambda r: r["id"], reverse=True)
 
 
@@ -320,17 +340,26 @@ def make_ui_handler(port, repo=None):
                                                       "server": server_pid(), "quota": quota_view()}), "application/json")
                 if u.path == "/api/stream":
                     return self.stream(q.get("project", ""), q.get("id", ""))
+                branch = q.get("branch") or None
+                if u.path in ("/api/task", "/api/overview") and branch is not None and len(branch) > 255:
+                    return self.send(400, "{}", "application/json")
                 if u.path == "/api/task":
                     proj, name = q.get("project", ""), q.get("name", "")
                     f = LOGS / proj / "tasks" / name
                     if "/" in proj or proj.startswith(".") or not TASK_NAME.match(name) or not f.exists():
                         return self.send(404, "{}", "application/json")
-                    pairs = task_jobs(proj, task=name)
+                    pairs = [p for p in task_jobs(proj, task=name) if on_branch(*p, branch)]
                     use = summarize(pairs)
                     return self.send(200, json.dumps({"project": proj, "file": name, "path": str(f), "text": read(f),
-                                                      "usage": use, "usage_md": usage_text(use),
+                                                      "branch": branch, "usage": use, "usage_md": usage_text(use),
                                                       "findings": task_findings(proj, pairs)}),
                                      "application/json")
+                if u.path == "/api/overview":
+                    proj = q.get("project", "")
+                    if not proj or "/" in proj or proj.startswith(".") or not (load_project(proj) or (JOBS / proj).is_dir()):
+                        return self.send(404, "{}", "application/json")
+                    days = int(q["days"]) if q.get("days", "").isdigit() else None
+                    return self.send(200, json.dumps(project_overview(proj, days, branch)), "application/json")
                 if u.path == "/api/stats":
                     proj = q.get("project", "")
                     names = [proj] if proj and load_project(proj) else [c["name"] for c in all_projects()]

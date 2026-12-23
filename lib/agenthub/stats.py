@@ -153,18 +153,13 @@ def per_model(rows):
     return by_model_order(out.values())
 
 
-def collect(projects, days=None):
+def collect(projects, days=None, branch=None):
+    """Role rows over the projects' jobs created in the period; with a branch, only the jobs on it (on_branch)."""
     rows = {}
     for project in projects:
         led = outcomes(project)
-        jobs = {}
-        for f in sorted((JOBS / project).glob("*/job.json")):
-            try:
-                j = json.loads(f.read_text())
-            except ValueError:
-                continue
-            if since_ok(j, days):
-                jobs[f.parent.name] = (f.parent, j)
+        jobs = {f.parent.name: (f.parent, j) for f in sorted((JOBS / project).glob("*/job.json"))
+                if (j := load_job(f.parent)) is not None and since_ok(j, days) and on_branch(f.parent, j, branch)}
         for jid, (d, j) in jobs.items():
             status = read(d / "status").strip()
             role = role_label(j)
@@ -221,6 +216,23 @@ def pct(a, b):
     return f"{100 * a / b:.0f}%" if b else "—"
 
 
+def findings_table(rows):
+    """The findings section of agent stats (lines; empty when no row raised anything): also the project overview's."""
+    finders = [r for r in rows if sum(r["raised"].values())]
+    if not finders:
+        return []
+    out = ["## Findings and corrections (reviewers, helpers)",
+           "Precision = held up / (held up + rejected); unresolved = no outcome recorded by the orchestrator.", "",
+           "| Role | Harness/model | Raised B/M/m/n | Held up | Rejected | Precision | Confirmed by another | Unresolved | Tokens per held-up |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for r in finders:
+        rs = r["raised"]
+        out.append(f"| {r['role']} | {r['model']} | {rs['blocker']}/{rs['major']}/{rs['minor']}/{rs['nit']} | {r['valid']} "
+                   f"| {r['rejected']} | {pct(r['valid'], r['valid'] + r['rejected'])} | {r['confirmed']} | {r['unresolved']} "
+                   f"| {fmt_tokens(r['tokens'] // r['valid']) if r['valid'] else '—'} |")
+    return out
+
+
 def stats_text(rows, title, models=True):
     """models: include the per-model table (the web UI shows it as its own collapsible table)."""
     if not rows:
@@ -239,17 +251,9 @@ def stats_text(rows, title, models=True):
     if models:
         out += ["", "## Per model (all roles)", f"Accounted as in `agent usage`; {TIME_SPLIT_NOTE}.", "",
                 *model_table(per_model(rows))]
-    finders = [r for r in rows if sum(r["raised"].values())]
-    if finders:
-        out += ["", "## Findings and corrections (reviewers, helpers)",
-                "Precision = held up / (held up + rejected); unresolved = no outcome recorded by the orchestrator.", "",
-                "| Role | Harness/model | Raised B/M/m/n | Held up | Rejected | Precision | Confirmed by another | Unresolved | Tokens per held-up |",
-                "|---|---|---|---|---|---|---|---|---|"]
-        for r in finders:
-            rs = r["raised"]
-            out.append(f"| {r['role']} | {r['model']} | {rs['blocker']}/{rs['major']}/{rs['minor']}/{rs['nit']} | {r['valid']} "
-                       f"| {r['rejected']} | {pct(r['valid'], r['valid'] + r['rejected'])} | {r['confirmed']} | {r['unresolved']} "
-                       f"| {fmt_tokens(r['tokens'] // r['valid']) if r['valid'] else '—'} |")
+    found = findings_table(rows)
+    if found:
+        out += ["", *found]
     impl = [r for r in rows if r["role"] == "implementer" and r["jobs"]]
     if impl:
         out += ["", "## Implementers: problems reviewers found in their work",

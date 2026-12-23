@@ -83,6 +83,36 @@ class Units(unittest.TestCase):
         self.assertEqual(len(usage.job_runs(self.d, job, "running")), 1)
         self.assertEqual(len(usage.job_runs(self.d, {**job, "runs": []}, "running")), 1)
 
+    def test_a_job_has_one_branch_from_its_first_start_or_older_records(self):
+        P = "lb"
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "t.md").write_text("# t\n- **Branch:** `feat/from-task`\n")
+        (tasks / "tpl.md").write_text("# t\n- **Branch:** `<branch>`\n")
+        sha = lambda b: hashlib.sha1(b.encode()).hexdigest()[:8]
+        for i, b in (("j1", "feat/a-b"), ("j2", "feat/a/b"), ("j3", "feat/solo")):  # recorded --branch names
+            self._job_dir(P, i, {"id": i, "project": P, "branch": b}, "done")
+        wt = config.WORKTREES / P
+        jb = lambda **job: jobs.job_branch(P, {"started": "2026-12-22T10:00:00", **job})
+        # recorded at the first start: --branch, else the checkout; None there is a detached HEAD: unknown, no guess
+        self.assertEqual(jb(branch="feat/x", checkout_branch="main", inputs=[str(tasks / "t.md")]), "feat/x")
+        self.assertEqual(jb(checkout_branch="main", workdir=str(wt / "feat-solo")), "main")
+        self.assertEqual(jb(checkout_branch=None, inputs=[str(tasks / "t.md")]), jobs.NO_BRANCH)
+        # older jobs without that record: the worktree, the task file's branch line, else unknown
+        self.assertEqual(jb(workdir=str(wt / "feat-solo")), "feat/solo")  # plain folder
+        self.assertEqual(jb(workdir=str(wt / "feat-a-b")), jobs.NO_BRANCH)  # two branches share that slug
+        self.assertEqual(jb(workdir=str(wt / f"feat-a-b-{sha('feat/a/b')}")), "feat/a/b")  # the hashed folder
+        self.assertEqual(jb(workdir="/elsewhere/feat-solo"), jobs.NO_BRANCH)
+        self.assertEqual(jb(inputs=[str(tasks / "t.md")]), "feat/from-task")
+        self.assertEqual(jobs.job_branch(P, {"turn": 1, "inputs": [str(tasks / "t.md")]}), "feat/from-task")
+        self.assertEqual(jobs.job_branch(P, {"checkout_branch": "main"}), "main")
+        self.assertEqual(jb(inputs=[str(tasks / "tpl.md")]), jobs.NO_BRANCH)  # the brief template's placeholder
+        self.assertEqual(jb(), jobs.NO_BRANCH)  # no evidence
+        # never started, with or without --branch: on no branch; a requeued fallback (started cleared) keeps its own
+        for never in ({"branch": "feat/x"}, {}):
+            self.assertIsNone(jobs.job_branch(P, never))
+        self.assertEqual(jobs.job_branch(P, {"started": None, "runs": [{"turn": 1}], "checkout_branch": "main"}), "main")
+
     def test_last_fallback_leaves_the_run_to_reap(self):
         job = {"id": "x", "role": "explorer", "turn": 1, "harness": "codex", "model": "m", "started": None,
                "route": {"bound": "codex/m", "tried": ["a", "b", "c", "d"]}}
@@ -518,6 +548,28 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         job("old", "explorer", "codex", "gpt-6-luna", [], parent="o", finished="2026-12-22T10:01:40")
         return tasks / "t.md"
 
+    def test_a_job_counts_whole_on_its_branch(self):
+        """No per-attempt split: a reviewer that first started on a keeps every turn and fallback there (also one
+        run while b was checked out); its findings go to the model agent stats counts for the job."""
+        P, T = "fo", "2026-12-22T10:00:00"
+        run = lambda n, h, m: {"turn": n, "harness": h, "model": m, "started": T, "finished": T, "seconds": 10 * n,
+                               "status": "done", "input": 100 * n, "cost_usd": 0.1 * n}
+        for jid, b, result in (("r1", "a", "- [F1] major: x\n"), ("r2", "b", "- [F1] minor: y\n- [F2] nit: z\n")):
+            d = self._job_dir(P, jid, {"id": jid, "project": P, "role": "reviewer", "harness": "agy", "model": "m2",
+                                       "created": T, "started": T, "turn": 2, "checkout_branch": b,
+                                       "runs": [run(1, "codex", "m1"), run(2, "agy", "m2")]}, "done")
+            (d / "result.md").write_text(result)
+        raised = lambda rows: {(r["model"], s): n for r in rows for s, n in r["raised"].items() if n}
+        on_a = stats.collect([P], branch="a")
+        self.assertEqual(raised(on_a), {("agy/m2", "major"): 1})
+        self.assertEqual(sorted((r["model"], r["runs"]) for r in on_a if r["runs"]), [("agy/m2", 1), ("codex/m1", 1)])
+        self.assertEqual(raised(stats.collect([P], branch="b")), {("agy/m2", "minor"): 1, ("agy/m2", "nit"): 1})
+        self.assertEqual(stats.collect([P], branch="(unknown)"), [])
+        self.assertEqual([f["model"] for f in stats.task_findings(P, usage.task_jobs(P, root="r2"))], ["agy/m2"] * 2)
+        # the findings section of the overview is the one agent stats prints
+        rows = stats.collect([P])
+        self.assertIn("\n".join(stats.findings_table(rows)), stats.stats_text(rows, P))
+
     def test_usage_per_model_adds_up_to_each_provider(self):
         from unittest import mock
         with mock.patch.object(usage, "METERED", {"opencode"}), \
@@ -606,6 +658,80 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                          (0, 25, 1))
         self.assertNotIn("## Per model", stats.stats_text(rows, "ps", models=False))
 
+    def test_the_overview_adds_up_agent_usage_over_the_project_tasks(self):
+        import datetime as dt
+        P, repo = "ov", TMP / "ov-repo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo)})
+        tasks = config.LOGS / P / "tasks"
+        tasks.mkdir(parents=True)
+        for t, st in (("t1", "done"), ("t2", "rejected"), ("t3", "in-progress")):
+            (tasks / f"{t}.md").write_text(f"# {t}\nStatus: {st}\n")
+        recent, old = (dt.datetime.now() - dt.timedelta(days=1)).isoformat(timespec="seconds"), "2026-01-01T10:00:00"
+        run = lambda h, m, s, cost, t0: {"turn": 1, "harness": h, "model": m, "started": t0, "finished": t0,
+                                        "seconds": s, "status": "done", "input": s * 10, "cost_usd": cost}
+        job = lambda i, role, created, b, runs, **k: self._job_dir(P, i, {
+            "id": i, "project": P, "role": role, "harness": runs[-1]["harness"], "model": runs[-1]["model"],
+            "created": created, "started": runs[-1]["started"], "turn": 1, "runs": runs, "checkout_branch": b, **k}, "done")
+        job("o1", "orchestrator", old, "a", [run("codex", "astra", 30, 0.0, old)], inputs=[str(tasks / "t1.md")])
+        job("i1", "implementer", recent, "b", [run("opencode", "grok", 50, 0.5, recent)], parent="o1")
+        job("j2", "explorer", recent, "a", [run("agy", "neon", 20, 0.0, recent)],
+            inputs=[str(tasks / "t1.md"), str(tasks / "t2.md")])  # in two tasks: counted in both, as agent usage does
+        job("u1", "explorer", recent, "a", [run("codex", "luna", 99, 0.0, recent)])  # no task: not counted
+        rv = job("r1", "reviewer", recent, "a", [run("codex", "sol", 5, 0.0, recent)], parent="o1")
+        (rv / "result.md").write_text("- [F1] major: x\n")
+
+        def printed(fn, **a):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fn(argparse.Namespace(**a))
+            return out.getvalue()
+
+        def add(uses):
+            tot = {k: round(sum(u["totals"][k] for u in uses), 4) for k in ("agent_seconds", "tokens", "billed_usd", "plan_usd")}
+            models, roles = {}, {}
+            for u in uses:
+                for m in u["by_model"]:
+                    models[m["label"]] = [a + b for a, b in zip(models.get(m["label"], [0, 0, 0]), (m["runs"], m["seconds"], m["tokens"]), strict=True)]
+                for r in u["by_role"]:
+                    k = (r["role"], r["model"])
+                    roles[k] = [round(a + b, 4) for a, b in zip(roles.get(k, [0] * 5), (r["runs"], r["seconds"], r["tokens"],
+                                                                                     r["billed_usd"], r["plan_usd"]), strict=True)]
+            return tot, models, roles
+
+        with patch.object(usage, "METERED", {"opencode"}):
+            per_task = [json.loads(printed(cli.cmd_usage, target=t, project=P, json=True)) for t in ("t1.md", "t2.md")]
+            ov = web.project_overview(P)
+            self.assertEqual(add([ov["usage"]]), add(per_task))
+            self.assertEqual(ov["usage"]["totals"]["agent_seconds"], 30 + 50 + 20 + 20 + 5)  # not u1's 99
+            self.assertEqual(ov["usage"]["wall_seconds"], sum(u["wall_seconds"] for u in per_task))
+            self.assertEqual(ov["tasks"], {"total": 3, "done": 1, "rejected": 1, "open": 1})
+            week = web.project_overview(P, days=7)  # the old orchestrator drops out, its in-period children stay
+            self.assertEqual((week["usage"]["totals"]["agent_seconds"], week["tasks"]["total"]), (50 + 20 + 20 + 5, 2))
+            on_b = web.project_overview(P, branch="b")
+            self.assertEqual((on_b["usage"]["totals"]["billed_usd"], on_b["tasks"]["total"], on_b["findings_md"]),
+                             (0.5, 1, ""))
+            self.assertIn(ov["findings_md"], printed(cli.cmd_stats, project=P, days=None, json=False))
+            self.assertIn("| reviewer | codex/sol | 0/1/0/0 |", ov["findings_md"])
+            H = web.make_ui_handler(8765)
+            codes = [self._http_get(H, u)[0] for u in (f"/api/overview?project={P}&days=7&branch=a", "/api/overview?project=nope",
+                                                      "/api/overview?project=../x", f"/api/overview?project={P}&branch=" + "x" * 256,
+                                                      f"/api/task?project={P}&name=t1.md&branch=b")]
+            self.assertEqual(codes, [200, 404, 404, 400, 200])
+            task_b = json.loads(self._http_get(H, f"/api/task?project={P}&name=t1.md&branch=b")[2])
+            self.assertEqual((task_b["usage"]["runs"], task_b["findings"]), (1, []))
+        self.assertEqual({t: [d.name for d, _ in ps] for t, ps in usage.task_groups(P).items()},
+                         {t: [d.name for d, _ in usage.task_jobs(P, task=t)] for t in ("t1.md", "t2.md", "t3.md")})
+        listed = [j for j in web.all_jobs() if j["project"] == P]
+        self.assertEqual(next(j for j in listed if j["id"] == "j2")["task_files"], ["t1.md", "t2.md"])
+        if shutil.which("node"):  # the branch picker's task counts and rows use the overview's membership
+            ui = self._ui_render("const mem=tasksOf(d.jobs);out={list:Object.fromEntries(branchList(d.jobs).map(b=>[b.branch,b.tasks])),"
+                                 "a:[...bTasks(d.jobs,'a')].sort(),tops:topsOf(d.jobs,'t2.md',mem).map(j=>j.id),"
+                                 "t1:topsOf(d.jobs,'t1.md',mem).map(j=>j.id).sort()}", jobs=listed)
+            self.assertEqual(ui["list"], {b: web.project_overview(P, branch=b)["tasks"]["total"] for b in ("a", "b")})
+            self.assertEqual((ui["list"], ui["a"], ui["tops"], ui["t1"]),
+                             ({"a": 2, "b": 1}, ["t1.md", "t2.md"], ["j2"], ["j2", "o1"]))
+
     def test_usage_stats_orchestrator_block_and_ui_agree_on_one_task(self):
         from unittest import mock
         P, repo = "pu", TMP / "pu-repo"
@@ -649,17 +775,202 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "out=d.rows.map(m=>[cliSecs(m.seconds),cliTok(m.tokens),m.billed_usd?usd(m.billed_usd):'—',"
             "m.plan_usd?'≈'+usd(m.plan_usd):'—'])", rows=ui_task["usage"]["by_model"]), rows)
 
-    def _ui_render(self, expr, **data):
-        """Evaluate expr (setting `out`) with the UI's number formatters under node, on data `d`; skips without node."""
+    def test_b2_read_paths_skip_unusable_job_records(self):
+        project = "malformed"
+        tasks = config.LOGS / project / "tasks"
+        tasks.mkdir(parents=True)
+        (tasks / "t.md").write_text("# Task\n")
+        valid = "20261222-100000-reviewer-0000"
+        self._job_dir(project, valid, {"id": valid, "project": project, "role": "reviewer", "harness": "codex",
+                                        "model": "m", "started": "2026-12-22T10:00:00", "finished": "2026-12-22T10:01:00",
+                                        "inputs": [str(tasks / "t.md")], "checkout_branch": "main"}, "done")
+        handler = web.make_ui_handler(8765)
+        for i, body in enumerate(("", "{}", "null", "[]"), start=1):
+            jid = f"20261222-100000-orchestrator-{i:04}"  # task_pipeline reads orchestrator records too
+            d = self._job_dir(project, jid, {}, "done")
+            (d / "job.json").write_text(body)
+            self.assertEqual(self._http_get(handler, f"/api/job?project={project}&id={jid}")[0], 404)
+        code, _, body = self._http_get(handler, "/api/jobs")
+        self.assertEqual((code, [t["file"] for t in json.loads(body)["tasks"] if t["project"] == project]), (200, ["t.md"]))
+        self.assertEqual([j["id"] for j in web.all_jobs() if j["project"] == project], [valid])
+        self.assertEqual(web.job_detail(project, valid)["ran_on"], "main")
+        for url in (f"/api/overview?project={project}&branch=main", f"/api/task?project={project}&name=t.md&branch=main"):
+            code, _, body = self._http_get(handler, url)
+            self.assertEqual((code, json.loads(body)["usage"]["runs"]), (200, 1))
+        child = "20261222-100001-implementer-0000"  # job detail lists children past the broken siblings
+        self._job_dir(project, child, {"id": child, "project": project, "role": "implementer", "parent": valid})
+        self.assertEqual(web.job_detail(project, valid)["children"], [child])
+
+    def _ui_render(self, expr, prelude="", **data):
+        """Evaluate expr (setting `out`) with the UI's number formatters and branch projection under node, on data
+        `d`; skips without node."""
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok|tagMatch)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
-        p = subprocess.run(["node", "-e", js + "\nconst d=JSON.parse(require('fs').readFileSync(0,'utf8'));let out;"
+        names = "dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|neutral|branchView|tasksOf|topsOf|bTasks|branchList"
+        js = "\n".join([*re.findall(rf"^function (?:{names})\([^\n]*(?:\n [^\n]*)*", ui, re.M),
+                        *re.findall(r"^const NOB=.*$", ui, re.M)])
+        p = subprocess.run(["node", "-e", "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));" + prelude + js + "\nlet out;"
                             + expr + ";process.stdout.write(JSON.stringify(out))"],
                            input=json.dumps(data), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
+
+    def test_the_ui_shows_a_branch_only_the_jobs_on_it(self):
+        """Branch A selected: whole jobs on A, each with all its turns as without a filter (its fallback or reply
+        may have run while another branch was checked out); an orchestrator on another branch is a neutral node."""
+        T = "2026-12-22T10:00:00"
+        job = lambda i, role, parent, on, **k: {"id": i, "project": "p", "role": role, "parent": parent, "created": T,
+                                               "ran_on": on, "turns": [], "status": "done", "harness": "agy", "model": "m2",
+                                               "first": "its summary", "status_line": "STATUS: done", "cost": "9.0000",
+                                               "seconds": 99, **k}
+        turns = [{"n": 1, "status": "failed", "first": "turn 1", "start": T}, {"n": 2, "status": "done", "first": "turn 2", "start": T}]
+        jobs = [job("o", "orchestrator", None, "A", task_file="t.md", task_files=["t.md"]),
+                job("i", "implementer", "o", "A", turn=2, turns=turns),
+                job("x", "reviewer", "o", "B"),
+                job("o2", "orchestrator", None, "B", task_file="u.md", task_files=["u.md"]),
+                job("r2", "reviewer", "o2", "A", status="running"),
+                job("q", "explorer", None, "(unknown)"),
+                job("n", "explorer", None, "(no branch)"),
+                job("never", "explorer", None, None, status="queued"),
+                job("queued", "reviewer", None, "Q", status="queued", harness="auto", model="reviewer.main")]
+        got = self._ui_render(
+            "const A=branchView(d.jobs,'A'),pick=j=>[j.id,j.model,j.status,j.cost,j.first,j.status_line];"
+            "out={ids:A.map(j=>j.id),i:pick(A.find(j=>j.id==='i')),"
+            "steps:stepsOf(A,'o').map(s=>s.jobs.map(j=>[j.id,j.model,j.status,j._t,j.first])),"
+            "neutral:pick(A.find(j=>j.id==='o2')),r2:stepsOf(A,'o2').map(s=>s.jobs.map(j=>j.id)),"
+            "unk:[branchView(d.jobs,'(unknown)').map(j=>j.id),branchView(d.jobs,NOB).map(j=>j.id)],"
+            "never:['A','B','(unknown)',NOB].map(b=>branchView(d.jobs,b).some(j=>j.id==='never')),"
+            "list:branchList(d.jobs).map(b=>[bLabel(b.branch),b.tasks]),tasks:[...bTasks(d.jobs,'A')]}",
+            jobs=jobs)
+        self.assertEqual(got["ids"], ["o", "i", "o2", "r2"])  # x ran on B
+        self.assertEqual(got["i"], ["i", "m2", "done", "9.0000", "its summary", "STATUS: done"])  # the whole job
+        self.assertEqual(got["steps"], [[["i", "m2", "failed", 1, "turn 1"], ["i", "m2", "done", 2, "turn 2"]]])
+        self.assertEqual(got["neutral"], ["o2", "", "other branch", None, "", ""])
+        self.assertEqual(got["r2"], [["r2"]])
+        self.assertEqual(got["unk"], [["q"], ["n"]])  # a branch named "(unknown)" and no record: two buckets
+        self.assertEqual(got["never"], [False] * 4)  # never started: under no branch
+        self.assertEqual(got["list"], [["(unknown)", 0], ["A", 2], ["B", 2], ["Q", 0], ["unknown", 0]])
+        self.assertEqual(got["tasks"], ["t.md", "u.md"])
+
+    def test_the_ui_branch_and_period_survive_a_reload(self):
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        restore = "\n".join(re.findall(r"^(?:const F=Object\.assign\(.*|if\(!(?:Array\.isArray\(F\.tags\)|F\.branch).*"
+                                        r"|const OVF=Object\.assign\(.*?;)$", ui, re.M))
+        self.assertEqual(restore.count("\n"), 3, restore)
+        stub = "const localStorage={getItem:k=>d[k]||null};"
+        got = self._ui_render("out=[F.branch,OVF.days]", prelude=stub + restore + "\n",
+                              **{"agenthub.filters": json.dumps({"branch": {"p": "(unknown)", "q": "(no branch)"}}),
+                                 "agenthub.overviewf": json.dumps({"days": "7"})})
+        self.assertEqual(got, [{"p": "(unknown)", "q": "(no branch)"}, "7"])
+        bad = self._ui_render("out=F.branch", prelude=stub + restore + "\n",
+                              **{"agenthub.filters": json.dumps({"branch": ["x"]})})
+        self.assertEqual(bad, {})
+
+    def test_rendered_branch_counts_and_detail_responses_follow_the_selection(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        stub = """
+const assert=require('node:assert/strict');
+class Element {
+ constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
+ append(...nodes){this.children.push(...nodes)}
+ querySelectorAll(){return []}
+ setAttribute(){}
+ get lastChild(){return this.children.at(-1)}
+ set textContent(t){this.text=t;this.children=[]}
+ get textContent(){return [this.text,...this.children].map(x=>x?.textContent??x??'').join(' ')}
+}
+const elements={};
+const document={querySelector:s=>elements[s]??=new Element(),createElement:()=>new Element(),
+ createElementNS:()=>new Element(),createTextNode:s=>s,addEventListener(){}};
+const getComputedStyle=()=>({getPropertyValue(){return ''}});
+const localStorage={getItem(){return null},setItem(){}};
+const window={scrollTo(){}};
+class Option extends Element {constructor(label,value){super();this.textContent=label;this.value=value}}
+const setInterval=()=>{};
+const pending=new Map();
+const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,json:async()=>body})));
+const sources=[];
+class EventSource {constructor(url){this.url=url;sources.push(this)} addEventListener(){} close(){this.closed=true}}
+"""
+        assertions = r"""
+(async()=>{
+ const job=(id,parent,branch)=>({id,parent,project:'p',role:'reviewer',harness:'codex',model:'m',ran_on:branch,
+  task_file:parent?null:'t.md',task_files:parent?[]:['t.md'],status:'done',first:'',task:'',job:{}});
+ const a=job('a',null,'A'),b=job('b','a','B');
+ data={projects:[{name:'p'}],jobs:[a,b],tasks:[{file:'t.md',title:'task',project:'p',status:'done'}]};
+ F.branch.p='A';F.q='task';render();assert.match($('#list').textContent,/1 jobs/);
+ F.q='reviewer';COLL.add('j:a');render();assert.doesNotMatch($('#list').textContent,/\+1 jobs/);
+ F.q='';
+ const task=branch=>({branch,file:'t.md',path:'t.md',project:'p',text:branch,findings:[]});
+ const answer=(url,body)=>{assert(pending.has(url),url);pending.get(url)(body);pending.delete(url)};
+ taskView='brief';sel={project:'p',task:'t.md'};
+ const oldTask=loadDetail();F.branch.p='B';const newTask=loadDetail(true);
+ answer('/api/task?project=p&name=t.md&branch=B',task('B'));await newTask;
+ answer('/api/task?project=p&name=t.md&branch=A',task('A'));await oldTask;
+ assert.match($('#detail').textContent,/only branch B/);
+ sel={project:'p',overview:true};const oldPeriod=loadDetail(true);
+ OVF.days='7';const week=loadDetail(true);
+ const overview=total=>({tasks:{total,done:0,rejected:0,open:0},usage:{}});
+ answer('/api/overview?project=p&days=7&branch=B',overview(7));await week;
+ answer('/api/overview?project=p&days=&branch=B',overview(30));await oldPeriod;
+ assert.match($('#detail').textContent,/7 tasks/);
+ sel={project:'p',id:'a'};const shown=loadDetail();answer('/api/job?project=p&id=a',a);await shown;
+ openOverview('p');const tick=loadDetail();  // reopened within 30 s: the tick supersedes the forced request, so it fetches
+ answer('/api/overview?project=p&days=7&branch=B',overview(8));await tick;
+ assert.match($('#detail').textContent,/8 tasks/);
+ sel=null;const stats=loadStats();openOverview('p');const reopened=loadDetail();
+ answer('/api/overview?project=p&days=7&branch=B',overview(9));await reopened;
+ answer('/api/stats?project=&days=',{md:'stale stats'});await stats;
+ assert.match($('#detail').textContent,/9 tasks/);assert.doesNotMatch($('#detail').textContent,/Stats/);
+ sel={project:'p',id:'a'};const oldJob=loadDetail();
+ sel={project:'p',id:'b'};const newJob=loadDetail();
+ answer('/api/job?project=p&id=b',b);await newJob;
+ answer('/api/job?project=p&id=a',a);await oldJob;
+ assert.match($('#detail').textContent,/reviewer · b/);
+ // a job on the branch shows whole, as without a filter: every turn, every tab, its live stream
+ const two={...a,turn:2,result:'its result',prompt:'its prompt',
+  history:[{name:'turn-1-result.md',text:'first turn'},{name:'turn-2-request.md',text:'the reply'}]};
+ F.branch.p='A';$('#raw').checked=true;tab='history';sel={project:'p',id:'a'};const det=loadDetail(true);
+ answer('/api/job?project=p&id=a',two);await det;
+ const text=$('#detail').textContent;assert.match(text,/first turn/);assert.match(text,/the reply/);
+ for(const t of ['Live','Result','Turns','Prompt','Run log'])assert(text.includes(t),t);
+ tab='live';const live=loadDetail(true);answer('/api/job?project=p&id=a',two);await live;
+ await loadDetail();assert.equal(sources.length,1);assert(!sources[0].closed);
+ const picker=branchSel('p',data.jobs).lastChild;picker.value='B';picker.onchange();
+ assert(sources[0].closed);const hidden=loadDetail();answer('/api/job?project=p&id=a',two);await hidden;
+ assert.match($('#detail').textContent,/did not run on B/);
+ assert.doesNotMatch($('#detail').textContent,/first turn|its result|Run log/);assert.equal(sources.length,1);
+ F.branch.p='A';tab='result';sel={project:'p',id:'never'};
+ const never=loadDetail(true);answer('/api/job?project=p&id=never',{...job('never',null,null),result:'held before start'});await never;
+ assert.match($('#detail').textContent,/did not run on A/);assert.doesNotMatch($('#detail').textContent,/held before start/);
+ const root={...job('root',null,'B'),role:'orchestrator'},middle={...job('middle','root','B'),model:'other-model'};
+ const child={...job('child','middle','A'),model:'nested'};
+ data.jobs=[root,middle,child,job('direct','root','A')];
+ taskView='graph';sel={project:'p',task:'t.md'};const graph=loadDetail(true);
+ answer('/api/task?project=p&name=t.md&branch=A',task('A'));await graph;
+ assert.match($('#detail').textContent,/other branch/);
+ assert.match($('#detail').textContent,/codex\/m/);
+ assert.match($('#detail').textContent,/codex\/nested/);
+ assert.doesNotMatch($('#detail').textContent,/other-model|×2/);
+ const solo={...job('solo','outside','A'),created:new Date().toISOString(),task_file:'t.md',task_files:['t.md','shared.md','missing.md'],
+  model:'sole-member'};
+ data.jobs=[{...job('outside',null,'A'),task_file:null,task_files:[]},solo];
+ data.tasks.push({file:'shared.md',title:'shared',project:'p',status:'done',mtime:0});
+ render();assert.match($('#list').textContent,/A · 2 tasks/);
+ const other=$('#list').children.find(x=>x.textContent.includes('Other jobs'));
+ assert(other);assert.doesNotMatch(other.textContent,/sole-member/);
+ $('#hideold').checked=true;render();assert.match($('#list').textContent,/shared/);
+ sel={project:'p',task:'shared.md'};const shared=loadDetail(true);
+ answer('/api/task?project=p&name=shared.md&branch=A',{...task('A'),file:'shared.md'});await shared;
+ assert.match($('#detail').textContent,/codex\/sole-member/);
+})().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
+"""
+        result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
         self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"

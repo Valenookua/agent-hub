@@ -889,6 +889,24 @@ class ServerTest(unittest.TestCase):
         head = lambda w: subprocess.run(["git", "-C", str(w), "symbolic-ref", "--short", "HEAD"], capture_output=True,
                                         text=True, env=self.h.git_env).stdout.strip()
         self.assertEqual((head(wa), head(wb)), ("feat/a-b", "feat/a/b"))
+        # without --branch a job records the checkout at its first start and keeps it: a reply after the checkout
+        # changed stays on the first branch (one branch per job)
+        c = self.h.delegate("explorer", "codex", "m", "t")
+        self.h.wait(c)
+        first = head(self.h.repo)
+        subprocess.run(["git", "-C", str(self.h.repo), "checkout", "-qb", "feat/later"], check=True, env=self.h.git_env)
+        self.h.agent("reply", c, "more")
+        self.h.wait(c)
+        self.assertEqual((self.h.job(c)["turn"], self.h.job(c)["checkout_branch"], head(self.h.repo)), (2, first, "feat/later"))
+        self.assertTrue(first)
+        # A pre-recording job still has its earlier run but no saved checkout. Its reply must not invent one.
+        legacy = self.h.job(c)
+        legacy.pop("checkout_branch")
+        (self.h.job_dir(c) / "job.json").write_text(json.dumps(legacy))
+        self.h.agent("reply", c, "continue the legacy job")
+        self.h.wait(c)
+        self.assertEqual(self.h.job(c)["turn"], 3)
+        self.assertNotIn("checkout_branch", self.h.job(c))
 
     def test_missing_harness_cli_fails_the_job_not_the_server(self):
         self.h.register()

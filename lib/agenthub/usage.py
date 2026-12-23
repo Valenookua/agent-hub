@@ -168,15 +168,26 @@ def job_runs(d, job, status):
     return runs
 
 
+def _load(project):
+    return {f.parent.name: job for f in sorted((JOBS / project).glob("*/job.json"))
+            if (job := load_job(f.parent)) is not None}
+
+
+def task_groups(project):
+    """{task file: [(dir, job)]} for every task file of the project, with task_jobs' membership (a job naming two
+    task files is in both); loaded once, before any period or branch filter."""
+    jobs, pdir = _load(project), JOBS / project
+    return {f.name: [(pdir / i, jobs[i]) for i in _members(project, jobs, None, f.name)]
+            for f in sorted((LOGS / project / "tasks").glob("*.md")) if TASK_NAME.match(f.name)}
+
+
 def task_jobs(project, root=None, task=None):
     """Jobs of one task: the root job (or every job naming the task file) and all their descendants."""
-    pdir = JOBS / project
-    jobs = {}
-    for f in sorted(pdir.glob("*/job.json")):
-        try:
-            jobs[f.parent.name] = json.loads(f.read_text())
-        except ValueError:
-            pass
+    jobs = _load(project)
+    return [(JOBS / project / i, jobs[i]) for i in _members(project, jobs, root, task)]
+
+
+def _members(project, jobs, root, task):
     tasks_dir = LOGS / project / "tasks"
     if root:
         seeds = {root} & set(jobs)
@@ -189,7 +200,7 @@ def task_jobs(project, root=None, task=None):
         for i, j in jobs.items():
             if i not in keep and j.get("parent") in keep:
                 keep.add(i); grew = True
-    return [(pdir / i, jobs[i]) for i in sorted(keep)]
+    return sorted(keep)
 
 
 HARNESS_PROVIDER = {"codex": "openai", "agy": "google", "claude-code": "anthropic"}
@@ -314,9 +325,11 @@ def summarize(pairs):
                 add_part(by_m.setdefault(key, model_row(key)), p)
                 rk = (role_label(job), model_label(key))  # the same role.slot label as agent stats
                 b = by_role.setdefault(rk, {"role": rk[0], "model": rk[1], "runs": 0, "seconds": 0,
-                                            "tokens": 0, "running": False})
+                                            "tokens": 0, "billed_usd": 0.0, "plan_usd": 0.0, "running": False})
                 b["runs"] += 1; b["seconds"] += p["seconds"]
                 b["tokens"] += sum(p[k] for k in TOKENS)
+                cost = "billed_usd" if key[0] in METERED else "plan_usd"  # as add_part splits it per model
+                b[cost] = round(b[cost] + (p.get("cost_usd") or 0), 4)
                 b["running"] |= r.get("status") == "running"
             if r.get("started"):
                 t0 = min(t0 or r["started"], r["started"])

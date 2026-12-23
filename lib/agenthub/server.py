@@ -33,6 +33,7 @@ def start_job(d, job, cfg):
     """Start turn 1 of a job, or the next turn when a reply is pending."""
     pending = d / "pending_reply.json"
     request = None  # (history file, text) of a reply turn: written once the turn really starts
+    record_checkout = not job.get("branch") and not has_started(job)
     try:
         if pending.exists() and job.get("not_started") and not job.get("session"):
             msg = json.loads(read(pending))  # blocked by the server before any harness ran: start it now
@@ -59,8 +60,8 @@ def start_job(d, job, cfg):
         before = None if ROLES[job["role"]][1] else git_state(workdir)
         why = identity_problem(workdir, cfg) if ROLES[job["role"]][1] else None
         head = (git(workdir, "rev-parse", "HEAD").stdout.strip() or None) if ROLES[job["role"]][1] else None
-        checkout = None if job.get("branch") else (git(workdir, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
-                                                   or None)
+        if record_checkout:
+            checkout = git(workdir, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or None
         why = why or validate(job, d)[1]  # last check, after the git work: settings and local.json as they are now
         if why:  # before any harness runs, so no tokens are spent
             job["workdir"] = str(workdir)
@@ -79,7 +80,7 @@ def start_job(d, job, cfg):
                git_before=list(before) if before else None, head_before=head)
     if job.get("head_before") and not job.get("head_first"):
         job["head_first"] = job["head_before"]  # where this job's commits start, over all its turns
-    if not job.get("branch"):  # no --branch: the job works on whatever is checked out; record it for the UI
+    if record_checkout:  # later starts, including legacy replies, preserve the original branch evidence
         job["checkout_branch"] = checkout
     save_job(d, job)
     (d / "result.md").unlink(missing_ok=True)
@@ -267,8 +268,6 @@ def reap(r, forced=None):
     record_run(job, d)
     if job.get("head_before"):
         job["head_after"] = git(r["workdir"], "rev-parse", "HEAD").stdout.strip() or None
-    if not job.get("branch") and "checkout_branch" not in job:  # jobs started before the server recorded it
-        job["checkout_branch"] = git(r["workdir"], "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or None
     res = read(d / "result.md")
     changed = (r["before"] is not None and state_changed(r["before"], git_state(r["workdir"]))
                and job.get("role") != "orchestrator"  # its child jobs change the repo, by design
