@@ -77,10 +77,12 @@ label.f{font-size:12px;color:var(--mut)}
 .term .mdl a,.term .mdl .lnk{color:#79c0ff}.term .mdl ul,.term .mdl ol{margin:4px 0;padding-left:20px}
 .dot{width:8px;height:8px;border-radius:50%;background:#3fb950;display:inline-block}.dot.off{background:var(--mut)}
 .turn{font-size:12px;color:var(--mut);margin:14px 0 4px;font-weight:600}
+.tagdd{position:relative;font-size:12px}.tagdd>summary{list-style:none;cursor:pointer;padding:3px 8px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;white-space:nowrap}.tagdd>summary::-webkit-details-marker{display:none}.tagdd.on>summary{border-color:var(--run);color:var(--run)}
+.tagbox{position:absolute;z-index:20;top:calc(100% + 4px);left:0;min-width:170px;max-height:280px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 0;box-shadow:0 4px 14px #0003}.tagbox label{display:flex;gap:6px;align-items:center;padding:2px 10px;cursor:pointer;white-space:nowrap}.tagbox label:hover{background:var(--sel)}.tagbox .m{padding:3px 10px}.tagbox .clr{cursor:pointer;border-top:1px solid var(--line)}#tools .tagbox input{flex:none;min-width:0;padding:0}
 </style></head><body>
 <header><h1>agent-hub</h1><span class="mut" id="srv"></span><span id="quota"></span><span class="sp"></span>
 <button id="notify" title="browser notifications: a task finished or needs attention">🔔 notify</button><button id="statsbtn">stats</button><button id="collall">collapse all</button><button id="expall">expand all</button>&nbsp;<label class="f"><input type="checkbox" id="raw"> raw text</label>&nbsp;&nbsp;<label class="f"><input type="checkbox" id="hideold"> only last 24 h</label></header>
-<main><div id="left"><div id="tools"><input id="q" placeholder="search tasks and jobs…"><select id="fproj"><option value="">all projects</option></select><select id="fstatus"><option value="">any status</option><option value="active">running / queued</option><option value="failed">failed / blocked</option><option value="done">done</option></select><select id="frole"><option value="">any role</option></select></div><div id="list"></div></div><div id="detail"><div class="empty">Select a job</div></div></main>
+<main><div id="left"><div id="tools"><input id="q" placeholder="search tasks and jobs…"><select id="fproj"><option value="">all projects</option></select><details id="ftags" class="tagdd" title="projects with any of the chosen tags"><summary id="ftagsum">any tag</summary><div id="ftagbox" class="tagbox"></div></details><select id="fstatus"><option value="">any status</option><option value="active">running / queued</option><option value="failed">failed / blocked</option><option value="done">done</option></select><select id="frole"><option value="">any role</option></select></div><div id="list"></div></div><div id="detail"><div class="empty">Select a job</div></div></main>
 <script>
 // minimal Markdown renderer: escapes HTML first, links only http(s)
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
@@ -234,18 +236,30 @@ function taskRow(t,jobsOfTask){const key='t:'+t.project+'/'+t.file,r=el('div','t
 function taskBranches(list){return [...new Set(list.map(x=>x.branch).filter(Boolean))]}
 // ---- filters, attention, pipeline progress, findings, notifications
 const FINAL=['done','blocked','failed','timeout','cancelled','rejected','interrupted'];
-const F=Object.assign({q:'',proj:'',status:'',role:''},JSON.parse(localStorage.getItem('agenthub.filters')||'{}'));
+// tags: projects with any of them, as `agent project list --tag a --tag b`
+const F=Object.assign({q:'',proj:'',status:'',role:'',tags:[]},JSON.parse(localStorage.getItem('agenthub.filters')||'{}'));
+if(!Array.isArray(F.tags))F.tags=[];
 function saveF(){localStorage.setItem('agenthub.filters',JSON.stringify(F))}
+function tagMatch(p,tags){return !tags.length||!!p&&(p.tags||[]).some(t=>tags.includes(t))}
+function projOk(n){return tagMatch(data.projects.find(p=>p.name===n),F.tags)}
 function filtersOn(){return !!(F.q||F.status||F.role)}
 function words(h){return F.q.split(/\s+/).filter(Boolean).every(w=>h.includes(w))}
-function jobMatch(j){if(F.proj&&j.project!==F.proj)return false;
+function jobMatch(j){if(F.proj&&j.project!==F.proj)return false;if(!projOk(j.project))return false;
  if(F.status==='active'&&!['running','queued'].includes(j.status))return false;
  if(F.status==='failed'&&!FAILISH.includes(j.status))return false;
  if(F.status==='done'&&j.status!=='done')return false;
  if(F.role&&j.role!==F.role)return false;
  return !F.q||words([j.id,j.role,j.slot,j.task,j.first,j.harness,j.model,j.branch,j.task_file,j.status_line].join(' ').toLowerCase())}
-function taskMatch(t){if(F.proj&&t.project!==F.proj)return false;if(F.status||F.role||!F.q)return false;
+function taskMatch(t){if(F.proj&&t.project!==F.proj)return false;if(F.status||F.role||!F.q||!projOk(t.project))return false;
  return words([t.title,t.file,t.pipeline,t.status].join(' ').toLowerCase())}
+function fillTags(){const all=[...new Set([...data.projects.flatMap(p=>p.tags||[]),...F.tags])].sort(),box=$('#ftagbox'),want=all.join('|');
+ if(box.dataset.v!==want){box.textContent='';box.dataset.v=want;
+  if(!all.length)box.append(el('div','m','no tags yet: agent project set <name> --tags …'));
+  for(const t of all){const l=el('label',''),c=el('input');c.type='checkbox';c.value=t;
+   c.onchange=()=>{F.tags=c.checked?[...new Set([...F.tags,t])]:F.tags.filter(x=>x!==t);saveF();render()};l.append(c,' '+t);box.append(l)}
+  if(all.length){const x=el('div','m clr','clear');x.onclick=()=>{F.tags=[];saveF();render()};box.append(x)}}
+ for(const c of box.querySelectorAll('input'))c.checked=F.tags.includes(c.value);
+ $('#ftagsum').textContent=F.tags.length?'tags: '+F.tags.join(', '):'any tag';$('#ftags').classList.toggle('on',!!F.tags.length)}
 function fillSel(id,vals){const s=$(id),first=s.options[0].outerHTML,want=vals.join('|');if(s.dataset.v===want)return;
  s.innerHTML=first;for(const v of vals){const o=el('option','',v);o.value=v;s.append(o)}s.dataset.v=want}
 const KIND={decision:'decision needed',design:'design decision',held:'held by server',failed:'failed',blocked:'blocked',accept:'to accept'};
@@ -264,7 +278,7 @@ function attention(d,all){const out=[],byId=Object.fromEntries(d.jobs.map(j=>[j.
   const roots=d.jobs.filter(j=>j.project===t.project&&j.role==='orchestrator'&&j.task_file===t.file).sort((a,b)=>a.id<b.id?-1:1),last=roots[roots.length-1];
   if(last&&last.status==='done')out.push({key:['accept',t.project,t.file,last.id].join(':'),kind:'accept',project:t.project,task:t,title:t.title,
    text:'finished — not accepted by the project-owner yet (Status: '+(t.status||'—')+')',when:last.created})}
- return all?out:out.filter(a=>!DISMISSED.has(a.key)&&(!F.proj||a.project===F.proj))}
+ return all?out:out.filter(a=>!DISMISSED.has(a.key)&&(!F.proj||a.project===F.proj)&&projOk(a.project))}
 function attnBox(items){const b=el('div','attn'),open=!COLL.has('attn');const h=el('div','ah',(open?'▾ ':'▸ ')+'Needs attention ('+items.length+')');
  h.onclick=()=>toggle('attn');b.append(h);if(!open)return b;
  for(const a of [...items].sort((x,y)=>(x.when||'')<(y.when||'')?1:-1)){const r=el('div','ai');r.append(el('span','ak k-'+a.kind,KIND[a.kind]));
@@ -323,7 +337,7 @@ function favicon(){if(!favSvg||!data)return;const n=attention(data).length,run=d
  $('#fav').href='data:image/svg+xml,'+encodeURIComponent(favSvg.replace('</svg>',dot+'</svg>'))}
 function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
  $('#srv').textContent=data.server?'server running, pid '+data.server:'server stopped';quotaBar(data.quota||{});
- fillSel('#fproj',[...new Set([...data.projects.map(p=>p.name),...data.jobs.map(j=>j.project)])]);fillSel('#frole',[...ORDER,'tracker']);
+ fillSel('#fproj',[...new Set([...data.projects.map(p=>p.name),...data.jobs.map(j=>j.project)])]);fillSel('#frole',[...ORDER,'tracker']);fillTags();
  $('#q').value!==F.q&&document.activeElement!==$('#q')&&($('#q').value=F.q);$('#fproj').value=F.proj;$('#fstatus').value=F.status;$('#frole').value=F.role;
  const att=attention(data);if(att.length)L.append(attnBox(att));
  if(filtersOn()){const js=data.jobs.filter(jobMatch),ts=(data.tasks||[]).filter(taskMatch);L.append(el('div','proj',ts.length+' tasks · '+js.length+' jobs match'));
@@ -331,11 +345,11 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   for(const j of js.slice(0,300))L.append(jobRow(j,data.jobs));return}
  const cut=Date.now()-864e5,old=$('#hideold').checked;
  const names=[...new Set([...data.projects.map(p=>p.name),...data.jobs.map(j=>j.project)])];
- for(const n of names){if(F.proj&&n!==F.proj)continue;let jobs=data.jobs.filter(j=>j.project===n);if(old)jobs=jobs.filter(j=>new Date(j.created).getTime()>cut);
+ for(const n of names){if(F.proj&&n!==F.proj)continue;if(!projOk(n))continue;let jobs=data.jobs.filter(j=>j.project===n);if(old)jobs=jobs.filter(j=>new Date(j.created).getTime()>cut);
   const tasks=(data.tasks||[]).filter(t=>t.project===n&&(!old||t.mtime*1000>cut||jobs.some(j=>j.task_file===t.file)));
   if(!jobs.length&&!tasks.length&&!data.projects.some(p=>p.name===n))continue;const p=data.projects.find(p=>p.name===n);
   const h=el('div','proj');const nm=el('span','pname',n);nm.title=n;h.append(caret('p:'+n,1),nm);
-  if(p&&p.work)h.append(el('span','ptag work','work'));if(p&&p.paused)h.append(el('span','ptag paused','paused'));if(!p)h.append(el('span','ptag','not registered'));
+  for(const t of (p&&p.tags)||[])h.append(el('span','ptag'+(t==='work'?' work':''),t));if(p&&p.paused)h.append(el('span','ptag paused','paused'));if(!p)h.append(el('span','ptag','not registered'));
   const run=jobs.filter(j=>j.status==='running').length,q=jobs.filter(j=>j.status==='queued').length,pm=el('span','pmeta');
   for(const [v,k,c] of [[tasks.length,'tasks'],[jobs.length,'jobs'],[run,'running',run?'on':''],[q,'queued',q?'on':''],[p?p.parallel:'–','parallel']]){const s=el('span','pm'+(c?' '+c:''));s.append(el('b','',String(v)),document.createTextNode(' '+k));pm.append(s)}
   h.append(el('span','pbreak'),pm);h.onclick=()=>toggle('p:'+n);L.append(h);
@@ -462,5 +476,5 @@ async function loadStats(){localStorage.setItem('agenthub.statsf',JSON.stringify
  const ds=el('select');for(const [v,n] of [['','all time'],['1','last 24 h'],['7','last 7 days'],['30','last 30 days']])ds.append(new Option(n,v));ds.value=SF.days;
  ps.onchange=()=>{SF.project=ps.value;loadStats()};ds.onchange=()=>{SF.days=ds.value;loadStats()};
  bar.append(el('b','','Stats'),ps,ds);D.append(bar,...(t.models&&t.models.length?[modelTable(t.models,'mods:stats','all roles · '+SPLIT)]:[]),view(t.md))}
-$('#statsbtn').onclick=()=>{liveClose();sel=null;lastDraw='';loadStats()};$('#hideold').onchange=render;$('#collall').onclick=()=>setAll(true);$('#expall').onclick=()=>setAll(false);$('#raw').onchange=loadDetail;loadList();let ticking=false;setInterval(async()=>{if(ticking||document.hidden&&!notifyOn)return;ticking=true;try{await loadList();if(sel&&!document.hidden)await loadDetail()}finally{ticking=false}},3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadList();if(sel)loadDetail()}});
+$('#statsbtn').onclick=()=>{liveClose();sel=null;lastDraw='';loadStats()};document.addEventListener('click',ev=>{const d=$('#ftags');if(d.open&&!d.contains(ev.target))d.open=false});$('#hideold').onchange=render;$('#collall').onclick=()=>setAll(true);$('#expall').onclick=()=>setAll(false);$('#raw').onchange=loadDetail;loadList();let ticking=false;setInterval(async()=>{if(ticking||document.hidden&&!notifyOn)return;ticking=true;try{await loadList();if(sel&&!document.hidden)await loadDetail()}finally{ticking=false}},3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadList();if(sel)loadDetail()}});
 </script></body></html>

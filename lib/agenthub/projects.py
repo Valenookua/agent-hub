@@ -1,4 +1,6 @@
 """Registered projects, work-repo and Claude rules, git identity and signing."""
+import copy
+import fcntl
 import json
 from pathlib import Path
 
@@ -14,16 +16,66 @@ def job_timeout(cfg, job):
     return base * 60
 
 
-def is_work_repo(repo):
-    """True for work repositories (by path or remote); claude-code is never allowed there."""
-    if any(inside(repo, p) for p in WORK_PATHS):
+def is_work_repo(repo, unknown=False, pol=None):
+    """True for work repositories (by path or remote, local.json); they always carry the tag work. `unknown` is the
+    answer when it cannot be known (local.json unusable, remotes that cannot be read): a policy check passes None
+    and refuses. `pol`: the work_policy() snapshot the caller already read."""
+    pol = pol or work_policy()
+    if pol["problem"]:
+        return unknown
+    if any(inside(repo, p) for p in pol["paths"]):
         return True
-    return bool(WORK_REMOTE.search(git(repo, "remote", "-v").stdout))
+    if not pol["orgs"]:
+        return False
+    r = git(repo, "remote", "-v")
+    if r.returncode != 0:
+        return unknown
+    return bool(pol["remote"].search(r.stdout))
+
+
+def stored_tags(cfg):
+    """Tags in a project's settings file, lowercased. The old `"work": true` reads as the tag work (no migration
+    step). Hand edits are read leniently: a string is comma-separated tags, any other non-list is no tags."""
+    raw = cfg.get("tags") or []
+    raw = raw.split(",") if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    tags = {t.strip().lower() for t in raw if isinstance(t, str) and t.strip()}
+    return tags | {"work"} if cfg.get("work") else tags
+
+
+def project_tags(cfg, pol=None):
+    """A project's tags as they apply: the stored ones, plus work for a repository local.json names as work."""
+    tags = stored_tags(cfg)
+    if "work" not in tags and is_work_repo(cfg["repo"], pol=pol):
+        tags.add("work")
+    return sorted(tags)
+
+
+def tag_refusal(harness, cfg):
+    """Why a tag policy (local.json) forbids this harness in this project, or None; one read of the policy per check.
+    Fails closed: without a usable local.json every harness is refused everywhere, and so is a harness the tag work
+    bans when the repository's remotes cannot be read."""
+    pol = work_policy()
+    if pol["problem"]:
+        return pol["problem"]
+    banning = sorted(t for t, p in pol["tags"].items() if harness in p["forbidden_harnesses"])
+    if not banning:
+        return None
+    tags = stored_tags(cfg)
+    hit = next((t for t in banning if t in tags), None)
+    if hit is None and "work" in banning:
+        match = is_work_repo(cfg["repo"], None, pol)
+        if match is None:
+            return (f"{harness} is refused: the remotes of {cfg['repo']} cannot be read to check the work "
+                    "organisations in local.json")
+        hit = "work" if match else None
+    if hit == "work":
+        return f"{harness} may not work in work repositories (tag work: forbidden_harnesses in local.json)"
+    return f"{harness} may not work in projects tagged {hit} (tag_policies in local.json)" if hit else None
 
 
 def role_refusal(role, cfg, parent):
     if role == "tracker":
-        if not cfg.get("work"):
+        if "work" not in project_tags(cfg):
             return "the tracker role (Jira) is for work projects only"
         if parent:
             return "the tracker role is started by the project-owner only, not by another job"
@@ -31,10 +83,12 @@ def role_refusal(role, cfg, parent):
 
 
 def harness_refusal(harness, cfg, role):
-    """Why the server will not run this harness here: forbidden in work repositories (local.json), or
-    claude-code in a role it cannot play (CLAUDE_ROLES; an orchestrator needs a job-file sandbox it lacks)."""
-    if harness in WORK_FORBIDDEN and (cfg.get("work") or is_work_repo(cfg["repo"])):
-        return f"{harness} may not work in work repositories (forbidden_harnesses in local.json)"
+    """Why the server will not run this harness here: forbidden by one of the project's tags (local.json
+    tag_policies; work repositories always carry the tag work), or claude-code in a role it cannot play
+    (CLAUDE_ROLES; an orchestrator needs a job-file sandbox it lacks)."""
+    why = tag_refusal(harness, cfg)
+    if why:
+        return why
     if role == "orchestrator" and harness in ("agy", "opencode"):
         return (f"{harness} cannot run an orchestrator: it must write job files and logs outside the repository, "
                 "which only the codex sandbox allows")
@@ -60,8 +114,29 @@ def load_project(name):
 
 
 def save_project(cfg):
+    """Settings are written with tags: an old `work` flag becomes the tag work."""
+    if "work" in cfg:
+        cfg = {**{k: v for k, v in cfg.items() if k != "work"}, "tags": sorted(stored_tags(cfg))}
     PROJECTS.mkdir(parents=True, exist_ok=True)
     write_atomic(PROJECTS / f"{cfg['name']}.json", json.dumps(cfg, indent=2) + "\n")
+
+
+def update_project(name, change):
+    """The one way commands change a project's settings (add, set, tags, pause, resume, remove): read, change and
+    atomic write all run under an exclusive lock on <name>.lock next to the settings, so a command never saves a
+    stale copy over another one's change (that would drop a tag and the ban it carries). change(copy of the settings,
+    None if not registered) returns the settings to save, or None to remove them; unchanged ones are not written.
+    → (settings before, settings after)."""
+    PROJECTS.mkdir(parents=True, exist_ok=True)
+    with open(PROJECTS / f"{name}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file is closed, also on an error or exit
+        old = load_project(name)
+        new = change(copy.deepcopy(old))
+        if new is None:
+            (PROJECTS / f"{name}.json").unlink(missing_ok=True)
+        elif new != old:
+            save_project(new)
+        return old, new
 
 
 def all_projects():

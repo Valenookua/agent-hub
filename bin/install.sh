@@ -76,13 +76,16 @@ try:
 except (OSError, ValueError):
     local = {}
 work = local.get("work") or {}
+# the tag work's policy: tag_policies.work, or (as before) work.forbidden_harnesses; both add up, as in the server
+forbidden = list(dict.fromkeys([*work.get("forbidden_harnesses", []),
+                                *((local.get("tag_policies") or {}).get("work") or {}).get("forbidden_harnesses", [])]))
 parts = [("GitHub orgs " + ", ".join(f"`{o}`" for o in work.get("github_orgs", []))) if work.get("github_orgs") else "",
          ("anything under " + ", ".join(f"`{p}`" for p in work.get("paths", []))) if work.get("paths") else ""]
 home = str(Path.home())
 values = {"{{REPO}}": str(repo).replace(home, "~", 1),
           "{{OPENCODE}}": (lambda o: (o.get("label") or o.get("default_provider") or "no default provider")
                            + (", metered" if o.get("metered") else ""))(local.get("opencode") or {}),
-          "{{WORK_FORBIDDEN}}": ", ".join(f"`{h}`" for h in work.get("forbidden_harnesses", [])) or "none",
+          "{{WORK_FORBIDDEN}}": ", ".join(f"`{h}`" for h in forbidden) or "none",
           "{{WORK_REPOS}}": ", ".join(x for x in parts if x) or "none configured on this machine: `work` in `~/agent-hub/local.json`"}
 manifest = dst / ".built"
 before = set(manifest.read_text().split("\n")) - {""} if manifest.exists() else set()
@@ -153,7 +156,7 @@ echo "== Global instructions =="
 for t in "${INSTRUCTION_TARGETS[@]}"; do link "$SRC/AGENTS.md" "$t"; done
 
 echo "== Routing table (models.md from routing.json) =="
-if table=$("$REPO/bin/agent" routing --markdown 2>&1); then
+if table=$("$REPO/bin/agent" routing --markdown); then  # stderr (a local.json warning) stays out of models.md
   TABLE="$table" python3 - "$REPO/config/models.md" <<'PY'
 import os, re, sys
 p = sys.argv[1]; s = open(p).read()
@@ -164,12 +167,12 @@ else:
     print("ok      models.md")
 PY
 else
-  echo "routing.json problem: $table"
+  echo "routing.json problem (see above)"
 fi
 build  # models.md may have changed
 # work-only skills are not given to Claude Code when it is forbidden in work repositories (local.json)
 CLAUDE_EXCLUDED_SKILLS=""
-if HUB="$HUB" python3 -c 'import json,os,sys; d=json.load(open(os.environ["HUB"]+"/local.json")); sys.exit(0 if "claude-code" in (d.get("work") or {}).get("forbidden_harnesses", []) else 1)' 2>/dev/null; then
+if HUB="$HUB" python3 -c 'import json,os,sys; d=json.load(open(os.environ["HUB"]+"/local.json")); sys.exit(0 if "claude-code" in (d.get("work") or {}).get("forbidden_harnesses", []) + ((d.get("tag_policies") or {}).get("work") or {}).get("forbidden_harnesses", []) else 1)' 2>/dev/null; then
   CLAUDE_EXCLUDED_SKILLS="tracker"
 fi
 echo "== Skills =="

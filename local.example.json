@@ -9,9 +9,12 @@
     "metered": true
   },
   "work": {
-    "_doc": "Work repositories: matched by the GitHub organisation of a remote, or by path. forbidden_harnesses never run there (an employer's rule, a licence, a data policy); the server refuses them and routing takes the next candidate.",
+    "_doc": "Work repositories: matched by the GitHub organisation of a remote, or by path. They always carry the project tag work, which `agent project set` cannot remove. A forbidden_harnesses list here still works: it is read as tag_policies.work.",
     "github_orgs": ["example-corp"],
-    "paths": ["~/work-projects"],
-    "forbidden_harnesses": ["claude-code"]
+    "paths": ["~/work-projects"]
+  },
+  "tag_policies": {
+    "_doc": "Policies per project tag (agent project set <name> --tags …). forbidden_harnesses never run in a project with that tag (an employer's rule, a licence, a data policy); the server refuses them and routing takes the next candidate. Every tag of a project adds its own bans.",
+    "work": {"forbidden_harnesses": ["claude-code"]}
   }
 }

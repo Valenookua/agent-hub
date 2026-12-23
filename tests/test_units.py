@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,8 @@ from unittest.mock import patch
 
 TMP = Path(tempfile.mkdtemp(prefix="agent-hub-units-")).resolve()
 os.environ["AGENT_HUB"] = str(TMP / "hub")
+(TMP / "hub").mkdir()
+(TMP / "hub" / "local.json").write_text("{}")  # no work repositories (without the file nothing may start)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 from agenthub import cli, config, jobs, live, pipeline, projects, quota, routing, server, stats, usage, web  # noqa: E402
@@ -132,6 +135,118 @@ class Units(unittest.TestCase):
         (d / "status").write_text(status)
         return d
 
+    def test_the_policy_is_read_live_and_fails_closed_without_local_json(self):
+        """The long-running server sees local.json as it is now: gone or broken refuses everything, and a file
+        written back (with other policies) applies at the next check, not at the next restart."""
+        local, cfg = config.LOCAL_FILE, {"name": "u", "repo": str(TMP), "tags": ["work"]}
+        try:
+            self.assertIsNone(projects.harness_refusal("claude-code", cfg, "explorer"))  # "{}": no policy
+            local.write_text(json.dumps({"tag_policies": {"work": {"forbidden_harnesses": ["claude-code"]}}}))
+            self.assertIn("may not work in work repositories", projects.harness_refusal("claude-code", cfg, "explorer"))
+            self.assertIsNone(projects.harness_refusal("codex", cfg, "explorer"))
+            for broken in (None, "{not json", json.dumps({"tag_policies": {"work": {"forbidden": []}}})):
+                local.unlink() if broken is None else local.write_text(broken)
+                for h in ("codex", "claude-code"):
+                    for c in (cfg, {**cfg, "tags": []}):  # work or not, nothing may start
+                        self.assertIn(config.LOCAL_UNUSABLE, projects.harness_refusal(h, c, "explorer"))
+                self.assertIsNone(projects.is_work_repo(TMP, unknown=None))  # cannot be recognised
+                self.assertFalse(projects.is_work_repo(TMP))
+            local.write_text(json.dumps({"work": {"paths": [str(TMP)], "forbidden_harnesses": ["agy"]}}))
+            self.assertIn("may not work in work repositories",  # a work path from the new file, no tag needed
+                          projects.harness_refusal("agy", {**cfg, "tags": []}, "explorer"))
+            self.assertIsNone(projects.harness_refusal("claude-code", cfg, "explorer"))
+            self.assertEqual(projects.stored_tags({"tags": "work, B"}), {"work", "b"})  # hand edits, read leniently
+            self.assertEqual(projects.stored_tags({"tags": {"work": 1}, "work": True}), {"work"})
+        finally:
+            local.unlink(missing_ok=True)
+            local.write_text("{}")
+        self.assertIsNone(projects.harness_refusal("agy", cfg, "explorer"))
+
+    def test_project_changes_never_save_over_each_other(self):
+        """The reproduced race: `project resume` read the settings, `project set --add-tag client` saved, and resume
+        saved its stale copy over it, dropping the tag and its ban. Every change holds the project's lock for its whole
+        read, change and write: the second writer waits, then reads the first one's tag."""
+        repo = TMP / "racerepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "race", "repo": str(repo), "paused": True,
+                               "tags": []})
+        agent = Path(__file__).resolve().parents[1] / "bin" / "agent"
+        resume = None
+        probe = """\
+import fcntl
+import runpy
+import sys
+
+flock = fcntl.flock
+
+def check_contention(fd, operation):
+    try:
+        flock(fd, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("resume lock is held", flush=True)
+        flock(fd, operation)
+    else:
+        raise AssertionError("resume acquired the lock before the tag writer released it")
+
+fcntl.flock = check_contention
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+        def add_client(cfg):
+            nonlocal resume
+            resume = subprocess.Popen([sys.executable, "-c", probe, str(agent), "project", "resume", "race"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertTrue(select.select([resume.stdout], [], [], 10)[0], "resume did not reach the project lock")
+            self.assertEqual(resume.stdout.readline().strip(), "resume lock is held")
+            return {**cfg, "tags": ["client"]}
+
+        try:
+            projects.update_project("race", add_client)
+            out, err = resume.communicate(timeout=10)
+            self.assertEqual((resume.returncode, out.strip()), (0, "race resumed"), err)
+        finally:
+            if resume is not None:
+                if resume.poll() is None:
+                    resume.kill()
+                resume.communicate()
+        cfg = projects.load_project("race")
+        self.assertEqual((cfg["tags"], cfg["paused"]), (["client"], False))
+
+    def test_a_registration_or_tag_change_refuses_an_unknown_work_match(self):
+        """local.json breaks after main() checked it, or a repository's remotes cannot be read: `project add` and tag
+        changes refuse instead of saving a work repository without the tag work; other settings still change."""
+        local, keys = config.LOCAL_FILE, ("name", "parallel", "orchestrators", "timeout", "orchestrator_timeout",
+                                          "design_approval", "git_email", "git_name", "local_services",
+                                          "allow_signing", "signing", "tags", "add_tag", "remove_tag", "tag")
+
+        def project(action, target, **kw):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.cmd_project(argparse.Namespace(**{**dict.fromkeys(keys), "action": action, "target": target,
+                                                      **kw}))
+
+        def refused(action, target, **kw):
+            with self.assertRaises(SystemExit) as e:
+                project(action, target, **kw)
+            return str(e.exception.code)
+        gone = TMP / "gone-repo"  # moved or unmounted: its remotes cannot be read
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "gone", "repo": str(gone), "tags": ["work"]})
+        new = TMP / "newrepo"
+        subprocess.run(["git", "init", "-q", str(new)], check=True, capture_output=True,
+                       env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+        try:
+            local.write_text(json.dumps({"work": {"github_orgs": ["example-corp"]}}))
+            for kw in ({"remove_tag": ["work"]}, {"tags": ""}, {"add_tag": ["x"]}):
+                self.assertIn(f"refused: the remotes of {gone} cannot be read", refused("set", "gone", **kw))
+            local.write_text("{not json")
+            self.assertIn(f"refused: {config.LOCAL_UNUSABLE}", refused("add", str(new)))
+            self.assertIn(f"refused: {config.LOCAL_UNUSABLE}", refused("set", "gone", tags=""))
+            project("set", "gone", parallel=3)  # not a tag change: admin goes on
+        finally:
+            local.write_text("{}")
+        cfg = projects.load_project("gone")
+        self.assertEqual((cfg["tags"], cfg["parallel"], projects.load_project("newrepo")), (["work"], 3, None))
+
     def test_recovery_keeps_usage_and_finds_the_session(self):
         d = self._job_dir("rec", "j1", {"id": "j1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,
                                         "started": "2026-12-22T10:00:00", "project": "rec"}, "running")
@@ -161,6 +276,77 @@ class Units(unittest.TestCase):
             server.validate, server.start_job = old
         self.assertEqual(started, [])
         self.assertEqual((d / "status").read_text(), "cancelled")
+        # the same while a policy refuses it: the cancel wins, nothing is blocked or written
+        (d / "status").write_text("queued")
+
+        def forbidden(job, dd):
+            (dd / "status").write_text("cancelled")
+            return projects.load_project("cx"), "forbidden"
+        server.validate = forbidden
+        try:
+            server.schedule([], [None])
+        finally:
+            server.validate = old[0]
+        self.assertEqual(((d / "status").read_text(), (d / "result.md").exists(), jobs.load_job(d).get("not_started")),
+                         ("cancelled", False, None))
+
+    def _start(self, P, setup=None, **job):
+        """start_job on a queued job in a fresh repo, with a harness that cannot be found: a launch reaches Popen and
+        fails ("cannot run"). setup runs while the worktree is set up, after schedule() validated the job; bound: the
+        route schedule() picked, in memory only."""
+        bound = job.pop("bound", {})
+        repo = TMP / f"{P}-repo"
+        repo.mkdir()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        for a in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                                 "commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, env=env)
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo), "tags": ["work"]})
+        j = {"id": f"{P}-1", "project": P, "role": "explorer", "harness": "codex", "model": "m", "repo": str(repo),
+             "created": jobs.now().isoformat(timespec="seconds"), **job}
+        d = self._job_dir(P, j["id"], j, "queued")
+        if job.get("session"):
+            (d / "pending_reply.json").write_text(json.dumps({"message": "more", "inputs": [], "from": "po", "at": "x"}))
+
+        def workdir_for(_):
+            if setup:
+                setup()
+            return repo
+        with patch.object(server, "workdir_for", workdir_for), patch.object(server, "build_prompt", lambda *a: "p"), \
+                patch.object(server, "build_reply_prompt", lambda *a: "p"), \
+                patch.object(server, "harness_cmd", lambda *a, **k: [str(TMP / "no-such-harness")]):
+            self.assertIsNone(server.start_job(d, {**jobs.load_job(d), **bound}, projects.load_project(P)))
+        return d, jobs.load_job(d)
+
+    def test_a_start_is_checked_again_after_the_worktree_setup(self):
+        """A tag policy or local.json can change while the worktree is set up: start_job blocks the job right before
+        the launch, no harness runs, the pick and a pending reply stay for `agent reply`."""
+        local = config.LOCAL_FILE
+        ban = lambda h: lambda: local.write_text(json.dumps({"tag_policies": {"work": {"forbidden_harnesses": [h]}}}))
+        reply = {"session": "s1", "turn": 1, "started": "2026-12-23T10:00:00"}
+        bound = {"harness": "agy", "model": "g", "route": {"slot": "main", "tried": [], "bound": "agy/g"}}
+        cases = (("forced", ban("codex"), {}, "codex may not work in work repositories"),
+                 ("picked", ban("agy"), {"harness": "auto", "bound": bound}, "agy may not work in work repositories"),
+                 ("reply", local.unlink, reply, config.LOCAL_UNUSABLE))
+        for name, change, job, msg in cases:
+            with self.subTest(name):
+                try:
+                    d, j = self._start(f"late-{name}", change, **job)
+                finally:
+                    local.unlink(missing_ok=True)
+                    local.write_text("{}")
+                res = server.read(d / "result.md")
+                self.assertEqual(server.read(d / "status").strip(), "blocked", res)
+                self.assertIn(f"STATUS: blocked — {msg}", res)
+                self.assertNotIn("cannot run", res)  # never reached the launch
+                self.assertTrue(j["not_started"])
+                self.assertEqual((j.get("turn"), j.get("started")), (job.get("turn"), job.get("started")))
+                self.assertEqual((d / "pending_reply.json").exists(), name == "reply")
+                self.assertFalse((d / "history" / "turn-2-request.md").exists())
+                if name == "picked":  # the pick is kept: a reply runs on it once allowed
+                    self.assertEqual((j["harness"], j["route"]["bound"]), ("agy", "agy/g"))
+        d, j = self._start("late-none")  # nothing changed: it reaches the launch
+        self.assertIn("cannot run", server.read(d / "result.md"))
 
     def test_main_reviewer_avoids_a_second_reviewer_bound_first(self):
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
@@ -424,7 +610,7 @@ class Units(unittest.TestCase):
         from unittest import mock
         P, repo = "pu", TMP / "pu-repo"
         repo.mkdir()
-        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo)})
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": P, "repo": str(repo), "tags": ["client"]})
 
         def printed(fn, **a):
             out = io.StringIO()
@@ -441,6 +627,8 @@ class Units(unittest.TestCase):
             got = {u: self._http_get(H, u) for u in (f"/api/task?project={P}&name={tf.name}", f"/api/stats?project={P}",
                                                      "/api/jobs")}
         self.assertEqual([c for c, _, _ in got.values()], [200, 200, 200])  # old records render too
+        self.assertIn(("pu", ["client"], False),  # the tags the UI filters on
+                      [(p["name"], p["tags"], p["work"]) for p in json.loads(got["/api/jobs"][2])["projects"]])
         ui_task, ui_stats = (json.loads(got[u][2]) for u in list(got)[:2])
         pick = lambda ms: [(m["label"], m["runs"], m["seconds"], m["tokens"], m["cost_usd"], m["billed_usd"],
                             m["plan_usd"], sorted(m["ids"])) for m in ms]
@@ -466,12 +654,17 @@ class Units(unittest.TestCase):
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
+        js = "\n".join(re.findall(r"^function (?:dur|usd|cliSecs|cliTok|tagMatch)\([^\n]*(?:\n [^\n]*)*", ui, re.M))
         p = subprocess.run(["node", "-e", js + "\nconst d=JSON.parse(require('fs').readFileSync(0,'utf8'));let out;"
                             + expr + ";process.stdout.write(JSON.stringify(out))"],
                            input=json.dumps(data), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
+
+    def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
+        self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"
+                                         "tagMatch(undefined,['a']),tagMatch({tags:['c']},['a']),tagMatch({},['a'])]"),
+                         [True, True, False, False, False])  # unregistered projects have no tags
 
     def test_the_ui_prints_usage_numbers_as_the_cli_does(self):
         n = [0, 7, 999, 1000, 1499, 1500, 2500, 3500, 999499, 999500, 999999, 1000000, 1234567, 1235000, 9995000, 123456789]

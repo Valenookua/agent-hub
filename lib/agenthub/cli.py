@@ -10,7 +10,8 @@ Layout under ~/agent-hub:
 
 Commands:
   agent project add <repo> [--name N] [--parallel N] [--timeout MIN] [--orchestrators N]
-  agent project list | pause <name> | resume <name> | remove <name>
+  agent project list [--tag T] | pause <name> | resume <name> | remove <name>
+  agent project set <name> [--tags A,B] [--add-tag T] [--remove-tag T] [other settings]
   agent server install | uninstall | start | stop | status | run
   agent status                     server, projects, queues, running jobs
   agent delegate <role> ...        queue a job, print its id
@@ -65,51 +66,112 @@ def apply_settings(cfg, a):
     cfg.pop("allow_signing", None)
 
 
+def tag_args(values):
+    """Tags given as --tags / --add-tag / --remove-tag / --tag values: comma-separated, lowercased, validated."""
+    out = []
+    for v in values or []:
+        for t in v.split(","):
+            t = t.strip().lower()
+            if t and not TAG_RE.match(t):
+                sys.exit(f"invalid tag {t!r}: lowercase letters, digits, '.', '_' and '-', at most 40, "
+                         "starting with a letter or digit")
+            if t and t not in out:
+                out.append(t)
+    return out
+
+
+def apply_tags(cfg, a, matched, adding=False):
+    """--tags (replace; "" clears), --add-tag, --remove-tag. A repository local.json names as work (matched) gets the
+    tag work, and `project set` cannot drop it."""
+    tags = set(tag_args([a.tags])) if a.tags is not None else stored_tags(cfg)
+    tags = (tags | set(tag_args(a.add_tag))) - set(tag_args(a.remove_tag))
+    if matched and "work" not in tags:
+        if not adding and ("work" in tag_args(a.remove_tag) or a.tags is not None):
+            sys.exit(f"refused: {cfg['repo']} is a work repository by local.json (its GitHub organisation or path); "
+                     "the tag work cannot be removed")
+        tags.add("work")  # also for repositories local.json started to name after they were registered
+    cfg.pop("work", None)
+    cfg["tags"] = sorted(tags)
+
+
+def work_match(repo):
+    """Whether local.json names repo as work, read now for a registration or a tag change. Refuses when it cannot be
+    known (local.json unusable, remotes unreadable), so settings are never saved without the tag work by mistake."""
+    pol = work_policy()
+    if pol["problem"]:
+        sys.exit(f"refused: {pol['problem']}")
+    match = is_work_repo(repo, None, pol)
+    if match is None:
+        sys.exit(f"refused: the remotes of {repo} cannot be read to check the work organisations in local.json")
+    return match
+
+
 def cmd_project(a):
+    if a.tag and a.action != "list":
+        sys.exit("--tag filters `project list`; to change tags use --tags, --add-tag or --remove-tag")
     if a.action == "add":
         repo = git_root(a.target or ".")
         if not repo:
             sys.exit("not a git repository")
         name = slug(a.name or repo.name)
-        old = load_project(name)
+
+        def add(old):
+            if old:
+                return old  # registered already: nothing is written
+            cfg = {"name": name, "repo": str(repo), "tags": [], **PROJECT_DEFAULTS}
+            apply_settings(cfg, a)
+            apply_tags(cfg, a, work_match(repo), adding=True)
+            cfg["git_name"] = a.git_name or git(repo, "config", "user.name").stdout.strip() or None
+            return cfg
+        old, cfg = update_project(name, add)
         if old:
             if Path(old["repo"]).resolve() == repo.resolve():
                 print(f"already registered {name} → {repo}")
                 return
             sys.exit(f"project name {name} is taken by {old['repo']}; pass --name")
-        cfg = {"name": name, "repo": str(repo), "work": is_work_repo(repo), **PROJECT_DEFAULTS}
-        apply_settings(cfg, a)
-        cfg["git_name"] = a.git_name or git(repo, "config", "user.name").stdout.strip() or None
-        save_project(cfg)
+        pol = work_policy()["tags"]
+        bans = sorted({h for t in cfg["tags"] for h in pol.get(t, {}).get("forbidden_harnesses", [])})
+        notes = ([f"tags {', '.join(cfg['tags'])}"] if cfg["tags"] else []) + ([f"no {', '.join(bans)}"] if bans else [])
         print(f"registered {name} → {repo}" + (
-            f"  (work repo: no {', '.join(WORK_FORBIDDEN)})" if cfg["work"] and WORK_FORBIDDEN else
-            "  (work repo)" if cfg["work"] else ""))
+            f"  ({'work repo; ' if 'work' in cfg['tags'] else ''}{'; '.join(notes)})" if notes else ""))
         if not a.git_email:
             cur = git(repo, "config", "user.email").stdout.strip() or "(none)"
             print(f"no --git-email: implementers will be held until it is set. Current identity here: {cur}. "
                   f"Set it with `agent project set {name} --git-email <address> [--git-name <name>]`")
     elif a.action == "list":
+        want = set(tag_args(a.tag))  # projects with any of these tags
         for c in all_projects():
-            flag = (" (paused)" if c["paused"] else "") + (" (work)" if c.get("work") else "") + \
+            tags = project_tags(c)
+            if want and not want & set(tags):
+                continue
+            flag = (" (paused)" if c["paused"] else "") + f"  tags={','.join(tags) or 'none'}" + \
                    f"  git={c.get('git_email') or 'NOT SET'} signing={signing_mode(c)}"
             print(f"{c['name']}{flag}  {c['repo']}  parallel={c['parallel']} orchestrators={c['orchestrators']} "
                   f"timeout={c['timeout_min']}m orchestrator-timeout={c.get('orchestrator_timeout_min') or 3 * c['timeout_min']}m "
                   f"design-approval={c.get('design_approval') or 'auto'} local-services={'on' if c.get('local_services') else 'off'}")
     else:
-        cfg = load_project(a.target or "")
-        if not cfg:
+        name = a.target or ""
+        if not (PROJECTS / f"{name}.json").exists():  # no lock file for a name never registered
             sys.exit(f"no such project: {a.target}")
+        tagging = a.tags is not None or a.add_tag or a.remove_tag
+
+        def change(cfg):
+            if not cfg:
+                sys.exit(f"no such project: {a.target}")  # removed meanwhile
+            if a.action == "remove":
+                return None
+            if a.action == "set":
+                apply_settings(cfg, a)
+                apply_tags(cfg, a, work_match(cfg["repo"]) if tagging else is_work_repo(cfg["repo"]))
+            else:
+                cfg["paused"] = a.action == "pause"
+            return cfg
+        old, cfg = update_project(name, change)
         if a.action == "set":
-            apply_settings(cfg, a)
-            save_project(cfg)
             print(json.dumps(cfg, indent=2))
-            return
-        if a.action == "remove":
-            (PROJECTS / f"{cfg['name']}.json").unlink()
-            print(f"removed {cfg['name']} (jobs, logs and worktrees are kept)")
+        elif a.action == "remove":
+            print(f"removed {old['name']} (jobs, logs and worktrees are kept)")
         else:
-            cfg["paused"] = a.action == "pause"
-            save_project(cfg)
             print(f"{cfg['name']} {'paused' if cfg['paused'] else 'resumed'}")
 
 
@@ -233,6 +295,9 @@ def reply_locked(a, d):
         sys.exit(f"job is {st}; reply works on done, blocked, failed or timeout jobs")
     if not job.get("session") and not job.get("not_started"):
         sys.exit("this job has no saved agent session; delegate a new job instead")
+    why = validate(job, d)[1]  # the server checks again before it starts the turn
+    if why:
+        sys.exit(f"refused: {why}")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
     if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
         sys.exit(f"the previous turn's process {job['pid']} is still running (it holds the agent session); "
@@ -647,6 +712,11 @@ def main():
     s.add_argument("--signing", choices=["block", "agent", "later"],
                    help="commits when commit.gpgSign=true: block the job (default), let agents sign (cached passphrase), "
                         "or later: agents commit unsigned and the user runs `agent resign` before pushing")
+    s.add_argument("--tags", metavar="A,B", help="add/set: the project's tags, replacing the old ones ('' clears); "
+                   "local.json tag_policies attach harness bans to tags; work repositories always keep the tag work")
+    s.add_argument("--add-tag", action="append", metavar="TAG", help="add/set: add tags (repeat or comma-separate)")
+    s.add_argument("--remove-tag", action="append", metavar="TAG", help="set: remove tags (repeat or comma-separate)")
+    s.add_argument("--tag", action="append", metavar="TAG", help="list: only projects with any of these tags")
     s.set_defaults(fn=cmd_project)
     s = sub.add_parser("server")
     s.add_argument("action", choices=["install", "uninstall", "start", "stop", "restart", "reload", "status", "run"])
@@ -708,4 +778,10 @@ def main():
     s.add_argument("--preview", metavar="BRANCH", help="preview bin/ui.html from a local agent-hub branch")
     s.set_defaults(fn=cmd_ui)
     a = ap.parse_args()
+    problem = work_policy()["problem"]
+    if problem:  # nothing that starts work or classifies a project; reading, stopping and cancelling still work
+        if a.fn in (cmd_delegate, cmd_reply) or (a.fn is cmd_project and (
+                a.action == "add" or (a.action == "set" and (a.tags is not None or a.add_tag or a.remove_tag)))):
+            sys.exit(f"refused: {problem}")
+        print(f"warning: {problem}; jobs are blocked until it is fixed", file=sys.stderr)
     a.fn(a)
