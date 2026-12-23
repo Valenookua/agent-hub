@@ -81,6 +81,7 @@ def start_job(d, job, cfg):
         job["head_first"] = job["head_before"]  # where this job's commits start, over all its turns
     if not job.get("branch"):  # no --branch: the job works on whatever is checked out; record it for the UI
         job["checkout_branch"] = checkout
+    job["turn_branch"] = job.get("branch") or checkout  # stamped on this attempt's run record (run_record)
     save_job(d, job)
     (d / "result.md").unlink(missing_ok=True)
     (d / "stdout.log").unlink(missing_ok=True)  # a new file per turn: followers notice it by its inode
@@ -267,8 +268,6 @@ def reap(r, forced=None):
     record_run(job, d)
     if job.get("head_before"):
         job["head_after"] = git(r["workdir"], "rev-parse", "HEAD").stdout.strip() or None
-    if not job.get("branch") and "checkout_branch" not in job:  # jobs started before the server recorded it
-        job["checkout_branch"] = git(r["workdir"], "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or None
     res = read(d / "result.md")
     changed = (r["before"] is not None and state_changed(r["before"], git_state(r["workdir"]))
                and job.get("role") != "orchestrator"  # its child jobs change the repo, by design

@@ -19,6 +19,12 @@ def find_job(job_id):
     return None
 
 
+def attempt_key(x):
+    """Identity of one attempt, of a run record or of a job's current attempt: a fallback may restart in the same
+    second, on another harness and model."""
+    return x.get("turn"), x.get("started"), x.get("harness"), x.get("model")
+
+
 def job_summary(d):
     job = json.loads(read(d / "job.json", "{}"))
     status = read(d / "status").strip()

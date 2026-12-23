@@ -889,6 +889,11 @@ class ServerTest(unittest.TestCase):
         head = lambda w: subprocess.run(["git", "-C", str(w), "symbolic-ref", "--short", "HEAD"], capture_output=True,
                                         text=True, env=self.h.git_env).stdout.strip()
         self.assertEqual((head(wa), head(wb)), ("feat/a-b", "feat/a/b"))
+        # each run records the branch it started on: --branch, else what the repository had checked out
+        c = self.h.delegate("explorer", "codex", "m", "t")
+        self.h.wait(c)
+        self.assertEqual([self.h.job(i)["runs"][-1]["branch"] for i in (a, b, c)],
+                         ["feat/a-b", "feat/a/b", head(self.h.job(c)["workdir"])])
 
     def test_missing_harness_cli_fails_the_job_not_the_server(self):
         self.h.register()

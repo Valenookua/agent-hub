@@ -83,6 +83,22 @@ class Units(unittest.TestCase):
         self.assertEqual(len(usage.job_runs(self.d, job, "running")), 1)
         self.assertEqual(len(usage.job_runs(self.d, {**job, "runs": []}, "running")), 1)
 
+    def test_a_fallback_in_the_same_second_is_its_own_attempt_on_its_own_branch(self):
+        T = "2026-12-22T10:00:00"
+        job = {"id": "x", "role": "explorer", "turn": 1, "harness": "codex", "model": "m1", "started": T,
+               "turn_branch": "a", "route": {"bound": "codex/m1", "slot": "main"}}
+        self.assertTrue(server.fallback(self.d, job, "quota", "out of quota"))
+        self.assertEqual((job["runs"][0]["branch"], job["runs"][0]["status"]), ("a", "failed"))
+        job.update(turn=1, harness="agy", model="m2", started=T, turn_branch="b")  # start_job, same second
+        live = usage.job_runs(self.d, job, "running", usage=False)
+        self.assertEqual([(r["model"], r["status"], r["branch"]) for r in live],
+                         [("m1", "failed", "a"), ("m2", "running", "b")])
+        self.assertNotIn("input", live[1])  # usage=False: stdout is not parsed
+        job["runs"].append(usage.run_record(self.d, job, "done"))  # recorded while the status still says running
+        self.assertEqual(len(usage.job_runs(self.d, job, "running")), 2)
+        job.update(turn_branch=None)  # detached HEAD
+        self.assertIsNone(usage.run_record(self.d, job, "done")["branch"])
+
     def test_last_fallback_leaves_the_run_to_reap(self):
         job = {"id": "x", "role": "explorer", "turn": 1, "harness": "codex", "model": "m", "started": None,
                "route": {"bound": "codex/m", "tried": ["a", "b", "c", "d"]}}

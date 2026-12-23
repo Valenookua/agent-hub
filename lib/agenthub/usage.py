@@ -141,8 +141,8 @@ def _secs(a, b):
         return 0
 
 
-def run_record(d, job, status):
-    """One entry for job.json `runs`: who ran, how long, what it used."""
+def run_record(d, job, status, usage=True):
+    """One entry for job.json `runs`: who ran, how long, what it used (usage=False: no stdout parsing)."""
     t1 = now().isoformat(timespec="seconds")
     h, model = job.get("harness"), job.get("model")
     return {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model)[1],
@@ -150,18 +150,20 @@ def run_record(d, job, status):
             "seconds": _secs(job.get("started"), t1), "status": status,
             # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
             **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
-            **run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session"))}
+            # the branch the attempt started on (start_job); None: detached HEAD; absent on older records
+            **({"branch": job["turn_branch"] or None} if "turn_branch" in job else {}),
+            **(run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session")) if usage else {})}
 
 
-def job_runs(d, job, status):
+def job_runs(d, job, status, usage=True):
     """Recorded runs; a running job adds its live run; jobs from before accounting get one partial entry."""
     runs = list(job.get("runs") or [])
-    recorded = any(x.get("turn") == job.get("turn") and x.get("started") == job.get("started") for x in runs)
+    recorded = any(attempt_key(x) == attempt_key(job) for x in runs)
     if status == "running" and job.get("started") and not recorded:  # reap() saves the run before the status
-        r = run_record(d, job, "running")
+        r = run_record(d, job, "running", usage)
         runs.append(r)
     elif not runs and job.get("started") and job.get("harness") not in (None, "auto"):
-        r = run_record(d, job, status)
+        r = run_record(d, job, status, usage)
         r.update(finished=job.get("finished") or r["finished"], partial=True,
                  seconds=_secs(job.get("started"), job.get("finished") or r["finished"]))
         runs.append(r)
