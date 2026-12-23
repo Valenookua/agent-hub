@@ -1,4 +1,6 @@
 """Registered projects, work-repo and Claude rules, git identity and signing."""
+import copy
+import fcntl
 import json
 from pathlib import Path
 
@@ -117,6 +119,24 @@ def save_project(cfg):
         cfg = {**{k: v for k, v in cfg.items() if k != "work"}, "tags": sorted(stored_tags(cfg))}
     PROJECTS.mkdir(parents=True, exist_ok=True)
     write_atomic(PROJECTS / f"{cfg['name']}.json", json.dumps(cfg, indent=2) + "\n")
+
+
+def update_project(name, change):
+    """The one way commands change a project's settings (add, set, tags, pause, resume, remove): read, change and
+    atomic write all run under an exclusive lock on <name>.lock next to the settings, so a command never saves a
+    stale copy over another one's change (that would drop a tag and the ban it carries). change(copy of the settings,
+    None if not registered) returns the settings to save, or None to remove them; unchanged ones are not written.
+    → (settings before, settings after)."""
+    PROJECTS.mkdir(parents=True, exist_ok=True)
+    with open(PROJECTS / f"{name}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file is closed, also on an error or exit
+        old = load_project(name)
+        new = change(copy.deepcopy(old))
+        if new is None:
+            (PROJECTS / f"{name}.json").unlink(missing_ok=True)
+        elif new != old:
+            save_project(new)
+        return old, new
 
 
 def all_projects():

@@ -94,6 +94,18 @@ def apply_tags(cfg, a, matched, adding=False):
     cfg["tags"] = sorted(tags)
 
 
+def work_match(repo):
+    """Whether local.json names repo as work, read now for a registration or a tag change. Refuses when it cannot be
+    known (local.json unusable, remotes unreadable), so settings are never saved without the tag work by mistake."""
+    pol = work_policy()
+    if pol["problem"]:
+        sys.exit(f"refused: {pol['problem']}")
+    match = is_work_repo(repo, None, pol)
+    if match is None:
+        sys.exit(f"refused: the remotes of {repo} cannot be read to check the work organisations in local.json")
+    return match
+
+
 def cmd_project(a):
     if a.tag and a.action != "list":
         sys.exit("--tag filters `project list`; to change tags use --tags, --add-tag or --remove-tag")
@@ -102,17 +114,21 @@ def cmd_project(a):
         if not repo:
             sys.exit("not a git repository")
         name = slug(a.name or repo.name)
-        old = load_project(name)
+
+        def add(old):
+            if old:
+                return old  # registered already: nothing is written
+            cfg = {"name": name, "repo": str(repo), "tags": [], **PROJECT_DEFAULTS}
+            apply_settings(cfg, a)
+            apply_tags(cfg, a, work_match(repo), adding=True)
+            cfg["git_name"] = a.git_name or git(repo, "config", "user.name").stdout.strip() or None
+            return cfg
+        old, cfg = update_project(name, add)
         if old:
             if Path(old["repo"]).resolve() == repo.resolve():
                 print(f"already registered {name} → {repo}")
                 return
             sys.exit(f"project name {name} is taken by {old['repo']}; pass --name")
-        cfg = {"name": name, "repo": str(repo), "tags": [], **PROJECT_DEFAULTS}
-        apply_settings(cfg, a)
-        apply_tags(cfg, a, is_work_repo(repo), adding=True)
-        cfg["git_name"] = a.git_name or git(repo, "config", "user.name").stdout.strip() or None
-        save_project(cfg)
         pol = work_policy()["tags"]
         bans = sorted({h for t in cfg["tags"] for h in pol.get(t, {}).get("forbidden_harnesses", [])})
         notes = ([f"tags {', '.join(cfg['tags'])}"] if cfg["tags"] else []) + ([f"no {', '.join(bans)}"] if bans else [])
@@ -134,21 +150,27 @@ def cmd_project(a):
                   f"timeout={c['timeout_min']}m orchestrator-timeout={c.get('orchestrator_timeout_min') or 3 * c['timeout_min']}m "
                   f"design-approval={c.get('design_approval') or 'auto'} local-services={'on' if c.get('local_services') else 'off'}")
     else:
-        cfg = load_project(a.target or "")
-        if not cfg:
+        if not load_project(a.target or ""):  # checked before the lock: no lock file for a name never registered
             sys.exit(f"no such project: {a.target}")
+        tagging = a.tags is not None or a.add_tag or a.remove_tag
+
+        def change(cfg):
+            if not cfg:
+                sys.exit(f"no such project: {a.target}")  # removed meanwhile
+            if a.action == "remove":
+                return None
+            if a.action == "set":
+                apply_settings(cfg, a)
+                apply_tags(cfg, a, work_match(cfg["repo"]) if tagging else is_work_repo(cfg["repo"]))
+            else:
+                cfg["paused"] = a.action == "pause"
+            return cfg
+        old, cfg = update_project(a.target, change)
         if a.action == "set":
-            apply_settings(cfg, a)
-            apply_tags(cfg, a, is_work_repo(cfg["repo"]))
-            save_project(cfg)
             print(json.dumps(cfg, indent=2))
-            return
-        if a.action == "remove":
-            (PROJECTS / f"{cfg['name']}.json").unlink()
-            print(f"removed {cfg['name']} (jobs, logs and worktrees are kept)")
+        elif a.action == "remove":
+            print(f"removed {old['name']} (jobs, logs and worktrees are kept)")
         else:
-            cfg["paused"] = a.action == "pause"
-            save_project(cfg)
             print(f"{cfg['name']} {'paused' if cfg['paused'] else 'resumed'}")
 
 

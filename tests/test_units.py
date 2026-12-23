@@ -161,6 +161,63 @@ class Units(unittest.TestCase):
             local.write_text("{}")
         self.assertIsNone(projects.harness_refusal("agy", cfg, "explorer"))
 
+    def test_project_changes_never_save_over_each_other(self):
+        """The reproduced race: `project resume` read the settings, `project set --add-tag client` saved, and resume
+        saved its stale copy over it, dropping the tag and its ban. Every change holds the project's lock for its whole
+        read, change and write: the second writer waits, then reads the first one's tag."""
+        repo = TMP / "racerepo"
+        repo.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "race", "repo": str(repo), "paused": True,
+                               "tags": []})
+        agent, resume = Path(__file__).resolve().parents[1] / "bin" / "agent", []
+
+        def add_client(cfg):  # the first writer, holding the lock while the resume starts
+            resume.append(subprocess.Popen([sys.executable, str(agent), "project", "resume", "race"],
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            with self.assertRaises(subprocess.TimeoutExpired):  # it waits for the lock: nothing read or saved yet
+                resume[0].wait(timeout=1.5)
+            return {**cfg, "tags": ["client"]}
+        projects.update_project("race", add_client)
+        out, err = resume[0].communicate(timeout=30)
+        self.assertEqual((resume[0].returncode, out.strip()), (0, "race resumed"), err)
+        cfg = projects.load_project("race")
+        self.assertEqual((cfg["tags"], cfg["paused"]), (["client"], False))
+
+    def test_a_registration_or_tag_change_refuses_an_unknown_work_match(self):
+        """local.json breaks after main() checked it, or a repository's remotes cannot be read: `project add` and tag
+        changes refuse instead of saving a work repository without the tag work; other settings still change."""
+        local, keys = config.LOCAL_FILE, ("name", "parallel", "orchestrators", "timeout", "orchestrator_timeout",
+                                          "design_approval", "git_email", "git_name", "local_services",
+                                          "allow_signing", "signing", "tags", "add_tag", "remove_tag", "tag")
+
+        def project(action, target, **kw):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.cmd_project(argparse.Namespace(**{**dict.fromkeys(keys), "action": action, "target": target,
+                                                      **kw}))
+
+        def refused(action, target, **kw):
+            with self.assertRaises(SystemExit) as e:
+                project(action, target, **kw)
+            return str(e.exception.code)
+        gone = TMP / "gone-repo"  # moved or unmounted: its remotes cannot be read
+        gone.mkdir()
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "gone", "repo": str(gone), "tags": ["work"]})
+        new = TMP / "newrepo"
+        subprocess.run(["git", "init", "-q", str(new)], check=True, capture_output=True,
+                       env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+        try:
+            local.write_text(json.dumps({"work": {"github_orgs": ["example-corp"]}}))
+            for kw in ({"remove_tag": ["work"]}, {"tags": ""}, {"add_tag": ["x"]}):
+                self.assertIn(f"refused: the remotes of {gone} cannot be read", refused("set", "gone", **kw))
+            local.write_text("{not json")
+            self.assertIn(f"refused: {config.LOCAL_UNUSABLE}", refused("add", str(new)))
+            self.assertIn(f"refused: {config.LOCAL_UNUSABLE}", refused("set", "gone", tags=""))
+            project("set", "gone", parallel=3)  # not a tag change: admin goes on
+        finally:
+            local.write_text("{}")
+        cfg = projects.load_project("gone")
+        self.assertEqual((cfg["tags"], cfg["parallel"], projects.load_project("newrepo")), (["work"], 3, None))
+
     def test_recovery_keeps_usage_and_finds_the_session(self):
         d = self._job_dir("rec", "j1", {"id": "j1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,
                                         "started": "2026-12-22T10:00:00", "project": "rec"}, "running")
