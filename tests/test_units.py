@@ -2754,7 +2754,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         inert = [f"{k}=/usr/bin/false" for k in ("gpg.program", "gpg.openpgp.program", "gpg.ssh.program",
                                                  "gpg.x509.program")]
         for cmd, kw in calls:
-            self.assertEqual(kw.get("env"), web._GIT_SAFE_ENV)
+            self.assertEqual(kw.get("env"), {**web._GIT_SAFE_ENV, "GIT_CEILING_DIRECTORIES": str(repo.parent)})
             self.assertEqual(kw.get("stderr"), subprocess.DEVNULL)
             for flag in ("--no-pager", "protocol.allow=never", "log.showSignature=false", *inert):
                 self.assertIn(flag, cmd)
@@ -2790,6 +2790,12 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         g("config", "--unset", "remote.origin.promisor")
         for missing in (self.d / "nope", self.d, None):  # no such path, a folder without .git, no repo registered
             self.assertEqual(web.branch_git(missing, ["feat/u"]), {"feat/u": unknown})
+        nested = repo / "nested"
+        (nested / ".git").mkdir(parents=True)
+        self.assertEqual(web.branch_git(nested, ["feat/u", "feat/gone"]), {"feat/u": unknown, "feat/gone": unknown})
+        worktree = self.d / "linked"
+        g("worktree", "add", "--detach", str(worktree))
+        self.assertEqual(web.branch_git(worktree, ["feat/u"]), web.branch_git(repo, ["feat/u"]))
         slow = self.d / "slow-git"
         slow.write_text("#!/bin/sh\nexec sleep 30\n")
         slow.chmod(0o755)

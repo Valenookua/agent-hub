@@ -233,7 +233,8 @@ def _git_capped(repo, args, cap, deadline, data=None):
     try:
         p = subprocess.Popen([shutil.which("git") or "git", *_GIT_SAFE_FLAGS, "-C", str(repo), *args],
                              stdin=subprocess.PIPE if data else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, env=_GIT_SAFE_ENV)
+                             stderr=subprocess.DEVNULL,
+                             env={**_GIT_SAFE_ENV, "GIT_CEILING_DIRECTORIES": str(repo.parent)})
     except OSError:
         return None
     if data:
@@ -301,8 +302,12 @@ def branch_git(repo, names, budget=10.0):
     out = {n: {"state": "unknown", "ahead": None, "signing": None} for n in names}
     deadline = time.monotonic() + budget
     run = lambda args, cap, data=None: _git_capped(repo, args, cap, deadline, data)
-    if not names or not repo or not (Path(repo) / ".git").exists() \
-            or _is_partial_clone(Path(repo), git=lambda _r, *a: run(list(a), 1 << 16)):
+    if not names or not repo:
+        return out
+    repo = Path(os.path.realpath(repo))
+    # An invalid .git directory can make Git fall back to the parent repository. Its ceiling is a path list.
+    if os.pathsep in str(repo.parent) or not (repo / ".git").exists() \
+            or _is_partial_clone(repo, git=lambda _r, *a: run(list(a), 1 << 16)):
         return out
     r = run(["for-each-ref", "--format=%(objectname) %(refname)", "--end-of-options", "refs/heads",
              "refs/remotes/origin/HEAD"], _REF_CAP)
