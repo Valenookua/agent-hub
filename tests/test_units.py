@@ -3093,6 +3093,229 @@ class Reports(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in f.parent.iterdir()),
                          ["INTEGRATION.md", "LICENSE", "canvas-build.mjs", "canvas-review-1.schema.json"])
 
+    # ------------------------------------------------------------ the renderer's input
+
+    RV, IMP = "20261224-010000-reviewer-0001", "20261224-020000-implementer-0002"
+
+    def _inputs(self, name):
+        repo, base, head, g = self._repo(name)
+        cfg = self._project(name, repo)
+        return cfg, {"branch": "feat/sum", "base": base, "head": head, "root": None}, g
+
+    @staticmethod
+    def _src(*more, **over):
+        return {"title": {"en": "Sum fix", "uk": "Виправлення суми"},
+                "blocks": [{"id": "E1", "kind": "explain", "refs": ["C1"],
+                            "text": {"en": "`add` <b>fixed</b> [[C1:2|here]]\n\nnext", "uk": "`add` виправлено"}},
+                           {"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 2]], "note": "n"}, *more],
+                **over}
+
+    @staticmethod
+    def _docs(cfg, rec, src, findings=()):
+        return report.build_docs(src, list(findings), cfg, rec, report.path_forms(cfg), report.private_names(cfg))
+
+    def _finding(self, ref="F1", **over):
+        return {"job": self.RV, "ref": ref, "role": "reviewer", "model": "codex/gpt-6.2-sol", "severity": "major",
+                "text": "naming", "outcome": None, "by": None, "commits": [], "commits_exact": False, "same_as": None,
+                **over}
+
+    def test_inputs_are_rebuilt_from_the_allowlist_with_code_frozen_from_git(self):
+        cfg, rec, _ = self._inputs("in1")
+        (Path(cfg["repo"]) / "calc.py").write_text("uncommitted\n")  # the working tree is never read
+        docs = self._docs(cfg, rec, self._src(
+            {"id": "T1", "kind": "text", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
+            tours=[{"id": "walk", "steps": [{"caption": {"en": "Here.", "uk": "Тут."}, "focus": ["C1:2", ["C1", 1, 2]]}]}],
+            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"rows": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
+        en, uk = docs["en"], docs["uk"]
+        self.assertEqual((en["format"], en["id"], en["title"], uk["title"]),
+                         ("canvas-review/1", f"report-{rec['head'][:12]}", "Sum fix", "Виправлення суми"))
+        self.assertEqual(en["authors"], {"reporter": {"name": "reporter"}})
+        self.assertEqual(en["blocks"][0], {"id": "E1", "kind": "explain", "refs": ["C1"], "html":
+                         "<p><code>add</code> &lt;b&gt;fixed&lt;/b&gt; [[C1:2|here]]</p><p>next</p>"})
+        self.assertEqual(uk["blocks"][0]["html"], "<p><code>add</code> виправлено</p>")
+        self.assertEqual(en["blocks"][1], {
+            "id": "C1", "kind": "code", "note": "n", "path": "calc.py", "stamp": rec["head"][:12], "lang": "py",
+            "segments": [{"start": 1, "lines": [{"n": 1, "text": "def add(a, b):", "added": False},
+                                                {"n": 2, "text": "    return a + b", "added": True}]}]})
+        self.assertEqual((en["blocks"][2]["content"], en["blocks"][2]["title"], uk["blocks"][2]["title"]),
+                         ("2 passed", "Tests", "Тести"))
+        self.assertEqual(uk["tours"], [{"id": "walk", "steps": [{"caption": "Тут.", "focus": ["C1:2", ["C1", 1, 2]]}]}])
+        self.assertEqual((en["layout"], en["arrange"]["near"]), ({"C1": {"x": 10, "y": -2.5}}, {"T1": "C1:2"}))
+
+    def test_inputs_refuse_what_the_renderer_would_read_or_print_raw(self):
+        cfg, rec, _ = self._inputs("in2")
+        e1 = lambda **kw: {"id": "E1", "kind": "explain", "text": {"en": "a", "uk": "б"}, **kw}
+        cases = [({"layout": "layout.json"}, "layout"), ({"layout": {"en": {}, "uk": {}}}, "layout"),
+                 ({"layout": {"C1": {"x": "1", "y": 0}}}, "layout"), ({"layout": {"C1": {"x": 1e9, "y": 0}}}, "layout"),
+                 ({"authors": {"x": {"color": "red"}}}, "top level: field 'authors'"), ({"sources": {}}, "top level"),
+                 ({"blocks": [e1(refs=[["E1", "<b>label</b>"]])]}, "blocks[0].refs"),
+                 ({"blocks": [e1(refs=["E1:0"])]}, "blocks[0].refs"), ({"blocks": [e1(html="<p>x</p>")]}, "'html'"),
+                 ({"blocks": [{"id": "T1", "kind": "text", "file": "x.md"}]}, "'file'"),
+                 ({"blocks": [{"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 1]], "content": "x"}]},
+                  "'content'"),
+                 ({"blocks": [e1(id="P1")]}, "blocks[0].id"), ({"blocks": [e1(), e1()]}, "used twice"),
+                 ({"blocks": [e1(width=50)]}, "blocks[0].width"), ({"blocks": [{**e1(), "kind": "html"}]}, ".kind"),
+                 ({"blocks": [e1(text="english only")]}, "blocks[0].text: must be"),
+                 ({"blocks": [e1(text={"en": "a"})]}, "blocks[0].text"), ({"blocks": [e1(title=["x"])]}, ".title"),
+                 ({"blocks": [e1(text={"en": "a", "uk": "x" * 8001})]}, "blocks[0].text.uk"),
+                 ({"blocks": [e1(id=f"E{i}") for i in range(61)]}, "blocks: 1 to 60"), ({"blocks": []}, "blocks"),
+                 ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a"}, "focus": ["E1"]}]}]},
+                  "tours[0].steps[0].caption"),
+                 ({"tours": [{"id": "t", "steps": [{"caption": "a", "focus": ["E1"]}]}]}, "tours[0].steps[0].caption"),
+                 ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a", "uk": "б"}, "focus": ["E1:x"]}]}]}, "focus"),
+                 ({"tours": [{"id": "T", "steps": []}]}, "tours[0].id"),
+                 ({"arrange": {"rows": [["E1"]], "x": 1}}, "arrange"), ({"arrange": {"near": {"E1": "<b>"}}}, "near")]
+        for over, field in cases:
+            with self.subTest(field=field, over=str(over)[:60]):
+                src = {"blocks": [e1()], **over}
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, src)
+                self.assertIn(field, str(cm.exception))
+
+    def test_code_excerpts_come_only_from_regular_text_files_at_the_recorded_head(self):
+        cfg, rec, g = self._inputs("in3")
+        repo = Path(cfg["repo"])
+        (repo / "big.py").write_text("".join(f"x{i} = {i}\n" for i in range(1, 1301)))
+        (repo / "bin.dat").write_bytes(b"\x00\x01")
+        (repo / "latin.txt").write_bytes(b"caf\xe9\n")
+        (repo / "link").symlink_to("calc.py")
+        g("add", "."); g("update-index", "--add", "--cacheinfo", f"160000,{rec['base']},mod")
+        g("commit", "-qm", "more")
+        rec["head"] = g("rev-parse", "HEAD")
+        code = lambda path, lines, i=1: {"id": f"C{i}", "kind": "code", "path": path, "lines": lines}
+        runs = [[a, a + 149] for a in range(1, 1201, 150)]
+        cases = [(code("../calc.py", [[1, 1]]), "blocks[0].path"), (code("/etc/passwd", [[1, 1]]), "blocks[0].path"),
+                 (code("missing.py", [[1, 1]]), "regular UTF-8"), (code("link", [[1, 1]]), "regular UTF-8"),
+                 (code("mod", [[1, 1]]), "regular UTF-8"), (code("bin.dat", [[1, 1]]), "regular UTF-8"),
+                 (code("latin.txt", [[1, 1]]), "regular UTF-8"), (code("calc.py", [[1, 3]]), "past the end"),
+                 (code("big.py", [[1, 201]]), "blocks[0].lines"), (code("big.py", [[5, 6], [1, 2]]), "blocks[0].lines"),
+                 (code("big.py", [[i, i] for i in range(1, 10)]), "blocks[0].lines"),
+                 (code("big.py", [[0, 1]]), "blocks[0].lines")]
+        for block, field in cases:
+            with self.subTest(path=block["path"], lines=block["lines"][:2]):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, {"blocks": [block]})
+                self.assertIn(field, str(cm.exception))
+        with self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [code("big.py", runs), code("big.py", runs, 2)]})
+        self.assertIn("2000 code lines", str(cm.exception))
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs)]})["en"]["blocks"][0]["segments"]), 8)
+        self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
+        g("checkout", "-q", "--orphan", "other"); g("commit", "-qm", "unrelated")
+        other = g("rev-parse", "HEAD")
+        for base, head, why in [(rec["head"], rec["base"], "not an ancestor"), (other, rec["head"], "not an ancestor"),
+                                ("0" * 40, rec["head"], "not a commit"), (rec["base"], "HEAD", "not a commit"),
+                                (rec["base"], g("rev-parse", "HEAD^{tree}"), "not a commit")]:
+            with self.subTest(why=why, base=base[:8]):
+                self.assertIn(why, report.check_revs(repo, base, head))
+        (repo / "sub").mkdir()  # inside the repository, but no .git of its own: git never reads the parent's
+        self.assertIn("cannot be read safely", report.check_revs(repo / "sub", rec["base"], rec["head"]))
+        g("config", "remote.origin.promisor", "true")
+        self.assertIn("cannot be read safely", report.check_revs(repo, rec["base"], rec["head"]))
+
+    def test_every_string_is_scrubbed_and_private_names_are_refused(self):
+        cfg, rec, g = self._inputs("in4")
+        repo, home = Path(cfg["repo"]), str(Path.home())
+        (repo / "paths.py").write_text(f'ROOT = "{repo}/data"\n')
+        g("add", "."); g("commit", "-qm", "paths")
+        rec["head"] = g("rev-parse", "HEAD")
+        f = self._finding(outcome="fixed", commits=[{"sha": "abc1234", "subject": f"fix {repo}/calc.py"}],
+                          commits_exact=True)
+        src = self._src({"id": "C2", "kind": "code", "path": "paths.py", "lines": [[1, 1]], "note": f"{config.HOME}/logs"},
+                        {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1",
+                         "text": {"en": "see the log", "uk": f"див. {home}/x"}})
+        docs = self._docs(cfg, rec, src, [f])
+        text = json.dumps(docs, ensure_ascii=False)
+        for p in {str(repo), os.path.realpath(repo), str(config.HOME), home}:
+            self.assertNotIn(p, text)
+        en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
+        self.assertEqual((en[2]["segments"][0]["lines"][0]["text"], en[2]["note"]), ('ROOT = "<repo>/data"', "<hub>/logs"))
+        self.assertIn("fixed in abc1234 fix &lt;repo&gt;/calc.py", en[3]["html"])  # escaped inside html
+        self.assertIn("<p>див. ~/x</p>", uk[3]["html"])
+        self._project("secretproj", self.d)
+        try:
+            config.LOCAL_FILE.write_text(json.dumps({"work": {"github_orgs": ["acme-corp"],
+                                                              "paths": [str(self.d / "clientwork")]}}))
+            for word, field in [("SecretProj", "en.blocks[0].html"), ("acme-corp", "en.blocks[0].html"),
+                                ("clientwork", "en.blocks[0].html"), (str(self.d / "clientwork"), "en.blocks[0].html")]:
+                with self.subTest(word=word):
+                    src["blocks"][0]["text"]["en"] = f"about {word} today"
+                    with self.assertRaises(report.Refused) as cm:
+                        self._docs(cfg, rec, src, [f])
+                    self.assertIn(field, str(cm.exception))
+                    self.assertNotIn(word.lower(), str(cm.exception).lower())
+            src["blocks"][0]["text"]["en"] = "secretprojects and acme-corporate are other words"
+            self.assertIn("secretprojects", self._docs(cfg, rec, src, [f])["en"]["blocks"][0]["html"])
+        finally:
+            config.LOCAL_FILE.write_text("{}")
+            (config.PROJECTS / "secretproj.json").unlink()
+
+    def test_finding_cards_follow_the_ledger(self):
+        cfg, rec, _ = self._inputs("in5")
+        self._job_dir("in5", self.IMP, {"id": self.IMP, "project": "in5", "role": "implementer", "harness": "agy",
+                                        "model": "gemini-4-neon-high"}, "done")
+        other = "20261224-030000-reviewer-0003#F1"
+        f1 = self._finding(text="`calc.py:2` subtracts <script>alert(1)</script>", outcome="fixed", by=self.IMP,
+                           commits=[{"sha": "abc1234", "subject": "fix: sum"}], commits_exact=True)
+        f2 = self._finding("F2", severity="minor", outcome="duplicate", same_as=other,
+                           commits=[{"sha": "def5678", "subject": "x"}])
+        f3 = self._finding("F3", severity="nit", text="`gone.py:1` unused")  # open: a card is optional
+        card = lambda i, ref, refs=(), **kw: {"id": f"K{i}", "kind": "comment", "finding": f"{self.RV}#{ref}",
+                                              "refs": list(refs), **{"text": {"en": "<img src=x onerror=alert(1)>",
+                                                                              "uk": "так"}, **kw}}
+        docs = self._docs(cfg, rec, self._src(card(1, "F1", ["C1:2"]), card(2, "F2", label='"quoted"')), [f1, f2, f3])
+        k1, k2 = docs["en"]["blocks"][2:]
+        self.assertEqual(k1, {"id": "K1", "kind": "comment", "refs": ["C1:2"], "author": "a1", "badge": "major · fixed",
+                              "label": "F1 · major", "html":
+                              "<p><b>F1</b> `calc.py:2` subtracts &lt;script&gt;alert(1)&lt;/script&gt;</p>"
+                              "<p>&lt;img src=x onerror=alert(1)&gt;</p><p><i>ledger: fixed · fixed by implementer "
+                              "agy/gemini-4-neon-high · fixed in abc1234 fix: sum</i></p>"})
+        self.assertEqual(docs["en"]["authors"], {"reporter": {"name": "reporter"},
+                                                 "a1": {"name": "reviewer · codex/gpt-6.2-sol"}})
+        self.assertEqual((k2["badge"], k2["label"], k2["author"]), ("minor · duplicate", '"quoted"', "a1"))
+        self.assertIn(f"<i>ledger: duplicate · duplicate of {other} · commits of the fixing job: def5678</i>", k2["html"])
+        self.assertIn(f"<i>реєстр: duplicate · дублікат {other} · коміти виправлення: def5678</i>",
+                      docs["uk"]["blocks"][3]["html"])
+        f2["outcome"] = "accepted"
+        self.assertIn(f"also raised as {other}", self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")),
+                                                            [f1, f2])["en"]["blocks"][3]["html"])
+        k3 = self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["C1"])),
+                        [f1, f2, f3])["en"]["blocks"][4]  # gone.py is not at head: any shown code or text block
+        self.assertEqual(k3["badge"], "nit · open")
+        cases = [((card(1, "F1", ["C1"]),), "missing: " + f"{self.RV}#F2"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F9")), "blocks[4].finding"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F1", ["C1"])), "more than one card"),
+                 ((card(1, "F1", ["E1"]), card(2, "F2")), "blocks[2].refs"),
+                 ((card(1, "F1"), card(2, "F2")), "blocks[2].refs"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3")), "blocks[4].refs"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["E1"])), "blocks[4].refs"),
+                 ((card(1, "F1", ["C1"], text={"en": "x"}), card(2, "F2")), "blocks[2].text")]
+        for more, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, self._src(*more), [f1, f2, f3])
+                self.assertIn(field, str(cm.exception))
+
+    def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
+        cfg, rec, g = self._inputs("in6")
+        orch, rv, other = "20261224-000000-orchestrator-0004", "20261224-000100-reviewer-0005", \
+            "20261224-000200-reviewer-0006"
+        common = {"project": "in6", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        self._job_dir("in6", orch, {"id": orch, "role": "orchestrator", **common}, "done")
+        d = self._job_dir("in6", rv, {"id": rv, "role": "reviewer", "parent": orch, **common}, "done")
+        (d / "result.md").write_text("Summary: x\n- [F1] major `calc.py:2` wrong sign\n- [F2] nit spacing\nSTATUS: done\n")
+        d = self._job_dir("in6", other, {"id": other, "role": "reviewer", "branch": "feat/other", **common}, "done")
+        (d / "result.md").write_text("Summary: x\n- [F1] major elsewhere\nSTATUS: done\n")
+        (config.JOBS / "in6" / orch / "outcomes.jsonl").write_text(json.dumps(
+            {"ref": f"{rv}#F1", "outcome": "fixed", "commits": [rec["head"][:7]]}) + "\n")
+        self.assertEqual(report.branch_findings("in6", {**rec, "root": None}), [])
+        fs = report.branch_findings("in6", {**rec, "root": orch})
+        self.assertEqual([(f["job"], f["ref"], f["outcome"], f["commits_exact"]) for f in fs],
+                         [(rv, "F1", "fixed", True), (rv, "F2", None, False)])
+        self.assertEqual(fs[0]["commits"], [{"sha": rec["head"][:7], "subject": "fix: sum"}])
+        jobs.save_job(config.JOBS / "in6" / other, {**jobs.load_job(config.JOBS / "in6" / other), "branch": "feat/sum"})
+        self.assertEqual(len(report.branch_findings("in6", {**rec, "root": orch})), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

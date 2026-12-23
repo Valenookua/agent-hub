@@ -15,6 +15,7 @@ from .jobs import *  # noqa: F401,F403
 from .live import *  # noqa: F401,F403
 from .projects import *  # noqa: F401,F403
 from .prompts import *  # noqa: F401,F403
+from .report import *  # noqa: F401,F403
 from .routing import *  # noqa: F401,F403
 from .stats import *  # noqa: F401,F403
 from .usage import *  # noqa: F401,F403
@@ -177,9 +178,7 @@ def line_kind(path):
 def branch_lines(repo, branch):
     """Added + deleted lines of a whole branch since it left the base branch (local main, else master, else the
     remote's default; diff from their merge-base), per kind (code, tests, docs), or None if unknown."""
-    ref = next((b for b in ("refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD")
-                if git(repo, "rev-parse", "--verify", "--quiet", b).returncode == 0), None)
-    base = ref and git(repo, "merge-base", ref, branch).stdout.strip()
+    base = branch_base(repo, branch)
     if not base:
         return None
     r = git(repo, "diff", "--numstat", base, branch)
