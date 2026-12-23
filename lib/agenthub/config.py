@@ -91,46 +91,84 @@ CLAUDE_READ_TOOLS = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*
                      "Bash(git status:*)", "Bash(ls:*)"]
 
 
-# Machine-local settings that stay out of the repository (see local.example.json). A missing file means no
-# work repositories; an existing file that cannot be read stops everything, because it may hold a policy
-# (forbidden_harnesses) that must not silently fall away.
+# Project tags (`agent project set --tags`): lowercase, so a policy's tag and a project's tag always compare equal.
+TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+
+
+POLICY_KINDS = {"forbidden_harnesses"}
+
+
+LOCAL_FILE = HOME / "local.json"
+
+
+LOCAL_UNUSABLE = "local.json missing/unreadable: work repositories cannot be recognised"
+
+
+def _strings(v):
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+# Machine-local settings that stay out of the repository (see local.example.json) → (settings, problem). Without the
+# file, or with one that cannot be read or holds a policy that cannot be understood, no repository can be recognised
+# as work and no tag policy is known: nothing starts (fail closed); reading and admin commands go on with a warning.
 def _load_local(path):
     if not path.exists():
-        return {}
+        return {}, f"{LOCAL_UNUSABLE} ({path} does not exist; bin/install.sh creates it)"
     try:
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or not isinstance(data.get("work", {}), dict):
             raise ValueError("expected a JSON object with an optional \"work\" object")
         for k in ("github_orgs", "paths", "forbidden_harnesses"):  # a string here would be read letter by letter
-            v = data.get("work", {}).get(k, [])
-            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            if not _strings(data.get("work", {}).get(k, [])):
                 raise ValueError(f"work.{k} must be a list of strings")
-        return data
+        policies = data.get("tag_policies", {})
+        if not isinstance(policies, dict):
+            raise ValueError("tag_policies must be an object: {\"<tag>\": {\"forbidden_harnesses\": [...]}}")
+        for tag, p in policies.items():
+            if tag.startswith("_"):
+                continue  # a comment, as "_doc"
+            if not TAG_RE.match(tag):
+                raise ValueError(f"tag_policies: {tag!r} is not a tag (lowercase letters, digits, '.', '_', '-')")
+            if not isinstance(p, dict):
+                raise ValueError(f"tag_policies.{tag} must be an object")
+            unknown = sorted(k for k in p if k not in POLICY_KINDS and not k.startswith("_"))
+            if unknown:  # a misspelt policy would otherwise not be enforced at all
+                raise ValueError(f"tag_policies.{tag}: unknown policy {', '.join(unknown)} "
+                                 f"(known: {', '.join(sorted(POLICY_KINDS))})")
+            if not _strings(p.get("forbidden_harnesses", [])):
+                raise ValueError(f"tag_policies.{tag}.forbidden_harnesses must be a list of strings")
+        return data, None
     except (OSError, ValueError) as e:
-        raise SystemExit(f"agent-hub: cannot use {path}: {e}") from e
+        return {}, f"{LOCAL_UNUSABLE} (cannot use {path}: {e})"
 
 
-LOCAL = _load_local(HOME / "local.json")
+# Read once per process: settings such as "opencode" and "claude_config_dir". The policy is read on every check.
+LOCAL, LOCAL_PROBLEM = _load_local(LOCAL_FILE)
+
+
+def work_policy():
+    """local.json's work and tag policy as the file is now: {"problem", "tags", "orgs", "paths", "remote"}. Read on
+    every call, so the long-running server never starts a job on a policy that changed or went away. "problem" is set
+    when the file is unusable now, or was when this process started (its other settings are missing then): nothing
+    may start (fail closed). The older work.forbidden_harnesses is read as the tag work's policy; bans add up."""
+    local, problem = _load_local(LOCAL_FILE)
+    if not problem and LOCAL_PROBLEM:
+        problem = f"local.json was unusable when this process started ({LOCAL_PROBLEM}); run `agent server reload`"
+    work = local.get("work") or {}
+    tags = {t: {"forbidden_harnesses": list(p.get("forbidden_harnesses", []))}
+            for t, p in (local.get("tag_policies") or {}).items() if not t.startswith("_")}
+    banned = tags.setdefault("work", {"forbidden_harnesses": []})["forbidden_harnesses"]
+    banned += [h for h in work.get("forbidden_harnesses", []) if h not in banned]
+    orgs = list(work.get("github_orgs", []))
+    return {"problem": problem, "tags": tags, "orgs": orgs, "paths": [Path(p).expanduser() for p in work.get("paths", [])],
+            # scp-style (git@github.com:org/…) and URLs, with an optional port (ssh://git@github.com:22/org/…)
+            "remote": re.compile(r"github\.com(?::\d+)?[:/](" + "|".join(map(re.escape, orgs)) + r")/", re.I)}
 
 
 # Claude Code keeps its account in CLAUDE_CONFIG_DIR (default ~/.claude). The login service does not inherit the
 # shell's variable, so set "claude_config_dir" in local.json when you use another one; None keeps Claude's default.
 CLAUDE_CONFIG_DIR = (os.environ.get("CLAUDE_CONFIG_DIR")
                      or (str(Path(LOCAL["claude_config_dir"]).expanduser()) if LOCAL.get("claude_config_dir") else None))
-
-
-# Work repositories, listed in local.json: {"work": {"github_orgs": [...], "paths": [...], "forbidden_harnesses": [...]}}.
-WORK_PATHS = [Path(p).expanduser() for p in (LOCAL.get("work") or {}).get("paths", [])]
-
-
-# Harnesses never run in work repositories, whatever the routing says ("forbidden_harnesses").
-WORK_FORBIDDEN = list((LOCAL.get("work") or {}).get("forbidden_harnesses", []))
-
-
-_ORGS = [re.escape(o) for o in (LOCAL.get("work") or {}).get("github_orgs", [])]
-# scp-style (git@github.com:org/…) and URLs, with an optional port (ssh://git@github.com:22/org/…)
-WORK_REMOTE = (re.compile(r"github\.com(?::\d+)?[:/](" + "|".join(_ORGS) + r")/", re.I) if _ORGS
-               else re.compile(r"(?!)"))
 
 
 ROUTING_FILE = CONFIG / "routing.json"

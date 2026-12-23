@@ -553,9 +553,9 @@ class ServerTest(unittest.TestCase):
 
     def test_policy_lists_must_be_lists(self):
         (self.h.hub / "local.json").write_text(json.dumps({"work": {"forbidden_harnesses": "claude-code"}}))
-        r = self.h.agent("project", "list", check=False)
-        self.assertNotEqual(r.returncode, 0)
+        r = self.h.agent("project", "list")  # read-only: works, with the reason the file is unusable
         self.assertIn("work.forbidden_harnesses must be a list of strings", r.stderr)
+        self.assertIn("work.forbidden_harnesses must be a list of strings", self._refused(self.h.repo, "codex") or "")
 
     def test_cancel_running_job(self):
         self.h.start()
@@ -628,6 +628,61 @@ class ServerTest(unittest.TestCase):
                          "--task", "t", check=False)
         self.assertEqual(r.returncode, 0)  # personal repositories are not affected
 
+    # ------------------------------------------------------------ project tags and tag policies
+
+    def _settings(self, name):
+        return json.loads((self.h.hub / "config" / "projects" / f"{name}.json").read_text())
+
+    def _refused(self, repo, harness):
+        r = self.h.agent("delegate", "explorer", "--repo", repo, "--harness", harness, "--model", "m", "--task", "t",
+                         check=False)
+        return r.stderr.strip() if r.returncode else None
+
+    def test_tag_policies_refuse_as_the_work_flag_did(self):
+        """Today's local.json (forbidden_harnesses under work, no tag_policies) and the three kinds of registered
+        project: personal, work by its remote, work by the old flag only. Same refusals as before tags."""
+        projects = self.h.hub / "config" / "projects"
+        by_remote = self.h.make_repo("byremote", remote="https://github.com/example-labs/byremote.git")
+        by_flag = self.h.make_repo("byflag")
+        for name, repo in (("byremote", by_remote), ("byflag", by_flag)):  # settings files from before tags
+            (projects / f"{name}.json").write_text(json.dumps(
+                {"name": name, "repo": str(repo), "work": True, "parallel": 2, "orchestrators": 1,
+                 "timeout_min": 60, "paused": False, "git_email": "a@b.example"}))
+        old = json.loads((projects / "repo.json").read_text())
+        (projects / "repo.json").write_text(json.dumps({**{k: v for k, v in old.items() if k != "tags"},
+                                                        "work": False}))
+        for repo, work in ((self.h.repo, False), (by_remote, True), (by_flag, True)):
+            for harness in ("codex", "agy", "opencode", "claude-code"):
+                with self.subTest(repo=repo.name, harness=harness):
+                    why = self._refused(repo, harness)
+                    if work and harness == "claude-code":
+                        self.assertIn("claude-code may not work in work repositories", why or "")
+                    else:
+                        self.assertIsNone(why)
+        listed = self.h.agent("project", "list").stdout
+        self.assertIn("byflag  tags=work", listed)
+        self.assertRegex(listed, r"repo  tags=none")
+        # any save writes the old flag as the tag
+        self.h.agent("project", "pause", "byremote")
+        self.assertEqual((self._settings("byremote")["tags"], "work" in self._settings("byremote")), (["work"], False))
+
+    def test_tag_policies_must_be_understood(self):
+        for bad, msg in (({"tag_policies": {"work": {"forbiden_harnesses": ["claude-code"]}}}, "unknown policy"),
+                         ({"tag_policies": {"work": {"forbidden_harnesses": "claude-code"}}}, "must be a list of strings"),
+                         ({"tag_policies": {"Work": {}}}, "is not a tag"),
+                         ({"tag_policies": ["work"]}, "tag_policies must be an object")):
+            with self.subTest(msg):
+                (self.h.hub / "local.json").write_text(json.dumps(bad))
+                self.assertIn(msg, self.h.agent("project", "list").stderr)  # a warning: reading still works
+                why = self._refused(self.h.repo, "codex") or ""  # starting does not, for any harness
+                self.assertIn("local.json missing/unreadable", why)
+                self.assertIn(msg, why)
+        (self.h.hub / "local.json").write_text(json.dumps({"tag_policies": {"work": {"forbidden_harnesses": ["agy"]}}}))
+        cfg = self._settings("repo")  # a hand-edited string is read as comma-separated tags
+        (self.h.hub / "config" / "projects" / "repo.json").write_text(json.dumps({**cfg, "tags": "work"}))
+        self.assertIn("agy may not work in work repositories", self._refused(self.h.repo, "agy") or "")
+        self.assertIsNone(self._refused(self.h.repo, "codex"))
+
     def test_claude_keeps_its_default_config_dir_when_none_is_set(self):
         self.h.start()
         self.h.wait(self.h.delegate("reviewer", "claude-code", "claude-opus-5-5", "t"))
@@ -639,6 +694,48 @@ class ServerTest(unittest.TestCase):
                          "--task", "t", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("local.json", r.stderr)
+
+    UNUSABLE = "local.json missing/unreadable: work repositories cannot be recognised"
+
+    def _breakers(self):
+        local = self.h.hub / "local.json"
+        return [("missing", local.unlink), ("unreadable", lambda: local.write_text("{not json"))]
+
+    def test_without_a_usable_local_json_nothing_starts_but_reading_works(self):
+        """Missing or unreadable local.json: work repositories cannot be recognised, so nothing that starts work or
+        classifies a project runs, in work and personal repositories alike; reading and stopping go on."""
+        local = self.h.hub / "local.json"
+        good = local.read_text()
+        work = self.h.make_repo("w", remote="git@github.com:example-corp/w.git")
+        self.h.register(work)
+        i = self.h.delegate()
+        new = self.h.make_repo("new")
+        for state, breaks in self._breakers():
+            with self.subTest(state):
+                breaks()
+                for repo in (self.h.repo, work):
+                    for harness in ("codex", "agy", "opencode", "claude-code"):
+                        self.assertIn(self.UNUSABLE, self._refused(repo, harness) or "")
+                    r = self.h.agent("delegate", "explorer", "--repo", repo, "--task", "t", check=False)  # routed
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(self.UNUSABLE, r.stderr)
+                for args in (["reply", i, "more"], ["project", "add", new]):
+                    r = self.h.agent(*args, check=False)
+                    self.assertNotEqual(r.returncode, 0, args)
+                    self.assertIn(f"refused: {self.UNUSABLE}", r.stderr)
+                for args in (["status"], ["jobs"], ["project", "list"], ["routing"], ["stats"], ["usage", i],
+                             ["project", "set", "repo", "--parallel", "3"], ["project", "pause", "repo"],
+                             ["project", "resume", "repo"]):
+                    r = self.h.agent(*args, check=False)
+                    self.assertEqual(r.returncode, 0, (args, r.stderr))
+                    self.assertIn(f"warning: {self.UNUSABLE}", r.stderr)
+                self.assertEqual(self._settings("w")["tags"], ["work"])
+                self.assertFalse((self.h.hub / "config" / "projects" / "new.json").exists())
+                local.unlink(missing_ok=True)
+                local.write_text(good)
+        self.assertEqual(self.h.agent("wait", i, "--timeout", "1", check=False).returncode, 2)  # still queued
+        self.h.agent("cancel", i)
+        self.assertEqual(self.h.status(i), "cancelled")
 
     def test_work_remote_with_a_port_is_a_work_repo(self):
         repo = self.h.make_repo("p", remote="ssh://git@github.com:22/example-corp/p.git")

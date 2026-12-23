@@ -77,20 +77,22 @@ def cmd_project(a):
                 print(f"already registered {name} → {repo}")
                 return
             sys.exit(f"project name {name} is taken by {old['repo']}; pass --name")
-        cfg = {"name": name, "repo": str(repo), "work": is_work_repo(repo), **PROJECT_DEFAULTS}
+        cfg = {"name": name, "repo": str(repo), "tags": ["work"] if is_work_repo(repo) else [], **PROJECT_DEFAULTS}
         apply_settings(cfg, a)
         cfg["git_name"] = a.git_name or git(repo, "config", "user.name").stdout.strip() or None
         save_project(cfg)
+        pol = work_policy()["tags"]
+        bans = sorted({h for t in cfg["tags"] for h in pol.get(t, {}).get("forbidden_harnesses", [])})
+        notes = ([f"tags {', '.join(cfg['tags'])}"] if cfg["tags"] else []) + ([f"no {', '.join(bans)}"] if bans else [])
         print(f"registered {name} → {repo}" + (
-            f"  (work repo: no {', '.join(WORK_FORBIDDEN)})" if cfg["work"] and WORK_FORBIDDEN else
-            "  (work repo)" if cfg["work"] else ""))
+            f"  ({'work repo; ' if 'work' in cfg['tags'] else ''}{'; '.join(notes)})" if notes else ""))
         if not a.git_email:
             cur = git(repo, "config", "user.email").stdout.strip() or "(none)"
             print(f"no --git-email: implementers will be held until it is set. Current identity here: {cur}. "
                   f"Set it with `agent project set {name} --git-email <address> [--git-name <name>]`")
     elif a.action == "list":
         for c in all_projects():
-            flag = (" (paused)" if c["paused"] else "") + (" (work)" if c.get("work") else "") + \
+            flag = (" (paused)" if c["paused"] else "") + f"  tags={','.join(project_tags(c)) or 'none'}" + \
                    f"  git={c.get('git_email') or 'NOT SET'} signing={signing_mode(c)}"
             print(f"{c['name']}{flag}  {c['repo']}  parallel={c['parallel']} orchestrators={c['orchestrators']} "
                   f"timeout={c['timeout_min']}m orchestrator-timeout={c.get('orchestrator_timeout_min') or 3 * c['timeout_min']}m "
@@ -708,4 +710,9 @@ def main():
     s.add_argument("--preview", metavar="BRANCH", help="preview bin/ui.html from a local agent-hub branch")
     s.set_defaults(fn=cmd_ui)
     a = ap.parse_args()
+    problem = work_policy()["problem"]
+    if problem:  # nothing that starts work or classifies a project; reading, stopping and cancelling still work
+        if a.fn in (cmd_delegate, cmd_reply) or (a.fn is cmd_project and a.action == "add"):
+            sys.exit(f"refused: {problem}")
+        print(f"warning: {problem}; jobs are blocked until it is fixed", file=sys.stderr)
     a.fn(a)

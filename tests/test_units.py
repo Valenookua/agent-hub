@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 TMP = Path(tempfile.mkdtemp(prefix="agent-hub-units-")).resolve()
 os.environ["AGENT_HUB"] = str(TMP / "hub")
+(TMP / "hub").mkdir()
+(TMP / "hub" / "local.json").write_text("{}")  # no work repositories (without the file nothing may start)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 from agenthub import cli, config, jobs, live, pipeline, projects, quota, routing, server, stats, usage, web  # noqa: E402
@@ -131,6 +133,33 @@ class Units(unittest.TestCase):
         jobs.save_job(d, job)
         (d / "status").write_text(status)
         return d
+
+    def test_the_policy_is_read_live_and_fails_closed_without_local_json(self):
+        """The long-running server sees local.json as it is now: gone or broken refuses everything, and a file
+        written back (with other policies) applies at the next check, not at the next restart."""
+        local, cfg = config.LOCAL_FILE, {"name": "u", "repo": str(TMP), "tags": ["work"]}
+        try:
+            self.assertIsNone(projects.harness_refusal("claude-code", cfg, "explorer"))  # "{}": no policy
+            local.write_text(json.dumps({"tag_policies": {"work": {"forbidden_harnesses": ["claude-code"]}}}))
+            self.assertIn("may not work in work repositories", projects.harness_refusal("claude-code", cfg, "explorer"))
+            self.assertIsNone(projects.harness_refusal("codex", cfg, "explorer"))
+            for broken in (None, "{not json", json.dumps({"tag_policies": {"work": {"forbidden": []}}})):
+                local.unlink() if broken is None else local.write_text(broken)
+                for h in ("codex", "claude-code"):
+                    for c in (cfg, {**cfg, "tags": []}):  # work or not, nothing may start
+                        self.assertIn(config.LOCAL_UNUSABLE, projects.harness_refusal(h, c, "explorer"))
+                self.assertIsNone(projects.is_work_repo(TMP, unknown=None))  # cannot be recognised
+                self.assertFalse(projects.is_work_repo(TMP))
+            local.write_text(json.dumps({"work": {"paths": [str(TMP)], "forbidden_harnesses": ["agy"]}}))
+            self.assertIn("may not work in work repositories",  # a work path from the new file, no tag needed
+                          projects.harness_refusal("agy", {**cfg, "tags": []}, "explorer"))
+            self.assertIsNone(projects.harness_refusal("claude-code", cfg, "explorer"))
+            self.assertEqual(projects.stored_tags({"tags": "work, B"}), {"work", "b"})  # hand edits, read leniently
+            self.assertEqual(projects.stored_tags({"tags": {"work": 1}, "work": True}), {"work"})
+        finally:
+            local.unlink(missing_ok=True)
+            local.write_text("{}")
+        self.assertIsNone(projects.harness_refusal("agy", cfg, "explorer"))
 
     def test_recovery_keeps_usage_and_finds_the_session(self):
         d = self._job_dir("rec", "j1", {"id": "j1", "role": "explorer", "harness": "codex", "model": "m", "turn": 1,
