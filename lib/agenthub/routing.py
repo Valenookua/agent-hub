@@ -278,6 +278,14 @@ def provider_of(c):
     return c.get("provider") or (m.split("/", 1)[0] if "/" in m else OPENCODE.get("default_provider")) or None
 
 
+def bound_provider(c):
+    """The provider a routed job keeps from its candidate (job.json "provider"), so a reply or recovery after a change
+    of default_provider runs, bills and marks the same one: the candidate's own, or for a bare opencode id the default
+    provider when it is bound. None for a provider-prefixed id (it names its own; never prefixed twice) and on
+    one-provider harnesses."""
+    return c.get("provider") or ("/" not in c["model"] and provider_of(c)) or None
+
+
 def is_local(provider):
     return (provider or "").lower() == LOCAL_PROVIDER
 

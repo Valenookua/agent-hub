@@ -1304,6 +1304,24 @@ class ServerTest(unittest.TestCase):
             self.assertEqual((self.h.status(e), self.h.job(e)["provider"], runs(low), runs(other)),
                              ("done", other, before[0], before[1] + 1))
 
+    def test_a_bare_opencode_pick_keeps_its_default_provider_after_the_default_changes(self):
+        (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "model": "mai-code-2"}]}}}))
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["provider"]), ("done", "github-copilot"))
+        self.h.stop()
+        lj = self.h.hub / "local.json"
+        lj.write_text(json.dumps({**json.loads(lj.read_text()), "opencode": {"default_provider": "p2"}}))
+        self.h.start()
+        self.h.agent("reply", e1, "again")
+        self.h.wait(e1)
+        self.assertEqual(self.h.status(e1), "done")
+        self.assertEqual([c["argv"][c["argv"].index("-m") + 1] for c in self.h.calls("opencode")],
+                         ["github-copilot/mai-code-2"] * 2)
+        self.assertEqual([r["provider"] for r in self.h.job(e1)["runs"]], ["github-copilot"] * 2)
+
     def test_an_unreachable_local_model_server_falls_back_at_once(self):
         (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
             {"harness": "opencode", "provider": "local", "model": "qwen3-coder:30b"}, {"harness": "codex", "model": "gpt-6-luna"}]}}}))

@@ -1284,6 +1284,12 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
                              ("opencode", "local", "qwen3:8b"))
             self.assertEqual(usage.run_record(self.d, {**job, "model": "mai-code-2", "provider": None}, "done")["provider"],
                              "github-copilot")
+            # what a routed job keeps: a bare id the default now, a prefixed id nothing (never prefixed twice)
+            self.assertEqual([routing.bound_provider(c) for c in (
+                self._oc("mai-code-2"), self._oc("openrouter/mai-code-2"), self._oc("x-ai/grok-4.7", "openrouter"),
+                {"harness": "codex", "model": "gpt-6-luna"})], ["github-copilot", None, "openrouter", None])
+            self.assertEqual(model_arg(model="mai-code-2", provider=routing.bound_provider(self._oc("mai-code-2"))),
+                             "github-copilot/mai-code-2#high")
 
     # ------------------------------------------------------------ local models
 

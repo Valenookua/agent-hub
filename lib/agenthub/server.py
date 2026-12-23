@@ -622,7 +622,7 @@ def schedule(running, rr, drain=False):
                     # in memory only: start_job saves it; a job held by the limits below is routed again next pass
                     job.update(harness=c["harness"], model=c["model"], effort=c.get("effort"))
                     job.pop("provider", None)
-                    job.update({"provider": c["provider"]} if c.get("provider") else {})  # replies keep it too
+                    job.update({"provider": p} if (p := bound_provider(c)) else {})  # replies keep it too
                     job["route"]["bound"] = ckey(c)
                 elif job.get("route"):
                     # a routed job queued with its route bound restarts on it (a reply, a recovery in its session or
