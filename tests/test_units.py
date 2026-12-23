@@ -731,6 +731,40 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(ui["list"], {b: web.project_overview(P, branch=b)["tasks"]["total"] for b in ("a", "b")})
             self.assertEqual((ui["list"], ui["a"], ui["tops"], ui["t1"]),
                              ({"a": 2, "b": 1}, ["t1.md", "t2.md"], ["j2"], ["j2", "o1"]))
+        # Branches view: one row per branch a started job ran on, with the overview's numbers for that branch
+        later = (dt.datetime.now() + dt.timedelta(hours=1)).isoformat(timespec="seconds")
+        self._job_dir(P, "rq", {"id": "rq", "project": P, "role": "implementer", "created": old, "checkout_branch": "c",
+                                "inputs": [str(tasks / "t3.md")],  # requeued: its times are only in runs
+                                "runs": [run("opencode", "grok", 40, 0.25, recent), run("codex", "sol", 7, 0.0, later)]},
+                      "done")
+        job("dt", "explorer", old, None, [run("agy", "neon", 3, 0.0, old)], inputs=[str(tasks / "t3.md")])  # detached
+        self._job_dir(P, "nv", {"id": "nv", "project": P, "role": "explorer", "created": later,
+                                "inputs": [str(tasks / "t2.md")]}, "queued")  # never started: on no branch
+        job("so", "explorer", old, "solo", [run("opencode", "grok", 11, 0.125, old)])  # untasked
+        job("rj", "reviewer", old, "r", [run("codex", "sol", 4, 0.0, old)], inputs=[str(tasks / "t2.md")])
+        with patch.object(usage, "METERED", {"opencode"}):
+            rows = web.project_branches(P)
+            self.assertEqual({r["branch"] for r in rows}, {"a", "b", "c", "r", "solo", jobs.NO_BRANCH})
+            for r in rows:
+                ov = web.project_overview(P, branch=r["branch"])
+                self.assertEqual([r["tasks"], r["wall_seconds"], r["agent_seconds"], r["billed_usd"], r["plan_usd"]],
+                                 [ov["tasks"], ov["usage"]["wall_seconds"],
+                                  *(ov["usage"]["totals"][k] for k in ("agent_seconds", "billed_usd", "plan_usd"))],
+                                 r["branch"])
+            H = web.make_ui_handler(8765)
+            code, _, body = self._http_get(H, f"/api/branches?project={P}")
+            self.assertEqual((code, json.loads(body)), (200, {"project": P, "branches": rows}))
+            self.assertEqual([self._http_get(H, f"/api/branches?project={p}")[0] for p in ("nope", "../x", "")],
+                             [404, 404, 404])
+        by = {r["branch"]: r for r in rows}
+        self.assertEqual(rows, sorted(rows, key=lambda r: (r["last"] or "", r["branch"]), reverse=True))
+        self.assertEqual((rows[0]["branch"], by["c"]["last"]), ("c", later))  # from its runs
+        self.assertEqual((by["c"]["tasks"]["total"], by["c"]["billed_usd"], by["solo"]["tasks"]["total"],
+                          by["solo"]["billed_usd"]), (1, 0.25, 0, 0))  # untasked jobs count nowhere, as in the overview
+        self.assertEqual({b: (r["state"], r["ahead"], r["signing"]) for b, r in by.items()},
+                         {"a": ("unknown", None, None), "b": ("unknown", None, None), "c": ("unknown", None, None),
+                          "solo": ("unknown", None, None), jobs.NO_BRANCH: ("unknown", None, None),
+                          "r": ("rejected", None, None)})  # the repository has no .git: unknown, rejected without git
 
     def test_usage_stats_orchestrator_block_and_ui_agree_on_one_task(self):
         from unittest import mock

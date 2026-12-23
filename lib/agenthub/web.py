@@ -19,6 +19,7 @@ from .prompts import *  # noqa: F401,F403
 from .routing import *  # noqa: F401,F403
 from .stats import *  # noqa: F401,F403
 from .usage import *  # noqa: F401,F403
+from .usage import _load
 from .util import *  # noqa: F401,F403
 
 
@@ -319,6 +320,41 @@ def branch_git(repo, names, budget=10.0):
     return out
 
 
+def _activity(j):
+    """A job's latest timestamp: created, started, finished or any run's (requeued jobs keep theirs in runs)."""
+    return max((x for x in (j.get("created"), j.get("started"), j.get("finished"),
+                            *(r.get(k) for r in j.get("runs") or [] if isinstance(r, dict)
+                              for k in ("started", "finished")))
+                if isinstance(x, str)), default=None)
+
+
+def project_branches(project):
+    """Every branch the project's jobs ran on (job_branch, all time), newest activity first: per branch the
+    overview's task counts, wall/agent time and costs (= project_overview(project, branch=b)), and its state:
+    rejected (every task on it rejected), else branch_git's open (+ ahead, signing) / gone / unknown."""
+    jobs = _load(project)
+    ran = {i: b for i, j in jobs.items() if (b := job_branch(project, j)) is not None}
+    buckets, last = {b: {} for b in ran.values()}, {}
+    for t, ps in task_groups(project, jobs).items():  # one pass in task_groups' order: summarize rounds as it adds
+        for p in ps:
+            if (b := ran.get(p[0].name)) is not None:
+                buckets[b].setdefault(t, []).append(p)
+    for i, b in ran.items():
+        last[b] = max(filter(None, (last.get(b), _activity(jobs[i]))), default=None)
+    rows = []
+    for b, scoped in buckets.items():
+        use, tasks = overview_totals(project, scoped)
+        rows.append({"branch": b, "last": last[b], "tasks": tasks, "wall_seconds": use["wall_seconds"],
+                     **{k: use["totals"][k] for k in ("agent_seconds", "billed_usd", "plan_usd")},
+                     "state": "rejected" if tasks["total"] and tasks["rejected"] == tasks["total"] else None,
+                     "ahead": None, "signing": None})
+    rows.sort(key=lambda r: (r["last"] or "", r["branch"]), reverse=True)  # before the git budget is spent
+    git = branch_git((load_project(project) or {}).get("repo"), [r["branch"] for r in rows if not r["state"]])
+    for r in rows:
+        r.update(git.get(r["branch"], {}))
+    return rows
+
+
 def inject_preview_banner(page, branch, short_sha):
     label = f"preview {html.escape(branch, quote=True)}@{html.escape(short_sha, quote=True)}"
     banner = (
@@ -479,10 +515,13 @@ def make_ui_handler(port, repo=None):
                                                       "branch": branch, "usage": use, "usage_md": usage_text(use),
                                                       "findings": task_findings(proj, pairs)}),
                                      "application/json")
-                if u.path == "/api/overview":
+                if u.path in ("/api/overview", "/api/branches"):
                     proj = q.get("project", "")
                     if not proj or "/" in proj or proj.startswith(".") or not (load_project(proj) or (JOBS / proj).is_dir()):
                         return self.send(404, "{}", "application/json")
+                    if u.path == "/api/branches":
+                        return self.send(200, json.dumps({"project": proj, "branches": project_branches(proj)}),
+                                         "application/json")
                     days = int(q["days"]) if q.get("days", "").isdigit() else None
                     return self.send(200, json.dumps(project_overview(proj, days, branch)), "application/json")
                 if u.path == "/api/stats":
