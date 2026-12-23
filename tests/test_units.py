@@ -841,7 +841,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        names = "dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|neutral|branchView|tasksOf|topsOf|bTasks|branchList"
+        names = ("dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|neutral|branchView|tasksOf|topsOf|bTasks|"
+                 "branchList|bState|bMeta")
         js = "\n".join([*re.findall(rf"^function (?:{names})\([^\n]*(?:\n [^\n]*)*", ui, re.M),
                         *re.findall(r"^const NOB=.*$", ui, re.M)])
         p = subprocess.run(["node", "-e", "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));" + prelude + js + "\nlet out;"
@@ -901,12 +902,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                               **{"agenthub.filters": json.dumps({"branch": ["x"]})})
         self.assertEqual(bad, {})
 
-    def test_rendered_branch_counts_and_detail_responses_follow_the_selection(self):
-        if not shutil.which("node"):
-            self.skipTest("node is not installed")
-        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
-        stub = """
+    def test_the_ui_branch_row_shows_state_and_overview_numbers(self):
+        rows = [{"state": "open", "ahead": 2, "signing": "mixed"}, {"state": "open", "ahead": 0, "signing": None},
+                {"state": "open", "ahead": None, "signing": None}, {"state": "gone"}, {"state": "rejected"},
+                {"state": "unknown"}]
+        full = {"tasks": {"total": 3, "done": 1, "rejected": 1, "open": 1}, "last": "2026-12-22T10:05:09",
+                "wall_seconds": 3661, "agent_seconds": 90, "billed_usd": 0.5, "plan_usd": 1.25}
+        empty = {"tasks": {"total": 0, "done": 0, "rejected": 0, "open": 0}, "last": None, "wall_seconds": 0,
+                 "agent_seconds": 0, "billed_usd": 0, "plan_usd": 0}
+        got = self._ui_render("out=[d.rows.map(bState),bMeta(d.full),bMeta(d.empty)]", rows=rows, full=full, empty=empty)
+        self.assertEqual(got, [["open · ahead 2 · mixed", "open · ahead 0", "open · ahead ?", "gone", "rejected", "unknown"],
+                               "3 tasks (1 done, 1 rejected, 1 open) · 2026-12-22 10:05 · wall 61m01s · agent 1m30s · "
+                               "$0.5000 billed · ≈$1.2500 plan-covered",
+                               "0 tasks · — · wall 0s · agent 0s · $0.0000 billed"])
+
+    # the whole UI script under node: a stub DOM, fetch answered by hand (pending: url -> answer(body, ok=true)) and a
+    # localStorage that records writes in `store`, seeded from `SEED` when the test defines it
+    _UI_STUB = """
 const assert=require('node:assert/strict');
 class Element {
  constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
@@ -921,15 +933,23 @@ const elements={};
 const document={querySelector:s=>elements[s]??=new Element(),createElement:()=>new Element(),
  createElementNS:()=>new Element(),createTextNode:s=>s,addEventListener(){}};
 const getComputedStyle=()=>({getPropertyValue(){return ''}});
-const localStorage={getItem(){return null},setItem(){}};
+const store=typeof SEED==='object'&&SEED?{...SEED}:{};
+const localStorage={getItem:k=>Object.hasOwn(store,k)?store[k]:null,setItem(k,v){store[k]=String(v)}};
 const window={scrollTo(){}};
 class Option extends Element {constructor(label,value){super();this.textContent=label;this.value=value}}
 const setInterval=()=>{};
 const pending=new Map();
-const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,json:async()=>body})));
+const fetch=url=>new Promise(resolve=>pending.set(url,(body,ok=true)=>resolve({ok,json:async()=>body})));
 const sources=[];
 class EventSource {constructor(url){this.url=url;sources.push(this)} addEventListener(){} close(){this.closed=true}}
 """
+
+    def test_rendered_branch_counts_and_detail_responses_follow_the_selection(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        stub = self._UI_STUB
         assertions = r"""
 (async()=>{
  const job=(id,parent,branch)=>({id,parent,project:'p',role:'reviewer',harness:'codex',model:'m',ran_on:branch,
@@ -1005,6 +1025,85 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
 """
         result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_branches_view_survives_reload_per_project(self):
+        """Each page load is a fresh node process on the storage the previous one left: the view, each project's
+        branch and the branch overview opened last come back; a broken stored value falls back to the Tasks view."""
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        helpers = r"""
+const tick=()=>new Promise(r=>setTimeout(r,0));
+const answer=(url,body,ok)=>{assert(pending.has(url),url+' not requested: '+[...pending.keys()]);pending.get(url)(body,ok);pending.delete(url)};
+const tJob=(id,project)=>({id,project,parent:null,role:'reviewer',harness:'codex',model:'m',ran_on:'A',task_file:'t.md',
+ task_files:['t.md'],status:'done',first:'',task:'',job:{},created:'2026-12-22T10:00:00'});
+const LIST={projects:[{name:'p'},{name:'q'}],jobs:[tJob('a','p'),tJob('b','q')],
+ tasks:['p','q'].map(project=>({file:'t.md',title:'task of '+project,project,status:'done',mtime:0}))};
+const tRow=(branch,state,ahead,signing)=>({branch,state,ahead,signing,last:'2026-12-22T10:00:00',
+ tasks:{total:1,done:1,rejected:0,open:0},wall_seconds:60,agent_seconds:30,billed_usd:0.5,plan_usd:0});
+const P_ROWS={project:'p',branches:[tRow('A','open',2,'mixed'),tRow('B','gone',null,null)]};
+const Q_ROWS={project:'q',branches:[tRow('A','open',0,null)]};
+const OV={tasks:{total:1,done:1,rejected:0,open:0},usage:{}};
+const bRows=b=>$('#list').children.filter(x=>(x.className||'').startsWith('task')&&x.textContent.includes('⎇ '+b));
+const tFind=(e,f)=>f(e)?e:(e.children||[]).filter(c=>c&&typeof c==='object').map(c=>tFind(c,f)).find(Boolean)||null;
+const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'));
+"""
+
+        def page(seed, steps):
+            p = subprocess.run(["node", "-e", f"const SEED={json.dumps(seed)};" + self._UI_STUB + script + helpers
+                                + "(async()=>{" + steps + "\nprocess.stdout.write(JSON.stringify(store))})()"
+                                + ".catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+        # 1. fresh: switch to Branches, pick p's branch A: its tree under the row, its overview with the Canvas slot
+        first = page({}, r"""
+ F.branch={};$('#hideold').checked=false;
+ answer('/api/jobs',LIST);await tick();assert.equal(F.view,'tasks');
+ $('#vbranches').onclick();assert.equal(F.view,'branches');
+ answer('/api/branches?project=p',P_ROWS);answer('/api/branches?project=q',Q_ROWS);await tick();
+ let L=$('#list').textContent;
+ for(const s of ['open · ahead 2 · mixed','gone','open · ahead 0','1 task (1 done, 0 rejected, 0 open)'])assert(L.includes(s),s);
+ assert.doesNotMatch(L,/task of/);
+ F.q='no such task';render();assert.equal(bRows('A').length,2);F.q='';  // search, status and role filter tasks only
+ bRows('A')[0].onclick();assert.equal(F.branch.p,'A');assert.equal(F.bproj,'p');
+ L=$('#list').textContent;assert.match(L,/task of p/);assert.doesNotMatch(L,/task of q/);assert.match(bRows('A')[0].className,/sel/);
+ assert.deepEqual(overviews(),['/api/overview?project=p&days=&branch=A']);answer(overviews()[0],OV);await tick();
+ const cv=tFind($('#detail'),e=>e.text==='Canvas');assert(cv&&cv.disabled===true,'disabled Canvas slot');""")
+        self.assertEqual({k: v for k, v in json.loads(first["agenthub.filters"]).items() if k in ("view", "branch", "bproj")},
+                         {"view": "branches", "branch": {"p": "A"}, "bproj": "p"})
+        # 2. reload: the view, row A selected and p's overview on A again; 3. q's overview picker takes its own A
+        second = page(first, r"""
+ assert.equal(F.view,'branches');assert.deepEqual(sel,{project:'p',overview:true});
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),['/api/overview?project=p&days=&branch=A']);
+ answer('/api/branches?project=p',P_ROWS);answer('/api/branches?project=q',Q_ROWS);await tick();
+ assert.match(bRows('A')[0].className,/sel/);assert.doesNotMatch(bRows('A')[1].className,/sel/);
+ answer(overviews()[0],OV);await tick();
+ openOverview('q');assert.equal(F.bproj,undefined);  // q has no branch: a reload would not reopen p's overview
+ answer('/api/overview?project=q&days=',OV);await tick();
+ const pick=tFind($('#detail'),e=>e.title==='tasks and jobs that ran on a branch, as the server recorded it');
+ pick.value='A';pick.onchange();assert.equal(F.bproj,'q');assert.deepEqual(F.branch,{p:'A',q:'A'});
+ answer('/api/overview?project=q&days=&branch=A',OV);await tick();""")
+        # 3. reload: q's overview, p keeps A; 4. a click on q's selected row clears q's branch
+        third = page(second, r"""
+ assert.deepEqual(sel,{project:'q',overview:true});assert.equal(F.branch.p,'A');
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),['/api/overview?project=q&days=&branch=A']);
+ answer('/api/branches?project=q',Q_ROWS);await tick();assert.match($('#list').textContent,/loading branches…/);
+ const qa=bRows('A');assert.equal(qa.length,1);assert.match(qa[0].className,/sel/);qa[0].onclick();
+ assert.deepEqual(F.branch,{p:'A'});assert.equal(F.bproj,undefined);""")
+        # 4. reload: nothing reopens; failed fetches say so and keep the last rows
+        page(third, r"""
+ assert.equal(sel,null);assert.equal(F.view,'branches');
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),[]);
+ answer('/api/branches?project=p',null,false);answer('/api/branches?project=q',Q_ROWS);await tick();
+ assert.match($('#list').textContent,/branches unavailable — retrying/);
+ BR.get('q').at=0;render();answer('/api/branches?project=q',null,false);await tick();
+ assert.match($('#list').textContent,/branch list may be stale: last refresh failed/);assert.equal(bRows('A').length,1);""")
+        # 5. broken stored values: the Tasks view, nothing selected, no exception
+        page({"agenthub.filters": json.dumps({"view": "x", "branch": {"p": 5}, "bproj": {}})}, r"""
+ assert.equal(F.view,'tasks');assert.equal(sel,null);
+ answer('/api/jobs',LIST);await tick();assert.deepEqual(overviews(),[]);""")
 
     def test_the_ui_tag_filter_keeps_projects_with_any_chosen_tag(self):
         self.assertEqual(self._ui_render("out=[tagMatch({tags:['x']},[]),tagMatch({tags:['a']},['b','a']),"

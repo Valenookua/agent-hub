@@ -81,10 +81,11 @@ label.f{font-size:12px;color:var(--mut)}
 .tagbox{position:absolute;z-index:20;top:calc(100% + 4px);left:0;min-width:170px;max-height:280px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 0;box-shadow:0 4px 14px #0003}.tagbox label{display:flex;gap:6px;align-items:center;padding:2px 10px;cursor:pointer;white-space:nowrap}.tagbox label:hover{background:var(--sel)}.tagbox .m{padding:3px 10px}.tagbox .clr{cursor:pointer;border-top:1px solid var(--line)}#tools .tagbox input{flex:none;min-width:0;padding:0}
 .proj.sel{background:var(--sel)}.proj .pname{cursor:pointer}.proj .pname:hover{text-decoration:underline}
 .pbr{margin:0 16px 4px 38px;font-size:12px;color:var(--mut);display:flex;gap:6px;align-items:center}.pbr select,.bsel select{font:inherit;font-size:12px;padding:1px 4px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;max-width:100%}.pbr select.on,.bsel select.on{border-color:var(--run);color:var(--run)}.bsel{display:inline-flex;gap:6px;align-items:center;color:var(--mut)}
+#tools .viewsw{margin:0}.viewsw button:disabled{opacity:.5;cursor:default}
 </style></head><body>
 <header><h1>agent-hub</h1><span class="mut" id="srv"></span><span id="quota"></span><span class="sp"></span>
 <button id="notify" title="browser notifications: a task finished or needs attention">🔔 notify</button><button id="statsbtn">stats</button><button id="collall">collapse all</button><button id="expall">expand all</button>&nbsp;<label class="f"><input type="checkbox" id="raw"> raw text</label>&nbsp;&nbsp;<label class="f"><input type="checkbox" id="hideold"> only last 24 h</label></header>
-<main><div id="left"><div id="tools"><input id="q" placeholder="search tasks and jobs…"><select id="fproj"><option value="">all projects</option></select><details id="ftags" class="tagdd" title="projects with any of the chosen tags"><summary id="ftagsum">any tag</summary><div id="ftagbox" class="tagbox"></div></details><select id="fstatus"><option value="">any status</option><option value="active">running / queued</option><option value="failed">failed / blocked</option><option value="done">done</option></select><select id="frole"><option value="">any role</option></select></div><div id="list"></div></div><div id="detail"><div class="empty">Select a job</div></div></main>
+<main><div id="left"><div id="tools"><span class="viewsw" id="views"><button id="vtasks">Tasks</button><button id="vbranches">Branches</button></span><input id="q" placeholder="search tasks and jobs…"><select id="fproj"><option value="">all projects</option></select><details id="ftags" class="tagdd" title="projects with any of the chosen tags"><summary id="ftagsum">any tag</summary><div id="ftagbox" class="tagbox"></div></details><select id="fstatus"><option value="">any status</option><option value="active">running / queued</option><option value="failed">failed / blocked</option><option value="done">done</option></select><select id="frole"><option value="">any role</option></select></div><div id="list"></div></div><div id="detail"><div class="empty">Select a job</div></div></main>
 <script>
 // minimal Markdown renderer: escapes HTML first, links only http(s)
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
@@ -167,8 +168,24 @@ function branchSel(p,all,cls){const w=el('div',cls||'bsel'),s=el('select'),cur=F
  s.append(new Option('all branches',''));for(const b of bl)s.append(new Option(bLabel(b.branch)+' · '+b.tasks+' task'+(b.tasks===1?'':'s'),b.branch));
  if(cur&&!bl.some(b=>b.branch===cur))s.append(new Option(bLabel(cur)+' · 0 tasks',cur));
  s.value=cur;s.classList.toggle('on',!!cur);s.title='tasks and jobs that ran on a branch, as the server recorded it';s.onclick=ev=>ev.stopPropagation();
- s.onchange=()=>{if(s.value)F.branch[p]=s.value;else delete F.branch[p];saveF();liveClose();lastDraw='';render();loadDetail(true)};
+ s.onchange=()=>{pickBranch(p,s.value);liveClose();lastDraw='';render();loadDetail(true)};
  w.append(el('span','','⎇'),s);return w}
+// Branches view: /api/branches per project, fetched while shown, one request at a time, at most every 15 s; a failed
+// refresh keeps the last rows
+const BR=new Map();
+function brFetch(n){let c=BR.get(n);if(!c)BR.set(n,c={at:0,rows:null,failed:false,busy:false});
+ if(!c.busy&&!document.hidden&&Date.now()-c.at>=15000){c.busy=true;fetch('/api/branches?project='+encodeURIComponent(n))
+  .then(r=>r.ok?r.json():Promise.reject()).then(o=>{c.rows=o.branches;c.failed=false},()=>{c.failed=true})
+  .finally(()=>{c.busy=false;c.at=Date.now();if(F.view==='branches')render()})}
+ return c}
+function brNote(c){return c.failed?(c.rows?'branch list may be stale: last refresh failed':'branches unavailable — retrying'):c.rows?'no branches yet':'loading branches…'}
+function bState(r){return r.state==='open'?['open','ahead '+(r.ahead==null?'?':r.ahead),r.signing].filter(Boolean).join(' · '):r.state}
+function bMeta(r){const T=r.tasks;return T.total+' task'+(T.total===1?'':'s')+(T.total?' ('+T.done+' done, '+T.rejected+' rejected, '+T.open+' open)':'')
+ +' · '+(r.last||'—').slice(0,16).replace('T',' ')+' · wall '+cliSecs(r.wall_seconds)+' · agent '+cliSecs(r.agent_seconds)+' · '+usd(r.billed_usd)+' billed'+(r.plan_usd?' · ≈'+usd(r.plan_usd)+' plan-covered':'')}
+function branchRow(n,r){const on=F.branch[n]===r.branch,w=el('div','task'+(on?' sel':'')),l1=el('div','l1'),st=el('span','st '+({open:'running',gone:'done',rejected:'rejected'}[r.state]||''),bState(r));
+ st.title='open: in the repository (ahead: commits not on the base branch; signing = signature present, not verified) · gone: no longer in it · rejected: every task rejected · unknown: no readable local repository';
+ l1.append(el('span','ttl','⎇ '+bLabel(r.branch)),el('span','sp'),st);w.append(l1,el('div','l2',bMeta(r)));
+ w.onclick=()=>{pickBranch(n,on?'':r.branch);openOverview(n)};return w}
 function openJob(x,ev){if(ev)ev.stopPropagation();sel={project:x.project,id:x.id,turn:x._of>1?x._t:null};if(sel.turn)tab='history';render();loadDetail()}
 function isSel(j){return sel&&sel.id===j.id&&(!sel.turn||!(j._of>1)||sel.turn===j._t)}
 function stepsOf(jobs,id){const kids=jobs.filter(x=>x.parent===id).flatMap(turnViews).sort((a,b)=>a._start<b._start?-1:a._start>b._start?1:(a.id<b.id?-1:1)),out=[];
@@ -269,9 +286,13 @@ function taskBranches(list){return [...new Set(list.map(x=>x.branch).filter(Bool
 const FINAL=['done','blocked','failed','timeout','cancelled','rejected','interrupted'];
 // tags: projects with any of them, as `agent project list --tag a --tag b`
 // branch: per project, the branch whose tasks and jobs it shows (absent = all branches)
-const F=Object.assign({q:'',proj:'',status:'',role:'',tags:[],branch:{}},JSON.parse(localStorage.getItem('agenthub.filters')||'{}'));
+// view: tasks | branches; bproj: the project whose branch overview was opened last (reopened on reload)
+const F=Object.assign({q:'',proj:'',status:'',role:'',tags:[],branch:{},view:'tasks'},JSON.parse(localStorage.getItem('agenthub.filters')||'{}'));
 if(!Array.isArray(F.tags))F.tags=[];
 if(!F.branch||typeof F.branch!=='object'||Array.isArray(F.branch))F.branch={};
+if(F.view!=='branches')F.view='tasks';
+if(F.view==='branches'&&typeof F.bproj==='string'&&Object.hasOwn(F.branch,F.bproj)&&typeof F.branch[F.bproj]==='string'&&F.branch[F.bproj])sel={project:F.bproj,overview:true};
+function pickBranch(p,b){if(b){F.branch[p]=b;F.bproj=p}else{delete F.branch[p];if(F.bproj===p)delete F.bproj}saveF()}
 function saveF(){localStorage.setItem('agenthub.filters',JSON.stringify(F))}
 function tagMatch(p,tags){return !tags.length||!!p&&(p.tags||[]).some(t=>tags.includes(t))}
 function projOk(n){return tagMatch(data.projects.find(p=>p.name===n),F.tags)}
@@ -376,8 +397,9 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
  $('#srv').textContent=data.server?'server running, pid '+data.server:'server stopped';quotaBar(data.quota||{});
  fillSel('#fproj',[...new Set([...data.projects.map(p=>p.name),...data.jobs.map(j=>j.project)])]);fillSel('#frole',[...ORDER,'tracker']);fillTags();
  $('#q').value!==F.q&&document.activeElement!==$('#q')&&($('#q').value=F.q);$('#fproj').value=F.proj;$('#fstatus').value=F.status;$('#frole').value=F.role;
+ for(const v of ['tasks','branches'])$('#v'+v).classList.toggle('on',F.view===v);
  const att=attention(data);if(att.length)L.append(attnBox(att));
- if(filtersOn()){const js=data.jobs.filter(jobMatch),ts=(data.tasks||[]).filter(taskMatch);L.append(el('div','proj',ts.length+' tasks · '+js.length+' jobs match'));
+ if(F.view!=='branches'&&filtersOn()){const js=data.jobs.filter(jobMatch),ts=(data.tasks||[]).filter(taskMatch);L.append(el('div','proj',ts.length+' tasks · '+js.length+' jobs match'));
   const trees=new Map();const tree=p=>{if(!trees.has(p))trees.set(p,branchView(data.jobs.filter(j=>j.project===p),F.branch[p]));return trees.get(p)};
   for(const t of ts){const box=el('div','tbox'),pj=tree(t.project),m=F.branch[t.project]&&tasksOf(pj),
    ids=new Set(m?pj.filter(j=>m(j).has(t.file)).map(j=>j.id):pj.filter(j=>j.task_file===t.file).flatMap(r=>[r.id,...descendants(pj,r.id).map(j=>j.id)]));
@@ -397,7 +419,10 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   for(const [v,k,c] of [[tasks.length,'tasks'],[jobs.filter(j=>!j._neutral).length,'jobs'],[run,'running',run?'on':''],[q,'queued',q?'on':''],[p?p.parallel:'–','parallel']]){const s=el('span','pm'+(c?' '+c:''));s.append(el('b','',String(v)),document.createTextNode(' '+k));pm.append(s)}
   h.append(el('span','pbreak'),pm);h.onclick=()=>toggle('p:'+n);L.append(h);
   if(isColl('p:'+n))continue;
-  if(br||all.some(j=>j.ran_on))L.append(branchSel(n,all,'pbr'));
+  let rest=null;if(F.view==='branches'){const c=brFetch(n),rows=c.rows||[],k=rows.findIndex(r=>r.branch===br);  // rows, the selected one's tree under it
+   if(c.failed||!rows.length)L.append(el('div','pbr',brNote(c)));
+   for(const r of k<0?rows:rows.slice(0,k+1))L.append(branchRow(n,r));if(k<0)continue;rest=rows.slice(k+1)}
+  else if(br||all.some(j=>j.ran_on))L.append(branchSel(n,all,'pbr'));
   const asc=[...jobs].sort((a,b)=>a.id<b.id?-1:1),byId=Object.fromEntries(asc.map(j=>[j.id,j]));
   const rootOf=j=>{let x=j;while(x.parent&&byId[x.parent])x=byId[x.parent];return x};
   const taskOf=j=>rootOf(j).task_file,inT=(j,f)=>br?mem(j).has(f):taskOf(j)===f;
@@ -410,7 +435,8 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   const other=br?otherJobs.filter(j=>!otherJobs.some(p=>p.id===j.parent)).reverse():roots.filter(r=>!tasks.some(t=>t.file===r.task_file));
   if(other.length){const key='o:'+n,oh=el('div','task');const l1=el('div','l1');
    l1.append(caret(key,1),el('span','ttl','Other jobs'),el('span','sp'),el('span','m',(br?otherJobs.filter(j=>!j._neutral):other).length+' without a task file'));oh.append(l1);
-   oh.onclick=()=>toggle(key);const box=el('div','tbox');box.append(oh);L.append(box);if(!isColl(key))rootRows(box,other,otherJobs)}}}
+   oh.onclick=()=>toggle(key);const box=el('div','tbox');box.append(oh);L.append(box);if(!isColl(key))rootRows(box,other,otherJobs)}
+  if(rest)for(const r of rest)L.append(branchRow(n,r))}}
 function setAll(collapse){if(!data)return;const keys=[...data.projects.map(p=>'p:'+p.name),...(data.tasks||[]).map(t=>'t:'+t.project+'/'+t.file),
  ...new Set(data.jobs.map(j=>'o:'+j.project)),...data.jobs.filter(j=>data.jobs.some(x=>x.parent===j.id)).map(j=>'j:'+j.id)];
  const parents=[...new Set(data.jobs.filter(j=>j.parent).map(j=>j.parent))];
@@ -530,7 +556,7 @@ function periodSel(v,on){const s=el('select');for(const [k,n] of PERIODS)s.appen
 // project overview (/api/overview): totals over the project's tasks for a period, with the panel's branch only on it;
 // fetched again when the project's jobs change, else at most every 30 s
 const OVF=Object.assign({days:''},JSON.parse(localStorage.getItem('agenthub.overviewf')||'{}'));let ovKey='',ovAt=0;
-function openOverview(n){liveClose();sel={project:n,overview:true};render();loadDetail(true)}
+function openOverview(n){if(F.branch[n])F.bproj=n;else delete F.bproj;saveF();liveClose();sel={project:n,overview:true};render();loadDetail(true)}
 async function loadOverview(force,request){const p=sel.project,b=F.branch[p]||'',pj=(data?data.jobs:[]).filter(j=>j.project===p);
  const key=[p,OVF.days,b,$('#raw').checked,pj.map(j=>j.id+j.status+j.tokens).join()].join('|');
  if(!force&&lastDraw==='o'&&key===ovKey&&Date.now()-ovAt<30000)return;  // only while this overview is drawn
@@ -539,9 +565,11 @@ async function loadOverview(force,request){const p=sel.project,b=F.branch[p]||''
  const D=$('#detail'),keepY=D.scrollTop;D.textContent='';const bar=el('div','statsbar');
  bar.append(el('b','','Project · '+p),periodSel(OVF.days,v=>{OVF.days=v;localStorage.setItem('agenthub.overviewf',JSON.stringify(OVF));loadDetail(true)}),branchSel(p,pj));
  const T=o.tasks,S=el('div','kpis'),k=(v,l)=>{const x=el('div','kpi');x.append(el('b','',String(v)),el('span','',l));S.append(x)};
- k(T.total,'tasks');k(T.done,'done');k(T.rejected,'rejected');k(T.open,'open');D.append(bar,S);
+ k(T.total,'tasks');k(T.done,'done');k(T.rejected,'rejected');k(T.open,'open');D.append(bar);
+ if(b){const sw=el('div','viewsw'),cv=el('button','','Canvas');cv.disabled=true;cv.title='canvas report per branch: next task';sw.append(el('button','on','Overview'),cv);D.append(sw)}D.append(S);
  if(o.usage.runs)D.append(usageStrip(o.usage),modelTable(o.usage.by_model||[],'mods:overview',o.usage.time_split?SPLIT:''),roleTable(o.usage.by_role||[]));
  D.append(view(o.findings_md||'(no numbered findings [F1] or corrections [C1] here)'));D.scrollTop=keepY}
+for(const v of ['tasks','branches'])$('#v'+v).onclick=()=>{F.view=v;saveF();render()};
 const SF=Object.assign({project:'',days:''},JSON.parse(localStorage.getItem('agenthub.statsf')||'{}'));
 async function loadStats(){const request=++detailRequest;localStorage.setItem('agenthub.statsf',JSON.stringify(SF));
  const r=await fetch('/api/stats?project='+encodeURIComponent(SF.project)+'&days='+encodeURIComponent(SF.days));if(!r.ok)return;const t=await r.json();
@@ -551,5 +579,5 @@ async function loadStats(){const request=++detailRequest;localStorage.setItem('a
  const ds=periodSel(SF.days,v=>{SF.days=v;loadStats()});
  ps.onchange=()=>{SF.project=ps.value;loadStats()};
  bar.append(el('b','','Stats'),ps,ds);D.append(bar,...(t.models&&t.models.length?[modelTable(t.models,'mods:stats','all roles · '+SPLIT)]:[]),view(t.md))}
-$('#statsbtn').onclick=()=>{liveClose();sel=null;lastDraw='';render();loadStats()};document.addEventListener('click',ev=>{const d=$('#ftags');if(d.open&&!d.contains(ev.target))d.open=false});$('#hideold').onchange=render;$('#collall').onclick=()=>setAll(true);$('#expall').onclick=()=>setAll(false);$('#raw').onchange=loadDetail;loadList();let ticking=false;setInterval(async()=>{if(ticking||document.hidden&&!notifyOn)return;ticking=true;try{await loadList();if(sel&&!document.hidden)await loadDetail()}finally{ticking=false}},3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadList();if(sel)loadDetail()}});
+$('#statsbtn').onclick=()=>{liveClose();sel=null;lastDraw='';render();loadStats()};document.addEventListener('click',ev=>{const d=$('#ftags');if(d.open&&!d.contains(ev.target))d.open=false});$('#hideold').onchange=render;$('#collall').onclick=()=>setAll(true);$('#expall').onclick=()=>setAll(false);$('#raw').onchange=loadDetail;loadList().then(()=>{if(sel&&data)loadDetail(true)});let ticking=false;setInterval(async()=>{if(ticking||document.hidden&&!notifyOn)return;ticking=true;try{await loadList();if(sel&&!document.hidden)await loadDetail()}finally{ticking=false}},3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadList();if(sel)loadDetail()}});
 </script></body></html>
