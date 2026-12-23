@@ -37,6 +37,24 @@ class Units(unittest.TestCase):
         self.assertEqual(pipeline.parse_pipeline("implement > review > fix:2 > review > fix:1")[0],
                          "implement:pair > review:pair > fix:2 > review:pair > fix:1")
 
+    def test_conform_runs_after_implement_in_presets_and_forced_pipelines(self):
+        for name in ("light", "standard", "heavy"):
+            norm, preset = pipeline.parse_pipeline(name)
+            self.assertIn("implement", norm)
+            self.assertLess(norm.index("implement"), norm.index("conform"), name)
+            self.assertLess(norm.index("conform"), norm.index("review"), name)
+            self.assertEqual(pipeline.parse_pipeline(norm), (norm, name))  # its normalized form is the same preset
+        self.assertNotIn("conform", pipeline.parse_pipeline("research")[0])
+        self.assertEqual(pipeline.parse_pipeline("implement:single > conform > review:pair > fix:1 > verify"),
+                         ("implement:single > conform > review:pair > fix:1 > verify", None))
+        with self.assertRaisesRegex(ValueError, "conform needs an implement block before it"):
+            pipeline.parse_pipeline("conform > implement > review")
+        with self.assertRaisesRegex(ValueError, "conform needs an implement block before it"):
+            pipeline.parse_pipeline("research > conform > review")
+        with self.assertRaisesRegex(ValueError, "takes no argument"):
+            pipeline.parse_pipeline("implement > conform:pair > review")
+        self.assertIn("- `conform` — architect compares the diff", pipeline.pipeline_help())
+
     def test_a_single_reviewer_is_not_enough(self):
         with self.assertRaisesRegex(ValueError, "review:single"):
             pipeline.parse_pipeline("implement > review:single")

@@ -1092,17 +1092,18 @@ class ServerTest(unittest.TestCase):
         self.h.start()
         o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--track", "light")
         o2 = self.h.delegate("orchestrator", "codex", "m", "deliver")
-        o3 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--pipeline", "explore:2>design:pair > implement > review:triple > fix:3")
+        o3 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--pipeline", "explore:2>design:pair > implement > conform > review:triple > fix:3")
         self.h.wait(o, o2, o3)
         p1, p2, p3 = ((self.h.job_dir(i) / "prompt.md").read_text() for i in (o, o2, o3))
-        self.assertIn("`implement:single > review:pair > fix:1` — forced by the project-owner", p1)
+        self.assertIn("`implement:single > conform > review:pair > fix:1` — forced by the project-owner", p1)
         self.assertIn("compose one for this task from the blocks", p2)
-        self.assertIn("`explore:2 > design:pair > implement:pair > review:triple > fix:3` — forced", p3)
+        self.assertIn("`explore:2 > design:pair > implement:pair > conform > review:triple > fix:3` — forced", p3)
         self.assertIn("## Pipelines", p1)
         self.assertEqual((self.h.job(o3)["pipeline"], self.h.job(o3)["track"], self.h.job(o)["track"]),
-                         ("explore:2 > design:pair > implement:pair > review:triple > fix:3", None, "light"))
+                         ("explore:2 > design:pair > implement:pair > conform > review:triple > fix:3", None, "light"))
         for bad, why in (("implement > fix:1", "followed by a review"), ("review > fix:5", "allowed"),
-                         ("explore:2 > deploy", "unknown block"), ("research:pair", "followed by a review")):
+                         ("explore:2 > deploy", "unknown block"), ("research:pair", "followed by a review"),
+                         ("conform > implement > review", "implement block before it")):
             r = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
                              "--pipeline", bad, "--task", "x", check=False)
             self.assertIn(why, r.stderr, bad)

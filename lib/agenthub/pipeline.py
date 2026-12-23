@@ -4,6 +4,7 @@ Syntax: blocks joined by `>`, each `name` or `name:arg`, e.g. `explore:2 > desig
 Presets (the former tracks) are names for common pipelines. Rules every pipeline keeps (also when forced):
   - implement and research are each followed by a review block: at least two reviewers of another model family
     than the writer (both reviewer.main and reviewer.second are routed that way);
+  - conform (the architect's plan-conformance check of the diff) comes after an implement block;
   - at most MAX_FIX fix rounds, at most MAX_EXPLORE explorers; no empty pipeline;
   - a large change (LARGE_CHANGE_*) is reviewed by at least 3 different models (checked on the result).
 """
@@ -15,6 +16,7 @@ BLOCKS = {  # name: (allowed args, default arg, short meaning)
     "design": (("single", "pair"), "pair", "architect (pair: + helper)"),
     "research": (("single", "pair"), "pair", "researcher writes the document (pair: + helper)"),
     "implement": (("single", "pair"), "pair", "implementer on the branch (pair: + helper)"),
+    "conform": ((None,), None, "architect compares the diff with the approved plan and lists unplanned code [P1]…"),
     "review": (("pair", "triple"), "pair", "reviewers (pair: main + second, triple: + third); at least 2 of another family than the writer"),
     "fix": (tuple(range(0, 4)), 2, "at most N fix rounds after review"),
     "verify": ((None,), None, "run the project's checks / a manual checklist on the result"),
@@ -24,12 +26,12 @@ MIN_FOREIGN_REVIEWERS = 2  # reviewers of another model family than the writer, 
 # a large change gets at least 3 reviewers (different models find different problems); the server checks it
 LARGE_CHANGE_LINES, LARGE_CHANGE_FILES, LARGE_CHANGE_REVIEWERS = 400, 15, 3
 PRESETS = {
-    "light": "implement:single > review:pair > fix:1",
-    "standard": "explore:1 > design:single > implement:pair > review:pair > fix:2",
-    "heavy": "spec > explore:2 > design:pair > implement:pair > review:triple > fix:2",
+    "light": "implement:single > conform > review:pair > fix:1",
+    "standard": "explore:1 > design:single > implement:pair > conform > review:pair > fix:2",
+    "heavy": "spec > explore:2 > design:pair > implement:pair > conform > review:triple > fix:2",
     "research": "research:pair > review:pair > fix:1",
 }
-ORDER_HINT = ["spec", "explore", "design", "research", "implement", "review", "fix", "verify"]
+ORDER_HINT = ["spec", "explore", "design", "research", "implement", "conform", "review", "fix", "verify"]
 
 
 def parse_pipeline(text, legacy=False):
@@ -62,6 +64,8 @@ def parse_pipeline(text, legacy=False):
             raise ValueError(f"{n} must be followed by a review block (another model family checks it)")
         if n == "fix" and "review" not in names[:i]:
             raise ValueError("fix needs a review block before it")
+        if n == "conform" and "implement" not in names[:i]:
+            raise ValueError("conform needs an implement block before it (it checks the diff against the plan)")
     total = lambda n: sum(int(b.split(":")[1]) for b in blocks if b.split(":")[0] == n)
     if total("fix") > MAX_FIX:
         raise ValueError(f"at most {MAX_FIX} fix rounds in the whole pipeline (got {total('fix')})")
