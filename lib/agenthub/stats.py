@@ -185,7 +185,7 @@ def collect(projects, days=None, branch=None):
             runs = job_runs(d, j, status)
             brs = branches_of(runs, j)
             owners = item_owners(d, j, runs)
-            for r, b in zip(runs, brs):  # each run on the model(s) it ran on (fallbacks ran elsewhere), as in usage
+            for r, b in zip(runs, brs, strict=True):  # each run on the model(s) it ran on (fallbacks ran elsewhere), as in usage
                 if branch is not None and b != branch:
                     continue
                 if r.get("by_preference") and r.get("harness"):

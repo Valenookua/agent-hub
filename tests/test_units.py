@@ -752,11 +752,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             models, roles = {}, {}
             for u in uses:
                 for m in u["by_model"]:
-                    models[m["label"]] = [a + b for a, b in zip(models.get(m["label"], [0, 0, 0]), (m["runs"], m["seconds"], m["tokens"]))]
+                    models[m["label"]] = [a + b for a, b in zip(models.get(m["label"], [0, 0, 0]), (m["runs"], m["seconds"], m["tokens"]), strict=True)]
                 for r in u["by_role"]:
                     k = (r["role"], r["model"])
                     roles[k] = [round(a + b, 4) for a, b in zip(roles.get(k, [0] * 5), (r["runs"], r["seconds"], r["tokens"],
-                                                                                     r["billed_usd"], r["plan_usd"]))]
+                                                                                     r["billed_usd"], r["plan_usd"]), strict=True)]
             return tot, models, roles
 
         with patch.object(usage, "METERED", {"opencode"}):

@@ -179,7 +179,7 @@ def branch_views(d, job, status):
     runs = job_runs(d, job, status, usage=False)
     brs, on = branches_of(runs, job), {}
     owner = {r.get("turn"): i for i, r in enumerate(runs)}
-    for i, (r, b) in enumerate(zip(runs, brs)):
+    for i, (r, b) in enumerate(zip(runs, brs, strict=True)):
         n = r.get("turn")
         v = next((x for x in on.setdefault(b, []) if x["n"] == n), None)
         if v is None:
@@ -220,7 +220,7 @@ def since_ok(job, days):
 def runs_on(d, job, status, branch=None):
     """job_runs limited to the runs that started on `branch` (branches_of; None: all)."""
     runs = job_runs(d, job, status)
-    return runs if branch is None else [r for r, b in zip(runs, branches_of(runs, job)) if b == branch]
+    return runs if branch is None else [r for r, b in zip(runs, branches_of(runs, job), strict=True) if b == branch]
 
 
 def on_branch(d, job, branch):
