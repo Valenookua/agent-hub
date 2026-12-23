@@ -264,31 +264,16 @@ def local_startup_failure(r):
     """("model", reason) when a run on the local provider reports, before its model answered anything, that the model
     server cannot be reached: an explicit error event in stdout.log or this turn's run.log, so the server stops it
     at once instead of at its timeout. Off for every other provider and, for good, once the run printed a text,
-    tool or step-finish event (slow or busy work is never stopped). Nothing is probed: a run that retries without
-    printing an error still ends only at its timeout."""
+    tool or step-finish event (slow or busy work is never stopped; the same check as at exit, local_unreachable).
+    Nothing is probed: a run that retries without printing an error still ends only at its timeout."""
     if r.get("answered") or not is_local(provider_of(r["job"])):
         return None
-
-    def is_answer(e):
-        part = e.get("part") if isinstance(e.get("part"), dict) else {}
-        return e.get("type") in ("text", "tool", "tool_use", "step_finish", "step-finish") \
-            or part.get("type") in ("text", "tool", "step-finish")
-
     try:
-        raw = read(r["d"] / "stdout.log")
-        stderr = turn_log(r["d"])
+        worked, why = local_unreachable(r["d"])
     except UnicodeDecodeError:  # an in-flight write can end partway through a character
         return None
-    events = json_events(raw[-20000:])
-    if any(map(is_answer, events)):
-        r["answered"] = True
-        return None
-    line = connect_reason("\n".join([*(opencode_error(e) for e in events), stderr]))
-    # A complete answer event can start before the tail, especially with a large text or tool result.
-    if line and len(raw) > 20000 and any(map(is_answer, json_events(raw))):
-        r["answered"] = True
-        return None
-    return ("model", line) if line else None
+    r["answered"] = worked
+    return ("model", why) if why and not worked else None
 
 
 def reap(r, forced=None, failure=None):

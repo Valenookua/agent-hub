@@ -195,6 +195,11 @@ def main():
                 "type": "provider.rate_limit", "message": "Provider request failed with HTTP 429: rate limit exceeded"}}))
             return
         ev("step_start", {"type": "step-start"})
+        if "LOSTCONN" in prompt:  # the model server goes away after a tool call
+            ev("tool_use", {"type": "tool", "tool": "edit", "state": {"status": "completed"}})
+            print(json.dumps({"type": "error", "sessionID": session, "error": {"name": "APIError", "data": {
+                "message": "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434"}}}), flush=True)
+            sys.exit(1)
         if "AUTHERR" in prompt:  # real Copilot answer for an account without a licence
             print(json.dumps({"type": "error", "sessionID": session, "error": {"type": "provider.auth",
                   "message": "Provider request failed with HTTP 403: unauthorized: not licensed to use Copilot"}}))

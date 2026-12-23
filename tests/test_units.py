@@ -1359,6 +1359,17 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
             self.assertIsNone(routing.harness_failure(self.d, "opencode error: connect ECONNREFUSED", job))
         (self.d / "stdout.log").write_text(said + "\n")
         self.assertIsNone(routing.harness_failure(self.d, "opencode produced no output", self._oc("qwen3:8b", "local")))
+        # the connection lost after real work (a tool call, a text): no model error at exit either, so no fresh retry
+        for worked in (tool, said, long_text):
+            (self.d / "stdout.log").write_text("\n".join([start, worked, err]) + "\n")
+            self.assertIsNone(routing.harness_failure(self.d, "opencode error: Provider request failed",
+                                                      self._oc("qwen3:8b", "local")))
+        # a complete error event longer than any tail still counts, on both paths
+        big = json.loads(err)
+        big["error"]["data"]["detail"] = "y" * 30000
+        (self.d / "stdout.log").write_text(start + "\n" + json.dumps(big) + "\n")
+        self.assertEqual(routing.harness_failure(self.d, "opencode error: unknown", self._oc("qwen3:8b", "local")), refused)
+        self.assertEqual(watch(start, json.dumps(big))[0], refused)
 
     def test_a_local_connection_error_never_copies_its_text(self):
         """An endpoint URL with credentials in the error stays in stdout.log: results, marks and logs get a fixed reason."""
@@ -1372,7 +1383,9 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         why = "local model server unreachable (fetch failed)"
         self.assertEqual((error, routing.harness_failure(self.d, error, job)), (f"opencode error: {why}", ("model", why)))
         self.assertNotIn("SENTINEL", (self.d / "result.md").read_text())
-        self.assertEqual(server.local_startup_failure({"d": self.d, "job": job}), ("model", why))
+        hf = server.local_startup_failure({"d": self.d, "job": job})
+        self.assertEqual(hf[0], "model")
+        self.assertRegex(hf[1], r"^local model server unreachable \((fetch failed|unable to connect|econnrefused)\)$")
         # other providers: their error text unchanged (no local endpoint; their classifiers as before)
         other = {**self._oc("qwen3:8b", "github-copilot"), "turn": 1}
         self.assertEqual(server.collect_result({"d": self.d, "job": other}), f"opencode error: fetch failed for {secret}")

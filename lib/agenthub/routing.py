@@ -530,6 +530,22 @@ def connect_reason(text):
     return f"local model server unreachable ({m.group(0).lower()})" if m else None
 
 
+def did_work(e):
+    """Whether an opencode event shows the model at work: a text, tool or step-finish event."""
+    part = e.get("part") if isinstance(e.get("part"), dict) else {}
+    return e.get("type") in ("text", "tool", "tool_use", "step_finish", "step-finish") \
+        or part.get("type") in ("text", "tool", "step-finish")
+
+
+def local_unreachable(d, error=None):
+    """(worked, reason) of a run on the local provider, from the complete events of its whole stdout.log (an event
+    can be longer than any tail): worked once it printed a did_work event; reason (connect_reason) when its error
+    events, the harness's error or this turn's run.log say that the model server cannot be reached. Only a run that
+    never worked failed at startup: after that its worktree may hold its edits, so it is not retried fresh."""
+    events = json_events(read(d / "stdout.log"))
+    return any(map(did_work, events)), connect_reason("\n".join([error or "", turn_log(d), *map(opencode_error, events)]))
+
+
 def harness_failure(d, error, job=None):
     """(kind, text) when a failed run looks like the harness could not serve it (quota, licence, model). A local
     model server that cannot be reached is a model error, read from the harness's own errors only (its error
@@ -538,10 +554,9 @@ def harness_failure(d, error, job=None):
     if res.strip() and not res.lstrip().startswith("SERVER:") and "STATUS:" in res:
         return None  # the agent itself answered: not a harness failure
     if job and is_local(provider_of(job)):
-        errors = [m for e in json_events(read(d / "stdout.log")[-20000:]) if (m := opencode_error(e))]
-        why = connect_reason("\n".join([error or "", turn_log(d), *errors]))
-        if why:
-            return "model", why
+        worked, why = local_unreachable(d, error)
+        if why:  # after real work: a failed run (no down-mark, no fresh retry), `agent reply` continues it
+            return None if worked else ("model", why)
     # claude prints a rate_limit_event on every run, also when it is allowed: telemetry, not an error
     out = "\n".join(l for l in read(d / "stdout.log")[-20000:].splitlines() if '"rate_limit_event"' not in l)[-4000:]
     text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], out]))

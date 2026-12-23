@@ -1330,6 +1330,17 @@ class ServerTest(unittest.TestCase):
                             ("job", (self.h.job_dir(e1) / "job.json").read_text())):
             self.assertNotIn("SENTINEL", text, where)
 
+    def test_a_local_run_that_lost_its_server_after_work_is_not_retried_fresh(self):
+        (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "provider": "local", "model": "qwen3-coder:30b"}, {"harness": "codex", "model": "gpt-6-luna"}]}}}))
+        self.h.start()
+        e1 = self.h.route("explorer", "LOSTCONN")  # a tool call, then the connection error, then exit 1
+        self.h.wait(e1)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["harness"], self.h.job(e1)["route"].get("fallbacks") or []),
+                         ("failed", "opencode", []))
+        self.assertEqual(self.h.calls("codex"), [])
+        self.assertFalse((self.h.hub / "state" / "run" / "harness_down.json").exists())
+
     def test_a_slow_local_model_run_is_never_stopped_early(self):
         self.h.env["FAKE_SLOW"] = "3"
         (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
