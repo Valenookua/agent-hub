@@ -933,13 +933,15 @@ class Element {
  constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
  append(...nodes){this.children.push(...nodes)}
  querySelectorAll(){return []}
+ setAttribute(){}
  get lastChild(){return this.children.at(-1)}
  set textContent(t){this.text=t;this.children=[]}
  get textContent(){return [this.text,...this.children].map(x=>x?.textContent??x??'').join(' ')}
 }
 const elements={};
 const document={querySelector:s=>elements[s]??=new Element(),createElement:()=>new Element(),
- createTextNode:s=>s,addEventListener(){}};
+ createElementNS:()=>new Element(),createTextNode:s=>s,addEventListener(){}};
+const getComputedStyle=()=>({getPropertyValue(){return ''}});
 const localStorage={getItem(){return null},setItem(){}};
 const window={scrollTo(){}};
 const Option=Element;
@@ -984,6 +986,13 @@ const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,jso
  const text=$('#detail').textContent;
  assert.match(text,/agy \/ prior/);assert.match(text,/\$0\.2500/);assert.match(text,/A history/);
  assert.doesNotMatch(text,/B (workdir|session|output mode|result|history)|\b(Live|Prompt|Result)\b/);
+ const root={...job('root',null,'B'),role:'orchestrator'},middle={...job('middle','root','B'),model:'other-model'};
+ data.jobs=[root,middle,job('child','middle','A'),job('direct','root','A')];
+ taskView='graph';sel={project:'p',task:'t.md'};const graph=loadDetail(true);
+ answer('/api/task?project=p&name=t.md&branch=A',task('A'));await graph;
+ assert.match($('#detail').textContent,/other branch/);
+ assert.match($('#detail').textContent,/codex\/m/);
+ assert.doesNotMatch($('#detail').textContent,/other-model|×2/);
 })().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
 """
         result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
