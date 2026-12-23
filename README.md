@@ -97,6 +97,7 @@ The guide and skills for agents contain placeholders (`{{WORK_REPOS}}`, `{{WORK_
 - Each project has its own address and name for agent commits (`--git-email`, `--git-name`); the server passes them through `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, so whichever global git profile is active does not matter. Without `git_email`, implementers are held.
 - `--signing block|agent|later`. `later`: agents commit unsigned (through `GIT_CONFIG_COUNT`, no config is changed); before pushing the user runs `agent resign <project> --branch <b>`, a rebase that signs. It refuses if the commits are already on a remote, the branch is in use by a job, or there are uncommitted changes.
 - Codex: the server adds both `.git` and `.git/worktrees/<name>` to `--add-dir` (otherwise Codex cannot create `index.lock` in a worktree).
+- agy: the server adds the inputs' folders, the project's log folder and the job folder to `--add-dir` (agy's sandbox denies reads outside them, and headless agy aborts the whole run on one denial).
 - `--local-services on`: the user runs the project's services (databases, caches) in Docker on localhost; codex jobs get loopback network access in their sandbox, and every agent is told to use them and never to run docker.
 
 ## Setup
