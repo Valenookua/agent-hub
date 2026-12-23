@@ -29,11 +29,16 @@ def attempt_key(x):
 NO_BRANCH = "(no branch)"  # runs with no branch recorded or found; the space makes it an impossible git ref
 
 
-def job_task_file(project, job):
-    """The task file a job names: the first of its inputs in the project's tasks folder, else None."""
+def job_task_files(project, job):
+    """The task files a job names: its inputs in the project's tasks folder (agent usage's membership)."""
     tasks_dir = LOGS / project / "tasks"
-    return next((Path(i).name for i in job.get("inputs") or [] if isinstance(i, str) and Path(i).parent == tasks_dir),
-                None)
+    return list(dict.fromkeys(Path(i).name for i in job.get("inputs") or []
+                              if isinstance(i, str) and Path(i).parent == tasks_dir))
+
+
+def job_task_file(project, job):
+    """The first task file a job names, else None."""
+    return next(iter(job_task_files(project, job)), None)
 
 
 def task_branch(project, job):
@@ -91,8 +96,8 @@ def job_summary(d):
     res = read(d / "result.md")
     first = summary_line(res)
     st_line = next((l.strip() for l in reversed(res.splitlines()) if l.strip().upper().startswith("STATUS:")), "")
-    task_file = job_task_file(d.parent.name, job)
-    return {"output_mode": output_mode(job), "task_file": task_file, "id": d.name, "project": d.parent.name, "role": job.get("role"), "harness": job.get("harness"),
+    task_files = job_task_files(d.parent.name, job)
+    return {"output_mode": output_mode(job), "task_file": next(iter(task_files), None), "task_files": task_files, "id": d.name, "project": d.parent.name, "role": job.get("role"), "harness": job.get("harness"),
             "model": job.get("model"), "effort": job.get("effort"), "status": status, "turn": job.get("turn", 0),
             "parent": job.get("parent"), "branch": job.get("branch") or job.get("checkout_branch"), "track": job.get("track"), "pipeline": job.get("pipeline"), "slot": (job.get("route") or {}).get("slot"),
             "tokens": sum(sum(r.get(k) or 0 for k in ("input", "cached", "output")) for r in job.get("runs") or []), "task": (job.get("task") or "")[:300],

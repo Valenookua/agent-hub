@@ -782,6 +782,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual((task_b["usage"]["runs"], task_b["findings"]), (1, []))
         self.assertEqual({t: [d.name for d, _ in ps] for t, ps in usage.task_groups(P).items()},
                          {t: [d.name for d, _ in usage.task_jobs(P, task=t)] for t in ("t1.md", "t2.md", "t3.md")})
+        listed = [j for j in web.all_jobs() if j["project"] == P]
+        self.assertEqual(next(j for j in listed if j["id"] == "j2")["task_files"], ["t1.md", "t2.md"])
+        if shutil.which("node"):  # the branch picker's task counts and rows use the overview's membership
+            ui = self._ui_render("const mem=tasksOf(d.jobs);out={list:Object.fromEntries(branchList(d.jobs).map(b=>[b.branch,b.tasks])),"
+                                 "a:[...bTasks(d.jobs,'a')].sort(),tops:topsOf(d.jobs,'t2.md',mem).map(j=>j.id),"
+                                 "t1:topsOf(d.jobs,'t1.md',mem).map(j=>j.id).sort()}", jobs=listed)
+            self.assertEqual(ui["list"], {b: web.project_overview(P, branch=b)["tasks"]["total"] for b in ("a", "b")})
+            self.assertEqual((ui["list"], ui["a"], ui["tops"], ui["t1"]),
+                             ({"a": 2, "b": 1}, ["t1.md", "t2.md"], ["j2"], ["j2", "o1"]))
 
     def test_job_detail_tags_history_and_prompt_with_the_attempt_that_wrote_them(self):
         P, i = "hd", "20261222-100000-reviewer-ab12"
@@ -850,7 +859,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if not shutil.which("node"):
             self.skipTest("node is not installed")
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        names = "dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|rootFn|neutral|jobOn|branchView|bTasks|branchList|histOn"
+        names = ("dur|usd|cliSecs|cliTok|tagMatch|turnViews|stepsOf|bLabel|onB|rootFn|neutral|jobOn|branchView|tasksOf|topsOf"
+                 "|bTasks|branchList|histOn")
         js = "\n".join([*re.findall(rf"^function (?:{names})\([^\n]*(?:\n [^\n]*)*", ui, re.M),
                         *re.findall(r"^const NOB=.*$", ui, re.M)])
         p = subprocess.run(["node", "-e", "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));" + prelude + js + "\nlet out;"
@@ -870,13 +880,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                                "branches": list(on), "latest": list(on)[-1], "on": on, "turns": [],
                                                "status": "done", "harness": "agy", "model": "m2", "first": "B's summary",
                                                "status_line": "STATUS: done", "cost": "9.0000", "seconds": 99, **k}
-        jobs = [job("o", "orchestrator", None, {"A": [view(1, "codex", "o", "done", 5, 0)]}, task_file="t.md"),
+        jobs = [job("o", "orchestrator", None, {"A": [view(1, "codex", "o", "done", 5, 0)]}, task_file="t.md", task_files=["t.md"]),
                 job("i", "implementer", "o", {"A": [view(1, "codex", "m1", "failed", 10, 0.5)],
                                               "B": [view(1, "agy", "m2", "done", 20, 0, "B's summary", True)]}),
                 job("x", "reviewer", "o", {"A": [view(1, "codex", "r", "done", 3, 0, "turn 1")],
                                            "B": [view(2, "codex", "r", "done", 4, 0, "turn 2", True)]}, turn=2,
                     turns=[{"n": 1, "status": "done", "first": "turn 1", "start": T}, {"n": 2, "status": "done", "first": "turn 2", "start": T}]),
-                job("o2", "orchestrator", None, {"B": [view(1, "codex", "o2", "done", 5, 0)]}, task_file="u.md"),
+                job("o2", "orchestrator", None, {"B": [view(1, "codex", "o2", "done", 5, 0)]}, task_file="u.md", task_files=["u.md"]),
                 job("r2", "reviewer", "o2", {"A": [view(1, "codex", "r2", "running", 1, 0, "", True)]}),
                 job("q", "explorer", None, {"(unknown)": [view(1, "codex", "q", "done", 1, 0, "", True)]}),
                 job("n", "explorer", None, {"(no branch)": [view(1, "codex", "n", "done", 1, 0, "", True)]}),
@@ -953,7 +963,7 @@ const fetch=url=>new Promise(resolve=>pending.set(url,body=>resolve({ok:true,jso
 (async()=>{
  const job=(id,parent,branch)=>({id,parent,project:'p',role:'reviewer',harness:'codex',model:'m',
   branches:[branch],latest:branch,on:{[branch]:[{n:1,harness:'codex',model:'m',status:'done',last:true}]},
-  task_file:parent?null:'t.md',status:'done',first:'',task:'',job:{}});
+  task_file:parent?null:'t.md',task_files:parent?[]:['t.md'],status:'done',first:'',task:'',job:{}});
  const a=job('a',null,'A'),b=job('b','a','B');
  data={projects:[{name:'p'}],jobs:[a,b],tasks:[{file:'t.md',title:'task',project:'p',status:'done'}]};
  F.branch.p='A';F.q='task';render();assert.match($('#list').textContent,/1 jobs/);

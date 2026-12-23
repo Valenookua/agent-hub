@@ -164,10 +164,15 @@ function jobOn(k,b){if(!b)return k;if(!onB(k,b))return neutral(k);
 function branchView(all,b){if(!b)return all;const byId=Object.fromEntries(all.map(j=>[j.id,j])),keep=new Set();
  for(const j of all)if(onB(j,b))for(let x=j;x&&!keep.has(x.id);x=byId[x.parent])keep.add(x.id);
  return all.filter(j=>keep.has(j.id)).map(j=>jobOn(j,b))}
-// task files (rootOf over all of the project's jobs) that hold a job that ran on b
-function bTasks(all,b){const rootOf=rootFn(all);return new Set(all.filter(j=>onB(j,b)).map(j=>rootOf(j).task_file).filter(Boolean))}
-function branchList(all){const rootOf=rootFn(all),m=new Map();
- for(const j of all)for(const b of j.branches||[]){if(!m.has(b))m.set(b,new Set());const t=rootOf(j).task_file;if(t)m.get(b).add(t)}
+// on a branch, tasks follow agent usage's membership: every task file a job or one of its ancestors names
+function tasksOf(all){const byId=Object.fromEntries(all.map(j=>[j.id,j]));
+ return j=>{const s=new Set();for(let x=j;x;x=byId[x.parent])for(const t of x.task_files||[])s.add(t);return s}}
+// the top-most members of task f among js: the roots of its rows and graphs on a branch
+function topsOf(js,f,mem){const byId=Object.fromEntries(js.map(j=>[j.id,j]));return js.filter(j=>mem(j).has(f)&&!(byId[j.parent]&&mem(byId[j.parent]).has(f)))}
+// task files that hold a job that ran on b
+function bTasks(all,b){const mem=tasksOf(all);return new Set(all.filter(j=>onB(j,b)).flatMap(j=>[...mem(j)]))}
+function branchList(all){const mem=tasksOf(all),m=new Map();
+ for(const j of all)for(const b of j.branches||[]){if(!m.has(b))m.set(b,new Set());for(const t of mem(j))m.get(b).add(t)}
  return [...m].map(([b,s])=>({branch:b,tasks:s.size})).sort((x,y)=>(x.branch===NOB)-(y.branch===NOB)||(x.branch<y.branch?-1:1))}
 function branchSel(p,bl,cls){const w=el('div',cls||'bsel'),s=el('select'),cur=F.branch[p]||'';
  s.append(new Option('all branches',''));for(const b of bl)s.append(new Option(bLabel(b.branch)+' · '+b.tasks+' task'+(b.tasks===1?'':'s'),b.branch));
@@ -385,7 +390,8 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
  const att=attention(data);if(att.length)L.append(attnBox(att));
  if(filtersOn()){const js=data.jobs.filter(jobMatch),ts=(data.tasks||[]).filter(taskMatch);L.append(el('div','proj',ts.length+' tasks · '+js.length+' jobs match'));
   const trees=new Map();const tree=p=>{if(!trees.has(p))trees.set(p,branchView(data.jobs.filter(j=>j.project===p),F.branch[p]));return trees.get(p)};
-  for(const t of ts){const box=el('div','tbox'),pj=tree(t.project),ids=new Set(pj.filter(j=>j.task_file===t.file).flatMap(r=>[r.id,...descendants(pj,r.id).map(j=>j.id)]));
+  for(const t of ts){const box=el('div','tbox'),pj=tree(t.project),m=F.branch[t.project]&&tasksOf(pj),
+   ids=new Set(m?pj.filter(j=>m(j).has(t.file)).map(j=>j.id):pj.filter(j=>j.task_file===t.file).flatMap(r=>[r.id,...descendants(pj,r.id).map(j=>j.id)]));
    box.append(taskRow(t,pj.filter(j=>ids.has(j.id))));L.append(box)}
   for(const j of js.slice(0,300))L.append(jobRow(jobOn(j,F.branch[j.project]),tree(j.project)));return}
  const cut=Date.now()-864e5,old=$('#hideold').checked;
@@ -405,13 +411,13 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   {const bl=branchList(all);if(bl.length||br)L.append(branchSel(n,bl,'pbr'))}
   const asc=[...jobs].sort((a,b)=>a.id<b.id?-1:1),byId=Object.fromEntries(asc.map(j=>[j.id,j]));
   const rootOf=j=>{let x=j;while(x.parent&&byId[x.parent])x=byId[x.parent];return x};
-  const taskOf=j=>rootOf(j).task_file;
+  const taskOf=j=>rootOf(j).task_file,mem=br&&tasksOf(all),inT=(j,f)=>br?mem(j).has(f):taskOf(j)===f;
   const roots=asc.filter(j=>!j.parent||!byId[j.parent]).reverse();
-  const latest=t=>Math.max(t.mtime*1000,...asc.filter(j=>taskOf(j)===t.file).map(j=>new Date(j.created).getTime()));
-  for(const t of [...tasks].sort((a,b)=>latest(b)-latest(a))){const tj=asc.filter(j=>taskOf(j)===t.file);
+  const latest=t=>Math.max(t.mtime*1000,...asc.filter(j=>inT(j,t.file)).map(j=>new Date(j.created).getTime()));
+  for(const t of [...tasks].sort((a,b)=>latest(b)-latest(a))){const tj=asc.filter(j=>inT(j,t.file));
    const box=el('div','tbox');box.append(taskRow(t,tj));L.append(box);
-   if(!isColl('t:'+n+'/'+t.file))rootRows(box,roots.filter(r=>r.task_file===t.file),asc,br)}
-  const other=roots.filter(r=>!r.task_file||!tasks.some(t=>t.file===r.task_file));
+   if(!isColl('t:'+n+'/'+t.file))rootRows(box,br?topsOf(asc,t.file,mem).reverse():roots.filter(r=>r.task_file===t.file),asc,br)}
+  const other=roots.filter(r=>br?!tasks.some(t=>mem(r).has(t.file)):!r.task_file||!tasks.some(t=>t.file===r.task_file));
   if(other.length){const key='o:'+n,oh=el('div','task');const l1=el('div','l1');
    l1.append(caret(key,1),el('span','ttl','Other jobs'),el('span','sp'),el('span','m',other.filter(r=>!r._neutral).length+' without a task file'));oh.append(l1);
    oh.onclick=()=>toggle(key);const box=el('div','tbox');box.append(oh);L.append(box);if(!isColl(key))rootRows(box,other,asc,br)}}}
@@ -460,7 +466,7 @@ async function loadTask(request){const b=F.branch[sel.project]||'';  // the pane
  const all=(data?data.jobs:[]).filter(j=>j.project===t.project),pj=branchView(all,b);
  const m=el('div','meta');m.append(el('div','','task file'),el('div','',t.path));{const rs=all.filter(j=>j.task_file===t.file),brs=taskBranches(rs.concat(...rs.map(r=>descendants(all,r.id))));if(brs.length)m.append(el('div','','branch'+(brs.length>1?'es':'')),el('div','',brs.join(', ')))}
  if(b)m.append(el('div','','shown'),el('div','','only branch '+bLabel(b)+' (the panel\'s branch filter)'));D.append(el('h2','','Task · '+t.file),m);
- const roots=pj.filter(j=>j.role==='orchestrator'&&j.task_file===t.file).sort((a,b)=>a.id<b.id?-1:1);
+ const roots=(b?topsOf(pj,t.file,tasksOf(all)):pj.filter(j=>j.task_file===t.file)).filter(j=>j.role==='orchestrator').sort((a,b)=>a.id<b.id?-1:1);
  {const fs=[...new Set(roots.map(r=>r.families).filter(Boolean))];if(fs.length)m.append(el('div','','families'),el('div','',fs.join(' | ')))}
  if(t.usage&&t.usage.runs)D.append(usageStrip(t.usage),modelTable(t.usage.by_model||[],'mods:task',t.usage.time_split?SPLIT:''));
  const nf=(t.findings||[]).length,sw=el('div','viewsw');for(const [k,n] of [['graph','Flow graph'],['find','Findings'+(nf?' ('+nf+')':'')],['brief','Brief & report'],['res','Resources']]){const b=el('button',taskView===k?'on':'',n);b.onclick=()=>{taskView=k;localStorage.setItem('agenthub.taskview',k);loadDetail()};sw.append(b)}D.append(sw);
