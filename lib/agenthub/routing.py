@@ -264,13 +264,46 @@ def mark_down(key, kind, reason):
     log(f"marked down {key} ({kind}, {minutes} min): {reason[:120]}")
 
 
+def provider_of(c):
+    """Who serves a candidate or job on a multi-provider harness: its "provider", else its model's prefix, else
+    opencode's default_provider (local.json); None on one-provider harnesses and when nothing names one."""
+    if c.get("harness") not in MULTI_PROVIDER:
+        return None
+    m = c.get("model") or ""
+    return c.get("provider") or (m.split("/", 1)[0] if "/" in m else OPENCODE.get("default_provider")) or None
+
+
+def mark_keys(c):
+    """(provider key, model key) of a candidate's or job's down-marks and quota: `codex` and `codex/<model>` on
+    one-provider harnesses (and opencode without a known provider); else `opencode@<provider>` and
+    `opencode@<provider>/<model without its provider>`, so the bare, prefixed and explicit forms of one model share
+    a key and two providers never do."""
+    h, m, p = c["harness"], c["model"], provider_of(c)
+    if not p:
+        return h, f"{h}/{m}"
+    return f"{h}@{p}", f"{h}@{p}/{m if c.get('provider') or '/' not in m else m.split('/', 1)[1]}"
+
+
+def mark_label(k):
+    """A mark key as shown: the default provider's `opencode@<provider>…` reads `opencode…`, as before providers."""
+    p = OPENCODE.get("default_provider")
+    for h in MULTI_PROVIDER:
+        if p and (k == f"{h}@{p}" or k.startswith(f"{h}@{p}/")):
+            return h + k[len(f"{h}@{p}"):]
+    return k
+
+
 def is_down(c, marks=None):
     marks = down_marks() if marks is None else marks
-    return marks.get(c["harness"]) or marks.get(f"{c['harness']}/{c['model']}")
+    keys = mark_keys(c)
+    if provider_of(c) and provider_of(c) == OPENCODE.get("default_provider"):  # marks written before providers
+        keys += (c["harness"], f"{c['harness']}/{c['model']}")
+    return next((marks[k] for k in keys if marks.get(k)), None)
 
 
 def ckey(c):
-    return f"{c['harness']}/{c['model']}" + (f"/{c['effort']}" if c.get("effort") else "")
+    return f"{c['harness']}/" + (f"{c['provider']}/" if c.get("provider") else "") + c["model"] \
+        + (f"/{c['effort']}" if c.get("effort") else "")
 
 
 def run_model(run, routed=None):
@@ -372,8 +405,9 @@ def route_problems(job, c):
 
 
 def quota_low(c):
-    """Why a candidate's subscription is (nearly) used up, from the last known quota; None if fine or unknown."""
-    e = quota_view().get(c["harness"])
+    """Why a candidate's subscription is (nearly) used up, from the last known quota of its harness, or of its
+    provider on opencode (`opencode@<provider>`); None if fine or unknown."""
+    e = quota_view().get(mark_keys(c)[0])
     min_left = routing().get("quota_min_remaining_pct", 10)
     for k, w in ((e or {}).get("windows") or {}).items():
         if w.get("status") == "rejected" or 100 - (w.get("used") or 0) < min_left:

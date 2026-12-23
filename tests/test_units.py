@@ -1162,6 +1162,124 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
             self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, busy), (None, None))  # waits
             self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, []), (luna, None))
 
+    # ------------------------------------------------------------ a provider per candidate
+
+    @staticmethod
+    def _oc(model, provider=None, **k):
+        return {"harness": "opencode", "model": model, **({"provider": provider} if provider else {}), **k}
+
+    def test_mark_keys_separate_providers_and_join_the_forms_of_one_model(self):
+        oc = self._oc
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            for c in (oc("gemini-4-neon"), oc("github-copilot/gemini-4-neon"), oc("gemini-4-neon", "github-copilot")):
+                self.assertEqual(routing.mark_keys(c), ("opencode@github-copilot", "opencode@github-copilot/gemini-4-neon"))
+            self.assertEqual(routing.mark_keys(oc("x-ai/grok-4.7", "openrouter")),
+                             ("opencode@openrouter", "opencode@openrouter/x-ai/grok-4.7"))  # its model id as written
+            # a default-provider model called local is not the provider local
+            self.assertEqual(routing.mark_keys(oc("local")), ("opencode@github-copilot", "opencode@github-copilot/local"))
+            self.assertEqual(routing.mark_keys(oc("qwen3:8b", "local")), ("opencode@local", "opencode@local/qwen3:8b"))
+            self.assertEqual(routing.mark_keys({"harness": "codex", "model": "gpt-6.2-sol"}), ("codex", "codex/gpt-6.2-sol"))
+            self.assertEqual([routing.ckey(oc("mai-code-2", p, effort="high")) for p in ("p1", "p2", None)],
+                             ["opencode/p1/mai-code-2/high", "opencode/p2/mai-code-2/high", "opencode/mai-code-2/high"])
+            self.assertEqual([routing.mark_label(k) for k in ("opencode@github-copilot", "opencode@github-copilot/m",
+                                                              "opencode@github-copilot2/m", "opencode@local", "codex")],
+                             ["opencode", "opencode/m", "opencode@github-copilot2/m", "opencode@local", "codex"])
+        self.assertEqual(routing.mark_keys(oc("gemini-4-neon")), ("opencode", "opencode/gemini-4-neon"))  # no default
+
+    def test_down_marks_hold_per_provider_and_marks_from_before_still_apply(self):
+        import time
+        oc, mark = self._oc, {"kind": "quota", "reason": "r", "until": time.time() + 600}
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            marks = {"opencode@p1": mark, "opencode@local/qwen3:8b": mark}
+            self.assertEqual([bool(routing.is_down(c, marks)) for c in (
+                oc("m", "p1"), oc("p1/m"), oc("m", "p2"), oc("qwen3:8b", "local"), oc("llama3.1:8b", "local"), oc("m"))],
+                [True, True, False, True, False, False])
+            # before providers, `opencode` and `opencode/<model as written>` meant the default provider
+            for old in ({"opencode": mark}, {"opencode/gemini-4-neon": mark}):
+                self.assertEqual([bool(routing.is_down(c, old)) for c in (
+                    oc("gemini-4-neon"), oc("gemini-4-neon", "github-copilot"), oc("gemini-4-neon", "local"))],
+                    [True, True, False])
+        with patch.dict(config.OPENCODE, {"default_provider": "openrouter"}):  # switched: Copilot's mark is not its own
+            self.assertIsNone(routing.is_down(oc("gemini-4-neon"), {"opencode@github-copilot": mark}))
+
+    def test_routing_clear_and_down_now_go_by_provider(self):
+        import time
+        until = time.time() + 600
+        keys = {"opencode": "auth", "opencode@github-copilot/gemini-4-neon": "model", "opencode@local": "model",
+                "opencode@local/qwen3:8b": "model", "codex": "quota"}
+        write = lambda: config.DOWN_FILE.write_text(json.dumps(
+            {k: {"kind": v, "reason": f"r {k}", "until": until, "since": "x"} for k, v in keys.items()}))
+        config.RUN.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(config.DOWN_FILE.unlink, missing_ok=True)
+        rules = {"roles": {"explorer": {"main": [self._oc("gemini-4-neon"), self._oc("llama3.1:8b", "local")]}}}
+
+        def run(action="show", key=None):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.cmd_routing(argparse.Namespace(action=action, key=key, project=None, markdown=False))
+            return out.getvalue()
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}), \
+                patch.object(cli, "default_routing", lambda: rules):
+            write()
+            shown = run()
+            hhmm = time.strftime("%H:%M", time.localtime(until))
+            self.assertIn("explorer.main        opencode/gemini-4-neon [down: model until "
+                          f"{hhmm}]  →  opencode/local/llama3.1:8b [down: model until {hhmm}]\n", shown)
+            for label, kind in (("opencode", "auth"), ("opencode/gemini-4-neon", "model"), ("opencode@local", "model")):
+                key = label.replace("opencode/", "opencode@github-copilot/")
+                self.assertIn(f"  {label:<28} {kind:<6} until {hhmm}  r {key}\n", shown)  # the format of before
+            self.assertEqual(run("clear", "opencode@local"), "cleared 2 mark(s)\n")  # Copilot's stay
+            self.assertEqual(sorted(routing.down_marks()), ["codex", "opencode", "opencode@github-copilot/gemini-4-neon"])
+            self.assertEqual(run("clear", "opencode/gemini-4-neon"), "cleared 1 mark(s)\n")  # as shown
+            write()
+            self.assertEqual(run("clear", "opencode"), "cleared 4 mark(s)\n")
+            self.assertEqual(sorted(routing.down_marks()), ["codex"])
+
+    def test_quota_is_checked_per_provider(self):
+        oc, cfg = self._oc, {"name": "u", "repo": str(TMP)}
+        old = quota.QUOTA_FILE.read_text() if quota.QUOTA_FILE.exists() else None
+        self.addCleanup(lambda: quota.QUOTA_FILE.write_text(old) if old is not None
+                        else quota.QUOTA_FILE.unlink(missing_ok=True))
+        config.RUN.mkdir(parents=True, exist_ok=True)
+        win = lambda resets: {"as_of": "2026-12-23T10:00:00", "source": "test",
+                              "windows": {"5h": {"used": 100.0, "resets": resets, "status": "rejected"}}}
+        store = lambda **q: quota.QUOTA_FILE.write_text(json.dumps({f"opencode@{p}": win(r) for p, r in q.items()}))
+        far, past = "2099-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"
+        rules = {"roles": {"explorer": {"main": [oc("mai-code-2"), oc("mai-code-2", "p2")]}}}
+        job = lambda: {"id": "j", "project": "u", "role": "explorer", "route": {"slot": "main"}}
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}), \
+                patch.object(routing, "routing", lambda: rules), patch.object(routing, "down_marks", dict):
+            store(**{"github-copilot": far})
+            for c in (oc("mai-code-2"), oc("github-copilot/mai-code-2"), oc("mai-code-2", "github-copilot")):
+                self.assertEqual(routing.quota_low(c), "quota: 5h window 100% used")
+            self.assertIsNone(routing.quota_low(oc("mai-code-2", "p2")))
+            self.assertIsNone(routing.quota_low({"harness": "codex", "model": "m"}))
+            self.assertEqual(routing.pick_route(job(), cfg, [])[0], oc("mai-code-2", "p2"))
+            store(**{"github-copilot": far, "p2": far})  # every candidate low: tried anyway, in order
+            self.assertEqual(routing.pick_route(job(), cfg, [])[0], oc("mai-code-2"))
+            store(**{"github-copilot": past})  # its window has reset since
+            self.assertIsNone(routing.quota_low(oc("mai-code-2")))
+            self.assertTrue(quota.quota_view()["opencode@github-copilot"]["windows"]["5h"]["reset"])
+
+    def test_opencode_runs_and_records_its_provider(self):
+        def model_arg(**k):
+            argv = server.harness_cmd({"harness": "opencode", "role": "explorer", "project": "u", "effort": "high", **k},
+                                      "p", TMP, self.d)
+            return argv[argv.index("-m") + 1]
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            self.assertEqual([model_arg(model="mai-code-2", provider="local"), model_arg(model="x-ai/grok-4.7", provider="openrouter"),
+                              model_arg(model="mai-code-2"), model_arg(model="openrouter/mai-code-2")],
+                             ["local/mai-code-2#high", "openrouter/x-ai/grok-4.7#high", "github-copilot/mai-code-2#high",
+                              "openrouter/mai-code-2#high"])
+            job = {"harness": "opencode", "model": "x-ai/grok-4.7", "provider": "openrouter", "turn": 1}
+            self.assertEqual(usage.run_record(self.d, job, "done")["provider"], "openrouter")
+            self.assertEqual(usage.model_label(usage.model_key("opencode", "x-ai/grok-4.7", "openrouter")),
+                             "opencode/openrouter/grok-4.7")
+            self.assertEqual(stats.job_model_key({**job, "model": "qwen3:8b", "provider": "local"}),
+                             ("opencode", "local", "qwen3:8b"))
+            self.assertEqual(usage.run_record(self.d, {**job, "model": "mai-code-2", "provider": None}, "done")["provider"],
+                             "github-copilot")
+
     def test_preference_reorders_only_usable_candidates_and_keeps_the_rules(self):
         c = lambda h, m: {"harness": h, "model": m}
         impl = [c("agy", "gemini-4-neon-high"), c("claude-code", "claude-opus-5-5"), c("codex", "gpt-6.2-sol"),

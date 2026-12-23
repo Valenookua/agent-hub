@@ -411,7 +411,9 @@ def cmd_resign(a):
 def cmd_routing(a):
     if a.action == "clear":
         marks = down_marks()
-        keep = {k: v for k, v in marks.items() if a.key and not (k == a.key or k.startswith(a.key + "/"))}
+        # by key or as shown (mark_label); `opencode` clears every provider, `opencode@<provider>` one of them
+        hit = lambda k: any(x == a.key or x.startswith((a.key + "/", a.key + "@")) for x in (k, mark_label(k)))
+        keep = {k: v for k, v in marks.items() if a.key and not hit(k)}
         DOWN_FILE.write_text(json.dumps(keep, indent=2)) if RUN.exists() else None
         print(f"cleared {len(marks) - len(keep)} mark(s)")
         return
@@ -435,7 +437,8 @@ def cmd_routing(a):
             cs = candidates(role, slot, cfg["name"] if cfg else None, rules=r)
             if a.markdown:
                 print(f"| {role} | {slot} | " + " → ".join(
-                    f"{c['harness']} `{c['model']}`" + (f" {c['effort']}" if c.get("effort") else "") for c in cs) + " |")
+                    f"{c['harness']} `{c['provider'] + '/' if c.get('provider') else ''}{c['model']}`"
+                    + (f" {c['effort']}" if c.get("effort") else "") for c in cs) + " |")
                 continue
             parts = []
             for c in cs:
@@ -456,7 +459,7 @@ def cmd_routing(a):
     if marks:
         print("\nDown now:")
         for k, v in marks.items():
-            print(f"  {k:<28} {v['kind']:<6} until {dt.datetime.fromtimestamp(v['until']):%H:%M}  {v['reason'][:100]}")
+            print(f"  {mark_label(k):<28} {v['kind']:<6} until {dt.datetime.fromtimestamp(v['until']):%H:%M}  {v['reason'][:100]}")
         print(f"(clear with `{SELF} routing clear [<harness>]`)")
     if problem:
         sys.exit(1)

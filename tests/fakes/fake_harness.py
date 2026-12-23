@@ -7,6 +7,7 @@ Invoked through symlinks named after the harness. Prints output in the same form
   EMPTYME  empty response                         SLOWME   sleep $FAKE_SLOW (30) s first
   WRITEME  create touched.txt in the work dir     (default) a short result with STATUS: done
   NOSESSION  exit 1 before printing a session id  LATESESSION  sleep $FAKE_SLOW before printing it
+$FAKE_STATE/down-<harness> fails every run of a harness, down-provider-<p> the opencode runs on provider p.
 Memory: the first prompt of every session is stored, and a CIPHERTEXT message in a resumed session is decoded
 from it (see tests/memory_challenge.py), the way a real agent would answer from its context.
 Every call is appended to $FAKE_STATE/calls.jsonl.
@@ -180,6 +181,11 @@ def main():
         session = after(argv, "--session") or f"ses_{uuid.uuid4().hex[:20]}"
         msg = f"msg_{uuid.uuid4().hex[:12]}"
         ev = lambda t, part: print(json.dumps({"type": t, "sessionID": session, "part": {"sessionID": session, "messageID": msg, **part}}), flush=True)
+        provider = (after(argv, "-m") or "").split("/", 1)[0]
+        if (STATE / f"down-provider-{provider}").exists():  # one provider of opencode out of quota
+            print(json.dumps({"type": "error", "sessionID": session, "error": {
+                "type": "provider.rate_limit", "message": "Provider request failed with HTTP 429: rate limit exceeded"}}))
+            return
         ev("step_start", {"type": "step-start"})
         if "AUTHERR" in prompt:  # real Copilot answer for an account without a licence
             print(json.dumps({"type": "error", "sessionID": session, "error": {"type": "provider.auth",

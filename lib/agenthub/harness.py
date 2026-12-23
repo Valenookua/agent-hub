@@ -63,6 +63,8 @@ def harness_cmd(job, prompt, workdir, d, session=None):
     if h == "opencode":
         prov = OPENCODE.get("default_provider")
         m = model if "/" in model or not prov else f"{prov}/{model}"  # provider/model, or a bare id + default provider
+        if job.get("provider"):  # the candidate's own provider; its model id as written (OpenRouter's x-ai/grok-4.7)
+            m = f"{job['provider']}/{model}"
         if effort and "#" not in m:
             m += f"#{effort}"
         cmd = ["opencode", "run", "-m", m, "--agent", "build" if writes else "plan", "--format", "json"]

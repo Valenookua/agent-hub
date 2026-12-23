@@ -141,7 +141,7 @@ def job_model_key(job):
         if started and r.get("started") == started and r.get("turn") == job.get("turn") \
                 and (r.get("harness"), r.get("model")) == (h, model):
             return model_key(h, model, r.get("provider"))
-    return model_key(h, model)
+    return model_key(h, model, job.get("provider"))
 
 
 def per_model(rows):

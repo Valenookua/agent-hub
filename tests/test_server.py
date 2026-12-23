@@ -1270,6 +1270,38 @@ class ServerTest(unittest.TestCase):
         self.assertEqual((self.h.job(e2)["harness"], self.h.status(e2)), ("agy", "done"))
         self.assertIn(f"routing: using {local}", log())
 
+    def test_two_providers_of_one_harness_are_marked_down_and_quota_checked_apart(self):
+        local = self.h.hub / "routing.local.json"
+        order = lambda *ps: local.write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "provider": p, "model": "mai-code-2", "effort": "high"} for p in ps]}}}))
+        runs = lambda p: sum(c["argv"][c["argv"].index("-m") + 1] == f"{p}/mai-code-2#high" for c in self.h.calls("opencode"))
+        order("p1", "p2")
+        self.h.harness_down("provider-p1")
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["provider"], runs("p1"), runs("p2")), ("done", "p2", 1, 1))
+        self.assertIn("opencode/p1/mai-code-2/high → quota", self.h.result(e1))
+        shown = self.h.agent("routing").stdout
+        self.assertRegex(shown, r"explorer\.main +opencode/p1/mai-code-2/high \[down: quota until \d\d:\d\d\]  →  "
+                                r"opencode/p2/mai-code-2/high\n")
+        self.assertRegex(shown.split("Down now:")[1], r"^\n  opencode@p1 +quota ")
+        e2 = self.h.route("explorer")  # p1 is down, p2 is not: no p1 call
+        self.h.wait(e2)
+        self.assertEqual((self.h.job(e2)["provider"], runs("p1"), runs("p2")), ("p2", 1, 2))
+        self.assertIn("cleared 1", self.h.agent("routing", "clear", "opencode@p1").stdout)
+        self.h.harness_down("provider-p1", down=False)
+        quota = self.h.hub / "state" / "run" / "quota.json"
+        for low, other in (("p1", "p2"), ("p2", "p1")):  # the provider out of quota first, both ways round
+            order(low, other)
+            quota.write_text(json.dumps({f"opencode@{low}": {"as_of": "2026-12-23T10:00:00", "source": "test", "windows": {
+                "5h": {"used": 100.0, "resets": "2099-01-01T00:00:00+00:00", "status": "rejected"}}}}))
+            before = runs(low), runs(other)
+            e = self.h.route("explorer")
+            self.h.wait(e)
+            self.assertEqual((self.h.status(e), self.h.job(e)["provider"], runs(low), runs(other)),
+                             ("done", other, before[0], before[1] + 1))
+
     def test_researcher_pair(self):
         work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
         self.h.register(work)

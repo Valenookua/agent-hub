@@ -145,7 +145,7 @@ def run_record(d, job, status):
     """One entry for job.json `runs`: who ran, how long, what it used."""
     t1 = now().isoformat(timespec="seconds")
     h, model = job.get("harness"), job.get("model")
-    return {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model)[1],
+    return {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model, job.get("provider"))[1],
             "effort": job.get("effort"), "started": job.get("started"), "finished": t1,
             "seconds": _secs(job.get("started"), t1), "status": status,
             # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
@@ -216,9 +216,10 @@ def default_provider(harness):
 
 def model_key(harness, model, provider=None):
     """(harness, provider, canonical model): the row a run's usage goes to. The same model through two harnesses
-    stays two rows; effort variants and provider-prefixed ids of one model on one harness are one row."""
+    stays two rows; effort variants and provider-prefixed ids of one model on one harness are one row. A provider
+    passed in (a candidate's own, or as recorded) wins over the model's prefix: its model id is kept as written."""
     m = (model or "").strip()
-    provider = m.split("/", 1)[0] if "/" in m else provider or default_provider(harness)
+    provider = provider or (m.split("/", 1)[0] if "/" in m else default_provider(harness))
     return (harness or "?", provider.lower(), canonical_model(m) or "?")
 
 

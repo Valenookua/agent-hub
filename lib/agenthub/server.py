@@ -284,7 +284,8 @@ def reap(r, forced=None):
         hf = harness_failure(d, error)
         if hf:
             kind, why = hf
-            mark_down(job["harness"] if kind != "model" else f"{job['harness']}/{job['model']}", kind, why)
+            pk, mk = mark_keys(job)  # opencode: per provider
+            mark_down(mk if kind == "model" else pk, kind, why)
             if job.get("route") and not job["route"].get("forced") and job.get("turn", 1) <= 1 \
                     and fallback(d, job, kind, why):
                 return
@@ -326,6 +327,7 @@ def fallback(d, job, kind, why):
             (d / f).rename(hist / f"fallback{len(tried)}-{f}")
     job.update(harness="auto", model=f"{job['role']}.{route.get('slot', 'main')}", effort=None, session=None,
                turn=0, started=None, finished=None, pid=None, pid_start=None)
+    job.pop("provider", None)
     route.pop("bound", None)
     route.pop("by_preference", None)
     route.pop("preference_note", None)
@@ -601,6 +603,8 @@ def schedule(running, rr, drain=False):
                         continue  # its harness is busy: wait for it
                     # in memory only: start_job saves it; a job held by the limits below is routed again next pass
                     job.update(harness=c["harness"], model=c["model"], effort=c.get("effort"))
+                    job.pop("provider", None)
+                    job.update({"provider": c["provider"]} if c.get("provider") else {})  # replies keep it too
                     job["route"]["bound"] = ckey(c)
                 elif job.get("route"):
                     # a routed job queued with its route bound restarts on it (a reply, a recovery in its session or
