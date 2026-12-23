@@ -260,7 +260,26 @@ def pipeline_problems(project, root):
     return out
 
 
-def reap(r, forced=None):
+def local_startup_failure(r):
+    """("model", line) when a run on the local provider reports, before its model answered anything, that the model
+    server cannot be reached: an explicit error event in stdout.log or this turn's run.log, so the server stops it
+    at once instead of at its timeout. Off for every other provider and, for good, once the run printed a text,
+    tool or step-finish event (slow or busy work is never stopped). Nothing is probed: a run that retries without
+    printing an error still ends only at its timeout."""
+    if r.get("answered") or not is_local(provider_of(r["job"])):
+        return None
+    errors = []
+    for e in json_events(read(r["d"] / "stdout.log")[-20000:]):
+        part = e.get("part") if isinstance(e.get("part"), dict) else {}
+        if e.get("type") in ("text", "tool_use", "step_finish") or part.get("type") in ("text", "tool", "step-finish"):
+            r["answered"] = True
+            return None
+        errors += [m] if (m := opencode_error(e)) else []
+    line = connect_line("\n".join([*errors, turn_log(r["d"])]))
+    return ("model", line) if line else None
+
+
+def reap(r, forced=None, failure=None):
     for f in r["files"]:
         f.close()
     d, job = r["d"], r["job"]
@@ -280,10 +299,12 @@ def reap(r, forced=None):
     rc = r["p"].returncode
     if r.get("adopted"):  # not our child: exit code unknown, judge by the result
         rc = 0 if res.strip() and not error else 1
-    if not forced and (error or rc != 0):
-        hf = harness_failure(d, error)
+    if failure or (not forced and (error or rc != 0)):
+        hf = failure or harness_failure(d, error, job)
         if hf:
             kind, why = hf
+            if failure:  # stopped by the server (local_startup_failure), not by the harness
+                append(d / "result.md", f"\n\nSERVER: stopped early: {why}\n")
             pk, mk = mark_keys(job)  # opencode: per provider
             mark_down(mk if kind == "model" else pk, kind, why)
             if job.get("route") and not job["route"].get("forced") and job.get("turn", 1) <= 1 \
@@ -670,6 +691,8 @@ def serve():
                 reap(r)
             elif (r["d"] / "cancel").exists():
                 kill(r); reap(r, "cancelled")
+            elif hf := local_startup_failure(r):
+                kill(r); reap(r, failure=hf)
             elif time.time() - r["t0"] > (job_timeout(cfg_r, r["job"]) if (cfg_r := load_project(r["job"]["project"]))
                                           else r["limit"]):
                 # the project's current timeout: `agent project set --timeout` applies to running jobs too

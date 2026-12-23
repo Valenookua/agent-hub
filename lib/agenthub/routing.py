@@ -273,6 +273,15 @@ def provider_of(c):
     return c.get("provider") or (m.split("/", 1)[0] if "/" in m else OPENCODE.get("default_provider")) or None
 
 
+def is_local(provider):
+    return (provider or "").lower() == LOCAL_PROVIDER
+
+
+def metered(c):
+    """Billed per token: a candidate on a metered harness (local.json), unless its local provider serves it."""
+    return c["harness"] in METERED and not is_local(provider_of(c))
+
+
 def mark_keys(c):
     """(provider key, model key) of a candidate's or job's down-marks and quota: `codex` and `codex/<model>` on
     one-provider harnesses (and opencode without a known provider); else `opencode@<provider>` and
@@ -285,10 +294,11 @@ def mark_keys(c):
 
 
 def mark_label(k):
-    """A mark key as shown: the default provider's `opencode@<provider>…` reads `opencode…`, as before providers."""
+    """A mark key as shown: the default provider's `opencode@<provider>…` reads `opencode…`, as before providers
+    (local keeps its name, also as the default)."""
     p = OPENCODE.get("default_provider")
     for h in MULTI_PROVIDER:
-        if p and (k == f"{h}@{p}" or k.startswith(f"{h}@{p}/")):
+        if p and not is_local(p) and (k == f"{h}@{p}" or k.startswith(f"{h}@{p}/")):
             return h + k[len(f"{h}@{p}"):]
     return k
 
@@ -449,7 +459,7 @@ def pick_route(job, cfg, running):
         if job["role"] == "orchestrator" or not busy(first["harness"]):
             return first
         if when_busy == "next_subscription":
-            return next((c for c in ordered[1:] if c["harness"] not in METERED and not busy(c["harness"])), None)
+            return next((c for c in ordered[1:] if not metered(c) and not busy(c["harness"])), None)
         return None
 
     if not (prefer or avoid):
@@ -459,7 +469,7 @@ def pick_route(job, cfg, running):
     if chosen:
         why = {ckey(c): w for c, w in skipped}
         if chosen != ordered[0]:
-            why.update((ckey(c), "metered fallback disabled") for c in ordered[1:] if c["harness"] in METERED)
+            why.update((ckey(c), "metered fallback disabled") for c in ordered[1:] if metered(c))
         route.update(by_preference=chosen != choose(normal),
                      preference_note=preference_note(job, chosen, listed, why, prefer, avoid, rank))
     return chosen, None
@@ -481,11 +491,51 @@ def preference_note(job, chosen, listed, why, prefer, avoid, rank):
     return "; ".join(out) or None
 
 
-def harness_failure(d, error):
-    """(kind, text) when a failed run looks like the harness could not serve it (quota, licence, model)."""
+def json_events(text):
+    """The JSON objects among the lines of a harness's output; other lines (and a partly written last one) skipped."""
+    out = []
+    for l in text.splitlines():
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def opencode_error(e):
+    """The message of an opencode error event: error.message, or error.data.message as the AI SDK nests it."""
+    err = e.get("error") if e.get("type") == "error" and isinstance(e.get("error"), dict) else {}
+    data = err.get("data") if isinstance(err.get("data"), dict) else {}
+    msg = err.get("message") or data.get("message")
+    return msg if isinstance(msg, str) else None
+
+
+def turn_log(d, limit=20000):
+    """The tail of run.log from the current turn's `===== turn` header (start_job writes one per turn)."""
+    text = read(d / "run.log")[-limit:]
+    return text[text.rfind("\n===== turn ") + 1:]
+
+
+def connect_line(text):
+    """The line saying that a model server cannot be reached (CONNECT_RE), or None."""
+    m = CONNECT_RE.search(text)
+    return next(l for l in text.splitlines() if m.group(0) in l).strip()[:300] if m else None
+
+
+def harness_failure(d, error, job=None):
+    """(kind, text) when a failed run looks like the harness could not serve it (quota, licence, model). A local
+    model server that cannot be reached is a model error, read from the harness's own errors only (its error
+    events, error text and this turn's run.log), never from what the model wrote."""
     res = read(d / "result.md")
     if res.strip() and not res.lstrip().startswith("SERVER:") and "STATUS:" in res:
         return None  # the agent itself answered: not a harness failure
+    if job and is_local(provider_of(job)):
+        errors = [m for e in json_events(read(d / "stdout.log")[-20000:]) if (m := opencode_error(e))]
+        line = connect_line("\n".join([error or "", turn_log(d), *errors]))
+        if line:
+            return "model", line
     # claude prints a rate_limit_event on every run, also when it is allowed: telemetry, not an error
     out = "\n".join(l for l in read(d / "stdout.log")[-20000:].splitlines() if '"rate_limit_event"' not in l)[-4000:]
     text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], out]))

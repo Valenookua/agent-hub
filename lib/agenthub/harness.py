@@ -103,6 +103,31 @@ def opencode_answer(texts, session):
     return next((key for key in reversed(texts) if key[0] in (None, session)), (None, None))
 
 
+def opencode_own(e, part):
+    return part.get("modelID") or e.get("modelID"), part.get("providerID") or e.get("providerID")
+
+
+def opencode_models(events):
+    """{message: (model, provider)} from any opencode event naming a model (a step may name none itself)."""
+    named = {}
+    for e in events:
+        p = e.get("part") or {}
+        key, (mid, provider) = opencode_message(e, p), opencode_own(e, p)
+        if key[1] and mid:
+            old_model, old_provider = named.get(key, (None, None))
+            named[key] = mid, provider or (old_provider if mid == old_model else None)
+    return named
+
+
+def opencode_step(e, part, named):
+    """(model, provider) one opencode event counts to: its own, else its message's (that provider only for that
+    message's model); None for what nothing names (the route's)."""
+    mid, provider = opencode_own(e, part)
+    message_model, message_provider = named.get(opencode_message(e, part), (None, None))
+    mid = mid or message_model
+    return mid, provider or (message_provider if mid == message_model else None)
+
+
 def collect_result(r):
     """Write result.md, remember the agent session id, add up cost. Returns an error text or None."""
     d, job = r["d"], r["job"]
@@ -152,11 +177,9 @@ def collect_result(r):
     elif job["harness"] == "opencode":
         texts, cost = {}, 0.0
         session = job.get("session")  # a resumed turn runs in the session passed to --session; a new run names it
-        for l in raw.splitlines():
-            try:
-                e = json.loads(l)
-            except ValueError:
-                continue
+        events = json_events(raw)
+        named, route = opencode_models(events), provider_of(job)
+        for e in events:
             part = e.get("part") or {}
             key = opencode_message(e, part)
             session = session or key[0]
@@ -165,7 +188,8 @@ def collect_result(r):
                 error = f"opencode error: {err.get('message') or err.get('type') or 'unknown'}"
             if e.get("type") == "text":
                 texts.setdefault(key, []).append(part.get("text", ""))
-            cost += part.get("cost") or 0
+            if not is_local(opencode_step(e, part, named)[1] or route):  # the local provider costs nothing
+                cost += part.get("cost") or 0
         last = texts.get(opencode_answer(texts, session), [])
         (d / "result.md").write_text("\n".join(last).strip() + "\n")
         if error and not "".join(last).strip():

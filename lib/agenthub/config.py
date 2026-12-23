@@ -196,7 +196,20 @@ METERED = {"opencode"} if OPENCODE.get("metered") else set()
 
 
 FAMILIES = (("gemini", "google"), ("gpt", "openai"), ("claude", "anthropic"), ("mai", "microsoft"),
-            ("grok", "xai"), ("kimi", "moonshot"), ("halogen", "local"))
+            ("grok", "xai"), ("kimi", "moonshot"),
+            # open-weight models that local servers run (gpt-oss is openai through "gpt")
+            ("qwen", "alibaba"), ("deepseek", "deepseek"), ("llama", "meta"), ("mistral", "mistral"),
+            ("gemma", "google"), ("glm", "zhipu"), ("phi", "microsoft"),
+            ("halogen", "local"))
+
+
+# OpenCode provider id of models served on this machine (Ollama, LM Studio, llama-server): never billed.
+LOCAL_PROVIDER = "local"
+
+
+# A model server that cannot be reached (checked only for the local provider, on the harness's own error output).
+CONNECT_RE = re.compile(r"ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|connection refused|cannot connect|"
+                        r"unable to connect|failed to connect|fetch failed", re.I)
 
 
 QUOTA_RE = re.compile(r"usage limit|quota|rate[ _-]?limit|resource[ _]exhausted|too many requests|\b429\b|"

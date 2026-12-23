@@ -1012,7 +1012,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
                          {"prefer": {"*": ["anthropic"], "implementer": ["openai"], "architect": ["google"]},
                           "avoid": {"*": ["google"]}})
         self.assertEqual(routing.parse_families(None, None), {})
-        for prefer, avoid, why in ((["llama"], None, "unknown model family"), (["coder=claude"], None, "unknown role"),
+        for prefer, avoid, why in ((["acme"], None, "unknown model family"), (["coder=claude"], None, "unknown role"),
                                    (["claude"], ["anthropic"], "both preferred and avoided"),
                                    (["reviewer=gpt"], ["reviewer=openai"], "for reviewer")):
             with self.assertRaisesRegex(ValueError, why):
@@ -1279,6 +1279,122 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
                              ("opencode", "local", "qwen3:8b"))
             self.assertEqual(usage.run_record(self.d, {**job, "model": "mai-code-2", "provider": None}, "done")["provider"],
                              "github-copilot")
+
+    # ------------------------------------------------------------ local models
+
+    def test_local_model_families_and_gpt_oss_is_openai(self):
+        self.assertEqual({m: routing.family(m) for m in (
+            "qwen3:8b", "qwen3-coder:30b", "deepseek-r1:14b", "llama3.1:8b", "mistral-small-3.2", "gemma3:12b", "glm-4.6",
+            "phi4", "gpt-oss-20b", "openai/gpt-oss-20b", "gemini-4-neon", "mai-code-2", "halogen-7b", "kimi-k3.1-pro")}, {
+            "qwen3:8b": "alibaba", "qwen3-coder:30b": "alibaba", "deepseek-r1:14b": "deepseek", "llama3.1:8b": "meta",
+            "mistral-small-3.2": "mistral", "gemma3:12b": "google", "glm-4.6": "zhipu", "phi4": "microsoft",
+            "gpt-oss-20b": "openai", "openai/gpt-oss-20b": "openai", "gemini-4-neon": "google", "mai-code-2": "microsoft",
+            "halogen-7b": "local", "kimi-k3.1-pro": "moonshot"})
+        self.assertEqual([routing.family_name(w) for w in ("qwen", "meta", "phi")], ["alibaba", "meta", "microsoft"])
+        rules = {"constraints": {"reviewer.main": {"other_family_than": ["implementer.main", "researcher.main"]}}}
+        bound = {("implementer", "main"): {"gpt-6.2-sol"}}
+        with patch.object(routing, "routing", lambda: rules), \
+                patch.object(routing, "sibling_models", lambda j, r, s: bound.get((r, s), set())):
+            job = {"role": "reviewer", "route": {"slot": "main"}}
+            self.assertEqual(routing.route_problems(job, self._oc("gpt-oss-20b", "local")),
+                             "same model family as implementer.main")
+            self.assertIsNone(routing.route_problems(job, self._oc("qwen3-coder:30b", "local")))
+
+    def test_a_local_reviewer_of_the_writers_family_does_not_count_as_foreign(self):
+        """A valid routing.local.json without reviewer constraints: the server's pipeline rule still flags the task."""
+        self._local_routing({"roles": {"reviewer": {"main": [self._oc("gpt-oss-20b", "local")],
+                                                    "second": [{"harness": "agy", "model": "gemini-4-neon-xhigh"}]}}})
+        P = "localrev"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00")
+        mk("w", role="implementer", parent="o", harness="codex", model="gpt-6.2-sol", started="2026-12-22T10:01:00",
+           finished="2026-12-22T10:05:00")
+        for i, h, m in (("r1", "opencode", "gpt-oss-20b"), ("r2", "agy", "gemini-4-neon-xhigh")):
+            mk(i, role="reviewer", parent="o", harness=h, model=m, **({"provider": "local"} if h == "opencode" else {}),
+               started="2026-12-22T10:06:00", finished="2026-12-22T10:09:00")
+        self.assertIn("was reviewed by 1 model(s) of another family than its own (openai)",
+                      " ".join(server.pipeline_problems(P, "o")))
+
+    def test_the_local_startup_watcher_stops_only_an_unanswered_local_run(self):
+        start = json.dumps({"type": "step_start", "part": {"type": "step-start"}})
+        err = json.dumps({"type": "error", "error": {"name": "APIError", "data": {
+            "message": "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434"}}})
+        said = json.dumps({"type": "text", "part": {"type": "text", "text": "the test prints connection refused"}})
+        tool = json.dumps({"type": "tool_use", "part": {"type": "tool", "state": {"output": "connect ECONNREFUSED"}}})
+        turn = "\n===== turn 1 10:00:00 =====\n"
+
+        def watch(*lines, log=turn, provider="local", r=None):
+            (self.d / "stdout.log").write_text("\n".join(lines) + "\n")
+            (self.d / "run.log").write_text(log)
+            r = r or {"d": self.d, "job": self._oc("qwen3:8b", provider)}
+            return server.local_startup_failure(r), r
+        refused = ("model", "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434")
+        self.assertEqual(watch(start, err)[0], refused)
+        for answered in ((start, said, err), (start, tool, err)):  # the model answered first: never stopped
+            hf, r = watch(*answered)
+            self.assertEqual((hf, r.get("answered")), (None, True))
+        self.assertIsNone(watch(start, err, r=r)[0])  # and off for that run from then on
+        self.assertIsNone(watch(start, err, provider="github-copilot")[0])
+        self.assertIsNone(watch(start, said)[0])  # model text is not the harness's error
+        earlier = "\n===== turn 1 10:00:00 =====\nError: connect ECONNREFUSED 127.0.0.1:11434\n\n===== turn 2 10:05:00 =====\n"
+        self.assertIsNone(watch(start, log=earlier)[0])  # an earlier turn's run.log
+        self.assertEqual(watch(start, log=earlier + "Error: fetch failed\n")[0], ("model", "Error: fetch failed"))
+        # at exit: the same errors classify a local run as a model error; nothing changes for other providers
+        (self.d / "stdout.log").write_text(err + "\n")
+        (self.d / "run.log").write_text(turn)
+        (self.d / "result.md").write_text("SERVER: opencode error: unknown.\n")
+        self.assertEqual(routing.harness_failure(self.d, "opencode error: unknown", self._oc("qwen3:8b", "local")), refused)
+        for job in (self._oc("qwen3:8b", "github-copilot"), None):
+            self.assertIsNone(routing.harness_failure(self.d, "opencode error: connect ECONNREFUSED", job))
+        (self.d / "stdout.log").write_text(said + "\n")
+        self.assertIsNone(routing.harness_failure(self.d, "opencode produced no output", self._oc("qwen3:8b", "local")))
+
+    def test_the_local_provider_costs_nothing(self):
+        P, T = "localfree", "2026-12-23T10:00:00"
+        step = lambda cost, msg, **k: json.dumps({"type": "step_finish", "sessionID": "s", "part": {
+            "type": "step-finish", "messageID": msg, "sessionID": "s", "cost": cost, **k,
+            "tokens": {"input": 10, "output": 4}}})
+        # a local message (named by its text event; its step names no provider) and a Copilot one in one run
+        mixed = [json.dumps({"type": "text", "sessionID": "s", "part": {"type": "text", "messageID": "m1", "sessionID": "s",
+                                                                       "text": "ok", "modelID": "qwen3:8b",
+                                                                       "providerID": "local"}}),
+                 step(0.1, "m1"), step(0.2, "m2", modelID="mai-code-2", providerID="github-copilot")]
+        jobs_ = [("j1", "qwen3:8b", "local", mixed), ("j2", "qwen3:8b", "local", [step(0.05, "m1")]),
+                 ("j3", "mai-code-2", None, [step(0.3, "m1")])]
+        pairs = []
+        with patch.object(usage, "METERED", {"opencode"}), patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            for jid, model, provider, out in jobs_:
+                job = {"id": jid, "project": P, "role": "explorer", "harness": "opencode", "model": model, "turn": 1,
+                       "started": T, **({"provider": provider} if provider else {})}
+                d = self._job_dir(P, jid, job, "done")
+                (d / "stdout.log").write_text("\n".join(out) + "\n")
+                job["runs"] = [usage.run_record(d, job, "done")]
+                server.collect_result({"d": d, "job": job})
+                pairs.append((d, job))
+            runs = {j["id"]: j["runs"][0] for _, j in pairs}
+            self.assertEqual([(m["model"], m["provider"], m["cost_usd"]) for m in runs["j1"]["models"]],
+                             [("qwen3:8b", "local", 0.0), ("mai-code-2", "github-copilot", 0.2)])
+            self.assertEqual({i: r["cost_usd"] for i, r in runs.items()}, {"j1": 0.2, "j2": 0.0, "j3": 0.3})
+            self.assertEqual([(d / "cost").read_text() for d, _ in pairs], ["0.2000", "0.0000", "0.3000"])  # agent wait
+            s = usage.summarize(pairs)
+            text = usage.usage_text(s)
+        self.assertEqual([(p["provider"], p["runs"], p["cost_usd"], p["output"]) for p in s["by_provider"]],
+                         [("local", 2, 0.0, 8), (usage.PROVIDERS["opencode"], 2, 0.5, 8)])
+        self.assertEqual((s["totals"]["billed_usd"], s["totals"]["plan_usd"], s["totals"]["output"]), (0.5, 0.0, 16))
+        self.assertEqual({m["label"]: m["billed_usd"] for m in s["by_model"]},
+                         {"opencode/local/qwen3:8b": 0.0, "opencode/mai-code-2": 0.5})
+        self.assertIn("| opencode — local | 2 |", text)
+
+    def test_a_busy_first_candidate_falls_to_an_idle_local_model_not_a_metered_one(self):
+        local = self._oc("qwen3-coder:30b", "local")
+        rules = {"when_busy": "next_subscription", "roles": {"implementer": {"main": [
+            {"harness": "claude-code", "model": "claude-opus-5-5"}, self._oc("mai-code-2"), local]}}}
+        job = {"id": "j", "project": "u", "role": "implementer", "route": {"slot": "main"}}
+        running = [{"job": {"harness": "claude-code", "role": "implementer"}}]
+        with patch.object(routing, "METERED", {"opencode"}), patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            self.assertEqual(self._route_with(rules, job, running), (local, None))
+            self.assertFalse(routing.metered(local))
+            self.assertTrue(routing.metered(self._oc("mai-code-2")))
 
     def test_preference_reorders_only_usable_candidates_and_keeps_the_rules(self):
         c = lambda h, m: {"harness": h, "model": m}

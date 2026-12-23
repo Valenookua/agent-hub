@@ -82,16 +82,11 @@ def run_usage(harness, raw, session=None):
             per_model(reported, u["input"], u["cached"], u["output"])
             u["primary_model"] = reported
     elif harness == "opencode":
-        events, named, texts, main = list(_events(raw)), {}, {}, session  # a resumed turn's session is known
-        own = lambda e, p: (p.get("modelID") or e.get("modelID"), p.get("providerID") or e.get("providerID"))
-        for e in events:  # the model behind each message, from any event naming both (a step may name none itself)
-            p = e.get("part") or {}
-            key = opencode_message(e, p)
+        events, texts, main = list(_events(raw)), {}, session  # a resumed turn's session is known
+        named = opencode_models(events)  # the model behind each message
+        for e in events:
+            key = opencode_message(e, e.get("part") or {})
             main = main or key[0]
-            mid, provider = own(e, p)
-            if key[1] and mid:
-                old_model, old_provider = named.get(key, (None, None))
-                named[key] = mid, provider or (old_provider if mid == old_model else None)
             if e.get("type") == "text":
                 texts[key] = None
         final = opencode_answer(texts, main)
@@ -100,15 +95,11 @@ def run_usage(harness, raw, session=None):
         for e in events:
             p = e.get("part") or {}
             if p.get("type") == "step-finish":
-                key = opencode_message(e, p)
                 t = p.get("tokens") or {}
                 step = (t.get("input") or 0, (t.get("cache") or {}).get("read") or 0,
                         (t.get("output") or 0) + (t.get("reasoning") or 0), p.get("cost") or 0)
                 u["input"] += step[0]; u["cached"] += step[1]; u["output"] += step[2]; u["cost_usd"] += step[3]
-                mid, provider = own(e, p)
-                message_model, message_provider = named.get(key, (None, None))
-                mid = mid or message_model
-                provider = provider or (message_provider if mid == message_model else None)
+                mid, provider = opencode_step(e, p, named)
                 # kept apart: an OpenRouter modelID such as x-ai/grok-4.7 names no provider
                 per_model(mid, *step, provider=provider)
     elif harness == "claude-code":
@@ -145,12 +136,20 @@ def run_record(d, job, status):
     """One entry for job.json `runs`: who ran, how long, what it used."""
     t1 = now().isoformat(timespec="seconds")
     h, model = job.get("harness"), job.get("model")
-    return {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model, job.get("provider"))[1],
-            "effort": job.get("effort"), "started": job.get("started"), "finished": t1,
-            "seconds": _secs(job.get("started"), t1), "status": status,
-            # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
-            **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
-            **run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session"))}
+    rec = {"turn": job.get("turn"), "harness": h, "model": model, "provider": model_key(h, model, job.get("provider"))[1],
+           "effort": job.get("effort"), "started": job.get("started"), "finished": t1,
+           "seconds": _secs(job.get("started"), t1), "status": status,
+           # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
+           **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
+           **run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session"))}
+    # the local provider costs nothing, whatever price the harness reports: per part (its own provider, else the
+    # route's), the run then costs the sum of its parts; a run that names no parts follows its route
+    free = [m for m in rec.get("models") or [] if is_local(m.get("provider") or rec["provider"])]
+    for m in free:
+        m["cost_usd"] = 0.0
+    if free or (is_local(rec["provider"]) and not rec.get("models")):
+        rec["cost_usd"] = round(sum(m["cost_usd"] for m in rec.get("models") or []), 4)
+    return rec
 
 
 def job_runs(d, job, status):
@@ -225,7 +224,12 @@ def model_key(harness, model, provider=None):
 
 def model_label(key):
     h, p, m = key
-    return f"{h}/{m}" if p == default_provider(h) else f"{h}/{p}/{m}"
+    return f"{h}/{m}" if p == default_provider(h) and not is_local(p) else f"{h}/{p}/{m}"
+
+
+def provider_label(h, p):
+    """A by-provider usage row: the harness's default provider as before (PROVIDERS), any other by its id."""
+    return PROVIDERS.get(h, h) if p == default_provider(h) and not is_local(p) else p
 
 
 def _split(total, weights):
@@ -312,17 +316,20 @@ def summarize(pairs):
         status = read(d / "status").strip()
         for r in job_runs(d, job, status):
             n += 1
-            h = r.get("harness") or job.get("harness") or "?"
-            a = by_h.setdefault(h, {"provider": PROVIDERS.get(h, h), "runs": 0, "seconds": 0,
-                                    **{k: 0 for k in TOKENS}, "cost_usd": 0.0, "partial": False})
-            a["runs"] += 1; a["seconds"] += r.get("seconds") or 0
-            for k in TOKENS:
-                a[k] += r.get(k) or 0
-            a["cost_usd"] = round(a["cost_usd"] + (r.get("cost_usd") or 0), 4)
-            a["partial"] |= bool(r.get("partial"))
             parts = run_parts(r, job)
             split |= len(parts) > 1
+            # per (harness, provider) from the run's parts, which add up to the run exactly; a run counts once per row
+            for hp in dict.fromkeys(key[:2] for key, _ in parts):
+                a = by_h.setdefault(hp, {"provider": provider_label(*hp), "runs": 0, "seconds": 0,
+                                         **{k: 0 for k in TOKENS}, "cost_usd": 0.0, "partial": False})
+                a["runs"] += 1
+                a["partial"] |= bool(r.get("partial"))
             for key, p in parts:  # the same attribution as agent stats: per model, then per role and model
+                a = by_h[key[:2]]
+                a["seconds"] += p["seconds"]
+                for k in TOKENS:
+                    a[k] += p[k]
+                a["cost_usd"] = round(a["cost_usd"] + p["cost_usd"], 4)
                 add_part(by_m.setdefault(key, model_row(key)), p)
                 rk = (role_label(job), model_label(key))  # the same role.slot label as agent stats
                 b = by_role.setdefault(rk, {"role": rk[0], "model": rk[1], "runs": 0, "seconds": 0,
@@ -338,13 +345,13 @@ def summarize(pairs):
                 t1 = max(t1 or r["finished"], r["finished"])
     tot = {"agent_seconds": sum(a["seconds"] for a in by_h.values()),
            **{k: sum(a[k] for a in by_h.values()) for k in TOKENS},
-           "billed_usd": round(sum(a["cost_usd"] for h, a in by_h.items() if h in METERED), 4),
-           "plan_usd": round(sum(a["cost_usd"] for h, a in by_h.items() if h not in METERED), 4),
+           "billed_usd": round(sum(a["cost_usd"] for (h, _), a in by_h.items() if h in METERED), 4),
+           "plan_usd": round(sum(a["cost_usd"] for (h, _), a in by_h.items() if h not in METERED), 4),
            "running": any(b["running"] for b in by_role.values())}
     tot["tokens"] = sum(tot[k] for k in TOKENS)
     return {"runs": n, "wall_seconds": _secs(t0, t1) if t0 and t1 else 0, "started": t0, "finished": t1,
             "totals": tot,
-            "by_provider": list(by_h.values()) and [dict(harness=h, **v) for h, v in by_h.items()],
+            "by_provider": list(by_h.values()) and [dict(harness=h, **v) for (h, _), v in by_h.items()],
             "by_model": by_model_order(by_m.values()), "time_split": split,
             "by_role": sorted(by_role.values(), key=lambda x: -x["seconds"])}
 
