@@ -27,17 +27,17 @@ def _events(raw):
             yield e
 
 
-def run_usage(harness, raw):
+def run_usage(harness, raw, session=None):
     """Tokens of one harness run from its stdout. input = not cached, cached = cache reads, output incl. reasoning.
     cost_usd: what the harness reports (opencode: billed credits; claude-code: notional, the plan pays).
     models: the same numbers per model id as the harness reported it (agy's init event, Claude's per-result usage,
     opencode steps by the model their own event or their message names; None = no model named); absent when it names
     no model (codex): the run then counts to its routed model.
     primary_model: the model the harness says ran the session itself (Claude's init event, agy's init event; opencode:
-    the model of the main-session message whose text is the collected result, so a switch inside the session counts
-    as the model that answered), absent when it names none: the run then counts as routed. It is the run's identity
-    in the distinctness rules (routing.run_model); helper models keep their tokens and cost in `models` but never
-    become the identity.
+    the model of the message whose text is the collected result, in `session` for a resumed turn, else in the first
+    session its events name, so a switch inside the session counts as the model that answered), absent when it
+    names none: the run then counts as routed. It is the run's identity in the distinctness rules (routing.run_model);
+    helper models keep their tokens and cost in `models` but never become the identity.
     OpenCode usage comes from `opencode run --format json`. A named model takes precedence over the route; its
     providerID is kept apart in `provider` (modelID is never split: OpenRouter's x-ai/grok-4.7 is one model id).
     A model without providerID uses the route's provider. A step without model metadata uses the route passed via `-m`.
@@ -82,7 +82,7 @@ def run_usage(harness, raw):
             per_model(reported, u["input"], u["cached"], u["output"])
             u["primary_model"] = reported
     elif harness == "opencode":
-        events, named, texts, main = list(_events(raw)), {}, {}, None
+        events, named, texts, main = list(_events(raw)), {}, {}, session  # a resumed turn's session is known
         own = lambda e, p: (p.get("modelID") or e.get("modelID"), p.get("providerID") or e.get("providerID"))
         for e in events:  # the model behind each message, from any event naming both (a step may name none itself)
             p = e.get("part") or {}
@@ -150,7 +150,7 @@ def run_record(d, job, status):
             "seconds": _secs(job.get("started"), t1), "status": status,
             # kept per run: a fallback clears the route's attribution, the attempt it replaced keeps it (stats)
             **({"by_preference": True} if (job.get("route") or {}).get("by_preference") else {}),
-            **run_usage(job.get("harness"), read(d / "stdout.log"))}
+            **run_usage(job.get("harness"), read(d / "stdout.log"), job.get("session"))}
 
 
 def job_runs(d, job, status):

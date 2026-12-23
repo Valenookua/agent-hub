@@ -954,6 +954,13 @@ class Units(unittest.TestCase):
         self.assertNotIn("primary_model", unnamed)  # not the earlier Kimi message: the forced or routed model
         self.assertEqual(routing.run_model({"model": "mai-code-2", **unnamed}), "mai-code-2")
         self.assertEqual({m["model"]: m["output"] for m in unnamed["models"]}, {"kimi-k3.1-pro": 900, None: 30})
+        # a resumed turn (--session root): a child event printed first never becomes the session or the answer
+        (self.d / "stdout.log").write_text("\n".join(json.dumps(e) for e in (
+            text("c1", "child chatter", "grok-4.7", "child"), text("r1", "Summary: again", "gpt-6.2-sol", "root"))))
+        job = {"harness": "opencode", "turn": 2, "session": "root"}
+        server.collect_result({"d": self.d, "job": job})
+        self.assertEqual(((self.d / "result.md").read_text(), job["session"]), ("Summary: again\n", "root"))
+        self.assertEqual(usage.run_record(self.d, job, "done")["primary_model"], "gpt-6.2-sol")
 
     def test_a_forced_slot_job_starts_only_while_its_rules_hold(self):
         repo = TMP / "forcedrepo"

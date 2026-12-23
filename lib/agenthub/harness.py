@@ -149,6 +149,7 @@ def collect_result(r):
             (d / "result.md").write_text(f"SERVER: {error}. See {d / 'run.log'}.\n")
     elif job["harness"] == "opencode":
         texts, cost = {}, 0.0
+        session = job.get("session")  # a resumed turn runs in the session passed to --session; a new run names it
         for l in raw.splitlines():
             try:
                 e = json.loads(l)
