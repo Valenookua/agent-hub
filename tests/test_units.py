@@ -906,12 +906,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_the_ui_branch_and_period_survive_a_reload(self):
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
-        restore = "\n".join(re.findall(r"^(?:const F=Object\.assign\(.*|if\(!(?:Array\.isArray\(F\.tags\)|F\.branch).*)$", ui, re.M))
-        self.assertEqual(restore.count("\n"), 2, restore)
+        restore = "\n".join(re.findall(r"^(?:const F=Object\.assign\(.*|if\(!(?:Array\.isArray\(F\.tags\)|F\.branch).*"
+                                        r"|const OVF=Object\.assign\(.*?;)$", ui, re.M))
+        self.assertEqual(restore.count("\n"), 3, restore)
         stub = "const localStorage={getItem:k=>d[k]||null};"
-        got = self._ui_render("out=[F.branch]", prelude=stub + restore + "\n",
-                              **{"agenthub.filters": json.dumps({"branch": {"p": "(unknown)", "q": "(no branch)"}})})
-        self.assertEqual(got, [{"p": "(unknown)", "q": "(no branch)"}])
+        got = self._ui_render("out=[F.branch,OVF.days]", prelude=stub + restore + "\n",
+                              **{"agenthub.filters": json.dumps({"branch": {"p": "(unknown)", "q": "(no branch)"}}),
+                                 "agenthub.overviewf": json.dumps({"days": "7"})})
+        self.assertEqual(got, [{"p": "(unknown)", "q": "(no branch)"}, "7"])
         bad = self._ui_render("out=F.branch", prelude=stub + restore + "\n",
                               **{"agenthub.filters": json.dumps({"branch": ["x"]})})
         self.assertEqual(bad, {})

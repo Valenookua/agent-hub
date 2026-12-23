@@ -392,7 +392,8 @@ function render(){if(!data)return;favicon();const L=$('#list');L.textContent='';
   let jobs=branchView(all,br);if(old)jobs=jobs.filter(j=>new Date(j.created).getTime()>cut);
   const tasks=(data.tasks||[]).filter(t=>t.project===n&&(!br||bt.has(t.file))&&(!old||t.mtime*1000>cut||jobs.some(j=>j.task_file===t.file)));
   if(!jobs.length&&!tasks.length&&!data.projects.some(p=>p.name===n)&&!br)continue;const p=data.projects.find(p=>p.name===n);
-  const h=el('div','proj');const nm=el('span','pname',n);nm.title=n;h.append(caret('p:'+n,1),nm);
+  const h=el('div','proj'+(sel&&sel.overview&&sel.project===n?' sel':''));const nm=el('span','pname',n);nm.title='overview of '+n;
+  nm.onclick=ev=>{ev.stopPropagation();openOverview(n)};h.append(caret('p:'+n,1),nm);
   for(const t of (p&&p.tags)||[])h.append(el('span','ptag'+(t==='work'?' work':''),t));if(p&&p.paused)h.append(el('span','ptag paused','paused'));if(!p)h.append(el('span','ptag','not registered'));
   const run=jobs.filter(j=>j.status==='running').length,q=jobs.filter(j=>j.status==='queued').length,pm=el('span','pmeta');
   for(const [v,k,c] of [[tasks.length,'tasks'],[jobs.filter(j=>!j._neutral).length,'jobs'],[run,'running',run?'on':''],[q,'queued',q?'on':''],[p?p.parallel:'–','parallel']]){const s=el('span','pm'+(c?' '+c:''));s.append(el('b','',String(v)),document.createTextNode(' '+k));pm.append(s)}
@@ -443,6 +444,11 @@ function modelTable(rows,key,note){const d=el('details','mods'),dflt=rows.length
   for(const v of [m.harness,m.provider,m.model+(ids.length?' ('+ids.join(', ')+')':''),String(m.runs),cliSecs(m.seconds),cliTok(m.tokens),
    m.billed_usd?usd(m.billed_usd):'—',m.plan_usd?'≈'+usd(m.plan_usd):'—'])tr.append(el('td','',v));tb.append(tr)}
  d.append(tb);return d}
+// per role and model (summarize's by_role), billed and plan-covered split as per model
+function roleTable(rows){const d=el('details','mods');d.open=rows.length<=8;d.append(el('summary','m','per role ('+rows.length+')'));
+ const tb=el('table','fnd'),hr=el('tr');for(const h of ['role','harness/model','runs','agent time','tokens','billed','plan-covered'])hr.append(el('th','',h));tb.append(hr);
+ for(const r of rows){const tr=el('tr');for(const v of [r.role,r.model,String(r.runs),cliSecs(r.seconds),cliTok(r.tokens),r.billed_usd?usd(r.billed_usd):'—',r.plan_usd?'≈'+usd(r.plan_usd):'—'])tr.append(el('td','',v));tb.append(tr)}
+ d.append(tb);return d}
 async function loadTask(){const b=F.branch[sel.project]||'';  // the panel's branch: resources, findings and graph on it
  const r=await fetch('/api/task?project='+encodeURIComponent(sel.project)+'&name='+encodeURIComponent(sel.task)+(b?'&branch='+encodeURIComponent(b):''));
  if(!r.ok)return;const t=await r.json();const D=$('#detail');
@@ -482,7 +488,8 @@ function liveOpen(j,D){const key=j.project+'/'+j.id;const bar=el('div','termbar'
  es.onmessage=ev=>{const m=JSON.parse(ev.data);put(m.k,m.t)};
  es.addEventListener('end',ev=>{const m=JSON.parse(ev.data);put('end','── job '+m.t+' ──');st.textContent='finished: '+m.t;dot.className='dot off';liveClose()});
  es.onerror=()=>{st.textContent='disconnected';dot.className='dot off'}}
-async function loadDetail(force){if(force)lastDraw='';if(!sel)return;if(sel.task){liveClose();return loadTask()}
+async function loadDetail(force){if(force)lastDraw='';if(!sel)return;if(sel.overview){liveClose();return loadOverview(force)}
+ if(sel.task){liveClose();return loadTask()}
  if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id)return;  // keep the live stream; do not re-render
  if(tab!=='live')liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));
  if(!r.ok)return;const j=await r.json();const D=$('#detail');
@@ -523,13 +530,30 @@ notifyBtn();$('#notify').onclick=async()=>{if(!window.Notification){alert('This 
  if(notifyOn)notify('agent-hub','Notifications are on: finished tasks and items that need attention.',null,'hello')};
 $('#q').oninput=e=>{F.q=e.target.value.toLowerCase().trim();saveF();render()};
 for(const [id,k] of [['#fproj','proj'],['#fstatus','status'],['#frole','role']])$(id).onchange=e=>{F[k]=e.target.value;saveF();render()};
+const PERIODS=[['','all time'],['1','last 24 h'],['7','last 7 days'],['30','last 30 days']];  // stats and overview
+function periodSel(v,on){const s=el('select');for(const [k,n] of PERIODS)s.append(new Option(n,k));s.value=v;s.onchange=()=>on(s.value);return s}
+// project overview (/api/overview): totals over the project's tasks for a period, with the panel's branch only on it;
+// fetched again when the project's jobs change, else at most every 30 s
+const OVF=Object.assign({days:''},JSON.parse(localStorage.getItem('agenthub.overviewf')||'{}'));let ovKey='',ovAt=0;
+function openOverview(n){liveClose();sel={project:n,overview:true};render();loadDetail(true)}
+async function loadOverview(force){const p=sel.project,b=F.branch[p]||'',pj=(data?data.jobs:[]).filter(j=>j.project===p);
+ const key=[p,OVF.days,b,$('#raw').checked,pj.map(j=>j.id+j.status+j.tokens).join()].join('|');
+ if(!force&&key===ovKey&&Date.now()-ovAt<30000)return;
+ const r=await fetch('/api/overview?project='+encodeURIComponent(p)+'&days='+encodeURIComponent(OVF.days)+(b?'&branch='+encodeURIComponent(b):''));
+ if(!r.ok||!sel||!sel.overview||sel.project!==p)return;const o=await r.json();ovKey=key;ovAt=Date.now();lastDraw='o';
+ const D=$('#detail'),keepY=D.scrollTop;D.textContent='';const bar=el('div','statsbar');
+ bar.append(el('b','','Project · '+p),periodSel(OVF.days,v=>{OVF.days=v;localStorage.setItem('agenthub.overviewf',JSON.stringify(OVF));loadDetail(true)}),branchSel(p,branchList(pj)));
+ const T=o.tasks,S=el('div','kpis'),k=(v,l)=>{const x=el('div','kpi');x.append(el('b','',String(v)),el('span','',l));S.append(x)};
+ k(T.total,'tasks');k(T.done,'done');k(T.rejected,'rejected');k(T.open,'open');D.append(bar,S);
+ if(o.usage.runs)D.append(usageStrip(o.usage),modelTable(o.usage.by_model||[],'mods:overview',o.usage.time_split?SPLIT:''),roleTable(o.usage.by_role||[]));
+ D.append(view(o.findings_md||'(no numbered findings [F1] or corrections [C1] here)'));D.scrollTop=keepY}
 const SF=Object.assign({project:'',days:''},JSON.parse(localStorage.getItem('agenthub.statsf')||'{}'));
 async function loadStats(){localStorage.setItem('agenthub.statsf',JSON.stringify(SF));
  const r=await fetch('/api/stats?project='+encodeURIComponent(SF.project)+'&days='+encodeURIComponent(SF.days));if(!r.ok)return;const t=await r.json();
  const D=$('#detail');D.textContent='';const bar=el('div','statsbar');
  const ps=el('select');ps.append(new Option('all projects',''));for(const pr of (data?data.projects:[]))ps.append(new Option(pr.name+(pr.work?' (work)':''),pr.name));ps.value=SF.project;
- const ds=el('select');for(const [v,n] of [['','all time'],['1','last 24 h'],['7','last 7 days'],['30','last 30 days']])ds.append(new Option(n,v));ds.value=SF.days;
- ps.onchange=()=>{SF.project=ps.value;loadStats()};ds.onchange=()=>{SF.days=ds.value;loadStats()};
+ const ds=periodSel(SF.days,v=>{SF.days=v;loadStats()});
+ ps.onchange=()=>{SF.project=ps.value;loadStats()};
  bar.append(el('b','','Stats'),ps,ds);D.append(bar,...(t.models&&t.models.length?[modelTable(t.models,'mods:stats','all roles · '+SPLIT)]:[]),view(t.md))}
-$('#statsbtn').onclick=()=>{liveClose();sel=null;lastDraw='';loadStats()};document.addEventListener('click',ev=>{const d=$('#ftags');if(d.open&&!d.contains(ev.target))d.open=false});$('#hideold').onchange=render;$('#collall').onclick=()=>setAll(true);$('#expall').onclick=()=>setAll(false);$('#raw').onchange=loadDetail;loadList();let ticking=false;setInterval(async()=>{if(ticking||document.hidden&&!notifyOn)return;ticking=true;try{await loadList();if(sel&&!document.hidden)await loadDetail()}finally{ticking=false}},3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadList();if(sel)loadDetail()}});
+$('#statsbtn').onclick=()=>{liveClose();sel=null;lastDraw='';render();loadStats()};document.addEventListener('click',ev=>{const d=$('#ftags');if(d.open&&!d.contains(ev.target))d.open=false});$('#hideold').onchange=render;$('#collall').onclick=()=>setAll(true);$('#expall').onclick=()=>setAll(false);$('#raw').onchange=loadDetail;loadList();let ticking=false;setInterval(async()=>{if(ticking||document.hidden&&!notifyOn)return;ticking=true;try{await loadList();if(sel&&!document.hidden)await loadDetail()}finally{ticking=false}},3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){loadList();if(sel)loadDetail()}});
 </script></body></html>
