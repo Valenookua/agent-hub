@@ -1012,7 +1012,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
                          {"prefer": {"*": ["anthropic"], "implementer": ["openai"], "architect": ["google"]},
                           "avoid": {"*": ["google"]}})
         self.assertEqual(routing.parse_families(None, None), {})
-        for prefer, avoid, why in ((["llama"], None, "unknown model family"), (["coder=claude"], None, "unknown role"),
+        for prefer, avoid, why in ((["acme"], None, "unknown model family"), (["coder=claude"], None, "unknown role"),
                                    (["claude"], ["anthropic"], "both preferred and avoided"),
                                    (["reviewer=gpt"], ["reviewer=openai"], "for reviewer")):
             with self.assertRaisesRegex(ValueError, why):
@@ -1034,11 +1034,489 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         old = routing.routing, routing.sibling_models, routing.down_marks, routing.quota_low
         bound = rules.pop("_bound", {})
         routing.routing, routing.sibling_models = (lambda: rules), (lambda j, r, s: bound.get((r, s), set()))
-        routing.down_marks, routing.quota_low = dict, (lambda c: None)  # other tests leave marks and quota behind
+        routing.down_marks, routing.quota_low = dict, (lambda c, rules=None: None)  # other tests leave marks and quota behind
         try:
             return routing.pick_route(job, {"name": "u", "repo": str(TMP)}, list(running))
         finally:
             routing.routing, routing.sibling_models, routing.down_marks, routing.quota_low = old
+
+    # ------------------------------------------------------------ machine-local routing.local.json
+
+    def _local_routing(self, data):
+        """routing.local.json for one test: a dict as JSON, a str as written."""
+        config.ROUTING_LOCAL_FILE.write_text(data if isinstance(data, str) else json.dumps(data))
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+
+    def test_routing_problem_accepts_the_shared_file_and_names_each_bad_shape(self):
+        shared = json.loads((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.assertIsNone(routing.routing_problem(shared))
+        c = {"harness": "codex", "model": "m"}
+        one = lambda cand=None, **k: {"roles": {"explorer": {"main": [{**c, **(cand or {})}]}}, **k}
+        nan, inf = float("nan"), float("inf")
+        bad = {
+            "expected a JSON object": [[], "x", None],
+            "unknown key rolez": [one(rolez={})],
+            "roles must be a non-empty object": [{}, {"roles": {}}, {"roles": [c]}],
+            "unknown role": [{"roles": {"coder": {"main": [c]}}}, one(projects={"p": {"coder": {"main": [c]}}})],
+            "must be an object of slots": [{"roles": {"explorer": [c]}}],
+            "must be a list of candidates": [{"roles": {"explorer": {"main": c}}}],
+            "a candidate must be an object": [{"roles": {"explorer": {"main": ["codex/m"]}}}],
+            "model must be a non-empty string": [one({"model": ""}), one({"model": ["m"]}),
+                                                 {"roles": {"explorer": {"main": [{"harness": "codex"}]}}}],
+            "unknown harness": [one({"harness": "cursor"}), one({"harness": ["codex"]})],
+            "effort must be a string or null": [one({"effort": 3})],
+            "contains a NUL or invalid Unicode": [one({"model": "m\x00"}), one({"effort": "\ud800"}),
+                                                   one({"harness": "opencode", "provider": "p\x00"})],
+            "codex has one provider": [one({"provider": "local"})],
+            "must be a provider id": [one({"harness": "opencode", "provider": p}) for p in ("a/b", "", ["local"], "a b", 1)],
+            "constraints must be an object": [one(constraints=[1]), one(constraints=[])],
+            "constraints.reviewer.main must be an object": [one(constraints={"reviewer.main": "implementer.main"})],
+            "other_family_than must be": [one(constraints={"reviewer.main": {"other_family_than": [1]}})],
+            "projects must be an object": [one(projects=[1]), one(projects=False)],
+            "projects.p must be an object of roles": [one(projects={"p": ["explorer"]})],
+            "down_minutes must map": [one(down_minutes=v) for v in (
+                [5], "", {"model": True}, {"model": nan}, {"model": 0}, {"model": 525601}, {"model": "60"},
+                {"model": inf}, {"model": 10**400})],
+            "quota_min_remaining_pct must be": [one(quota_min_remaining_pct=v) for v in (
+                True, -1, 101, None, nan, "10", 10**400)],
+            "when_busy must be": [one(when_busy="x"), one(when_busy=["wait"])],
+        }
+        for why, cases in bad.items():
+            for r in cases:
+                with self.subTest(why=why, r=r):
+                    self.assertIn(why, routing.routing_problem(r) or "")
+        for r in (one({"harness": "opencode", "provider": "local", "effort": None}),
+                  one({"harness": "opencode", "provider": "llama.cpp", "model": "x-ai/grok-4.7"}),
+                  one(down_minutes={"model": 525600, "quota": 0.5}, quota_min_remaining_pct=0, _doc="x"),
+                  one(quota_min_remaining_pct=100, when_busy="next_subscription", projects=None, constraints={}),
+                  one(constraints={"reviewer.main": {"other_family_than": "implementer.main"}})):
+            with self.subTest(ok=r):
+                self.assertIsNone(routing.routing_problem(r))
+
+    def test_a_usable_local_routing_replaces_the_default_whole_and_a_broken_one_is_ignored(self):
+        shared = {"roles": {"explorer": {"main": [{"harness": "codex", "model": "a"}]},
+                            "tracker": {"main": [{"harness": "codex", "model": "a"}]}}}
+        local = {"roles": {"explorer": {"main": [{"harness": "agy", "model": "b"}]}}, "down_minutes": {"model": 5}}
+        with patch.object(routing, "default_routing", lambda: shared):
+            self.assertEqual((routing.routing(), routing.local_routing()), (shared, (None, None)))  # no file
+            self.assertEqual(routing.active_routing_file(), config.ROUTING_FILE)
+            self._local_routing(local)
+            self.assertEqual((routing.routing(), routing.active_routing_file()), (local, config.ROUTING_LOCAL_FILE))
+            self.assertEqual((routing.candidates("tracker", "main"), routing.slots_of("tracker")), ([], []))  # no merge
+            self.assertEqual(routing.candidates("tracker", "main", rules=shared), shared["roles"]["tracker"]["main"])
+            for broken in ("{", "[]", "NaN", json.dumps({"roles": {"explorer": {"main": [{"harness": "codex"}]}}}),
+                           json.dumps({"roles": {"explorer": {"\ud800": []}}}),
+                           '{"roles": {"explorer": {"main": []}}, "down_minutes": {"model": NaN}}', "[" * 100000):
+                with self.subTest(broken=broken[:60]):
+                    self._local_routing(broken)
+                    rules, problem = routing.local_routing()
+                    self.assertIsNone(rules)
+                    self.assertIn(f"{config.ROUTING_LOCAL_FILE} is not usable: ", problem)
+                    self.assertEqual((routing.routing(), routing.active_routing_file()), (shared, config.ROUTING_FILE))
+            config.ROUTING_LOCAL_FILE.write_bytes(b"\xff{")  # not UTF-8
+            self.assertIn("is not usable", routing.local_routing()[1])
+            config.ROUTING_LOCAL_FILE.unlink()
+            config.ROUTING_LOCAL_FILE.mkdir()  # unreadable
+            try:
+                self.assertIn("is not usable", routing.local_routing()[1])
+                self.assertEqual(routing.routing(), shared)
+            finally:
+                config.ROUTING_LOCAL_FILE.rmdir()
+
+    def test_routing_gaps_lists_what_the_local_file_lacks(self):
+        default = {"roles": {"explorer": {"main": []}, "reviewer": {"main": [], "third": []}, "tracker": {"main": []}},
+                   "constraints": {"reviewer.second": {"other_family_than": "implementer.main",
+                                                       "not_same_model_as": "reviewer.main"},
+                                   "reviewer.third": {"not_same_model_as": "reviewer.main"}},
+                   "down_minutes": {"quota": 60, "model": 1440}, "quota_min_remaining_pct": 10, "when_busy": "wait"}
+        local = {"roles": {"explorer": {"main": []}, "reviewer": {"main": []}},
+                 "constraints": {"reviewer.second": {"other_family_than": "implementer.main"}},
+                 "down_minutes": {"quota": 30}, "when_busy": "wait"}
+        self.assertEqual(routing.routing_gaps(local, default), [
+            "no slot reviewer.third", "no role tracker: routed tracker jobs cannot start",
+            "constraints.reviewer.second has no not_same_model_as", "no constraints entry reviewer.third",
+            "no quota_min_remaining_pct: the code default applies", "down_minutes has no model: 60 minutes apply"])
+        self.assertEqual(routing.routing_gaps(default, default), [])
+
+    def test_the_server_logs_each_routing_change_once(self):
+        logged = lambda: [l.split(" routing: ", 1)[1] for l in
+                          (config.SERVER_LOG.read_text() if config.SERVER_LOG.exists() else "").splitlines()
+                          if " routing: " in l]
+        before = len(logged())
+        routing._routing_noted[0] = (False, None)
+        routing.note_routing_change(); routing.note_routing_change()  # no local file: silent
+        self._local_routing("{")
+        for _ in range(3):
+            routing.note_routing_change()
+        self._local_routing({"roles": {"explorer": {"main": [{"harness": "codex", "model": "m"}]}}})
+        routing.note_routing_change(); routing.note_routing_change()
+        config.ROUTING_LOCAL_FILE.unlink()
+        routing.note_routing_change()
+        new = logged()[before:]
+        self.assertEqual(len(new), 3, new)
+        self.assertTrue(new[0].startswith(f"{config.ROUTING_LOCAL_FILE} is not usable: "), new[0])
+        self.assertTrue(new[0].endswith(f"; using {config.ROUTING_FILE}"), new[0])
+        self.assertEqual(new[1:], [f"using {config.ROUTING_LOCAL_FILE}", f"using {config.ROUTING_FILE}"])
+
+    def test_a_local_routing_read_by_the_real_loader_keeps_the_harness_limits(self):
+        luna = {"harness": "codex", "model": "gpt-6-luna"}
+        self._local_routing({"roles": {"explorer": {"main": [luna]}}})
+        job = {"id": "j", "project": "u", "role": "explorer", "route": {"slot": "main"}}
+        busy = [{"job": {"harness": "codex", "role": "explorer"}}] * projects.harness_limit("codex")
+        with patch.object(routing, "down_marks", dict), patch.object(routing, "quota_low", lambda c, rules=None: None):
+            self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, busy), (None, None))  # waits
+            self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, []), (luna, None))
+
+    # ------------------------------------------------------------ a provider per candidate
+
+    @staticmethod
+    def _oc(model, provider=None, **k):
+        return {"harness": "opencode", "model": model, **({"provider": provider} if provider else {}), **k}
+
+    def test_mark_keys_separate_providers_and_join_the_forms_of_one_model(self):
+        oc = self._oc
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            for c in (oc("gemini-4-neon"), oc("github-copilot/gemini-4-neon"), oc("gemini-4-neon", "github-copilot")):
+                self.assertEqual(routing.mark_keys(c), ("opencode@github-copilot", "opencode@github-copilot/gemini-4-neon"))
+            self.assertEqual(routing.mark_keys(oc("x-ai/grok-4.7", "openrouter")),
+                             ("opencode@openrouter", "opencode@openrouter/x-ai/grok-4.7"))  # its model id as written
+            # a default-provider model called local is not the provider local
+            self.assertEqual(routing.mark_keys(oc("local")), ("opencode@github-copilot", "opencode@github-copilot/local"))
+            self.assertEqual(routing.mark_keys(oc("qwen3:8b", "local")), ("opencode@local", "opencode@local/qwen3:8b"))
+            self.assertEqual(routing.mark_keys({"harness": "codex", "model": "gpt-6.2-sol"}), ("codex", "codex/gpt-6.2-sol"))
+            self.assertEqual([routing.ckey(oc("mai-code-2", p, effort="high")) for p in ("p1", "p2", None)],
+                             ["opencode/p1/mai-code-2/high", "opencode/p2/mai-code-2/high", "opencode/mai-code-2/high"])
+            self.assertEqual([routing.mark_label(k) for k in ("opencode@github-copilot", "opencode@github-copilot/m",
+                                                              "opencode@github-copilot2/m", "opencode@local", "codex")],
+                             ["opencode", "opencode/m", "opencode@github-copilot2/m", "opencode@local", "codex"])
+        self.assertEqual(routing.mark_keys(oc("gemini-4-neon")), ("opencode", "opencode/gemini-4-neon"))  # no default
+
+    def test_down_marks_hold_per_provider_and_marks_from_before_still_apply(self):
+        import time
+        oc, mark = self._oc, {"kind": "quota", "reason": "r", "until": time.time() + 600}
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            marks = {"opencode@p1": mark, "opencode@local/qwen3:8b": mark}
+            self.assertEqual([bool(routing.is_down(c, marks)) for c in (
+                oc("m", "p1"), oc("p1/m"), oc("m", "p2"), oc("qwen3:8b", "local"), oc("llama3.1:8b", "local"), oc("m"))],
+                [True, True, False, True, False, False])
+            # before providers, `opencode` and `opencode/<model as written>` meant the default provider
+            for old in ({"opencode": mark}, {"opencode/gemini-4-neon": mark}):
+                self.assertEqual([bool(routing.is_down(c, old)) for c in (
+                    oc("gemini-4-neon"), oc("gemini-4-neon", "github-copilot"), oc("gemini-4-neon", "local"))],
+                    [True, True, False])
+        with patch.dict(config.OPENCODE, {"default_provider": "openrouter"}):  # switched: Copilot's mark is not its own
+            self.assertIsNone(routing.is_down(oc("gemini-4-neon"), {"opencode@github-copilot": mark}))
+
+    def test_routing_clear_and_down_now_go_by_provider(self):
+        import time
+        until = time.time() + 600
+        keys = {"opencode": "auth", "opencode@github-copilot/gemini-4-neon": "model", "opencode@local": "model",
+                "opencode@local/qwen3:8b": "model", "codex": "quota"}
+        write = lambda: config.DOWN_FILE.write_text(json.dumps(
+            {k: {"kind": v, "reason": f"r {k}", "until": until, "since": "x"} for k, v in keys.items()}))
+        config.RUN.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(config.DOWN_FILE.unlink, missing_ok=True)
+        rules = {"roles": {"explorer": {"main": [self._oc("gemini-4-neon"), self._oc("llama3.1:8b", "local")]}}}
+
+        def run(action="show", key=None):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.cmd_routing(argparse.Namespace(action=action, key=key, project=None, markdown=False))
+            return out.getvalue()
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}), \
+                patch.object(cli, "default_routing", lambda: rules):
+            write()
+            shown = run()
+            hhmm = time.strftime("%H:%M", time.localtime(until))
+            self.assertIn("explorer.main        opencode/gemini-4-neon [down: model until "
+                          f"{hhmm}]  →  opencode/local/llama3.1:8b [down: model until {hhmm}]\n", shown)
+            for label, kind in (("opencode", "auth"), ("opencode/gemini-4-neon", "model"), ("opencode@local", "model")):
+                key = label.replace("opencode/", "opencode@github-copilot/")
+                self.assertIn(f"  {label:<28} {kind:<6} until {hhmm}  r {key}\n", shown)  # the format of before
+            self.assertEqual(run("clear", "opencode@local"), "cleared 2 mark(s)\n")  # Copilot's stay
+            self.assertEqual(sorted(routing.down_marks()), ["codex", "opencode", "opencode@github-copilot/gemini-4-neon"])
+            self.assertEqual(run("clear", "opencode/gemini-4-neon"), "cleared 1 mark(s)\n")  # as shown
+            write()
+            self.assertEqual(run("clear", "opencode"), "cleared 4 mark(s)\n")
+            self.assertEqual(sorted(routing.down_marks()), ["codex"])
+
+    def test_quota_is_checked_per_provider(self):
+        oc, cfg = self._oc, {"name": "u", "repo": str(TMP)}
+        old = quota.QUOTA_FILE.read_text() if quota.QUOTA_FILE.exists() else None
+        self.addCleanup(lambda: quota.QUOTA_FILE.write_text(old) if old is not None
+                        else quota.QUOTA_FILE.unlink(missing_ok=True))
+        config.RUN.mkdir(parents=True, exist_ok=True)
+        win = lambda resets: {"as_of": "2026-12-23T10:00:00", "source": "test",
+                              "windows": {"5h": {"used": 100.0, "resets": resets, "status": "rejected"}}}
+        store = lambda **q: quota.QUOTA_FILE.write_text(json.dumps({f"opencode@{p}": win(r) for p, r in q.items()}))
+        far, past = "2099-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"
+        rules = {"roles": {"explorer": {"main": [oc("mai-code-2"), oc("mai-code-2", "p2")]}}}
+        job = lambda: {"id": "j", "project": "u", "role": "explorer", "route": {"slot": "main"}}
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}), \
+                patch.object(routing, "routing", lambda: rules), patch.object(routing, "down_marks", dict):
+            store(**{"github-copilot": far})
+            for c in (oc("mai-code-2"), oc("github-copilot/mai-code-2"), oc("mai-code-2", "github-copilot")):
+                self.assertEqual(routing.quota_low(c), "quota: 5h window 100% used")
+            self.assertIsNone(routing.quota_low(oc("mai-code-2", "p2")))
+            self.assertIsNone(routing.quota_low({"harness": "codex", "model": "m"}))
+            self.assertEqual(routing.pick_route(job(), cfg, [])[0], oc("mai-code-2", "p2"))
+            store(**{"github-copilot": far, "p2": far})  # every candidate low: tried anyway, in order
+            self.assertEqual(routing.pick_route(job(), cfg, [])[0], oc("mai-code-2"))
+            store(**{"github-copilot": past})  # its window has reset since
+            self.assertIsNone(routing.quota_low(oc("mai-code-2")))
+            self.assertTrue(quota.quota_view()["opencode@github-copilot"]["windows"]["5h"]["reset"])
+
+    def test_opencode_runs_and_records_its_provider(self):
+        def model_arg(**k):
+            argv = server.harness_cmd({"harness": "opencode", "role": "explorer", "project": "u", "effort": "high", **k},
+                                      "p", TMP, self.d)
+            return argv[argv.index("-m") + 1]
+        with patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            self.assertEqual([model_arg(model="mai-code-2", provider="local"), model_arg(model="x-ai/grok-4.7", provider="openrouter"),
+                              model_arg(model="mai-code-2"), model_arg(model="openrouter/mai-code-2")],
+                             ["local/mai-code-2#high", "openrouter/x-ai/grok-4.7#high", "github-copilot/mai-code-2#high",
+                              "openrouter/mai-code-2#high"])
+            job = {"harness": "opencode", "model": "x-ai/grok-4.7", "provider": "openrouter", "turn": 1}
+            self.assertEqual(usage.run_record(self.d, job, "done")["provider"], "openrouter")
+            self.assertEqual(usage.model_label(usage.model_key("opencode", "x-ai/grok-4.7", "openrouter")),
+                             "opencode/openrouter/grok-4.7")
+            self.assertEqual(stats.job_model_key({**job, "model": "qwen3:8b", "provider": "local"}),
+                             ("opencode", "local", "qwen3:8b"))
+            self.assertEqual(usage.run_record(self.d, {**job, "model": "mai-code-2", "provider": None}, "done")["provider"],
+                             "github-copilot")
+            # what a routed job keeps: a bare id the default now, a prefixed id nothing (never prefixed twice)
+            self.assertEqual([routing.bound_provider(c) for c in (
+                self._oc("mai-code-2"), self._oc("openrouter/mai-code-2"), self._oc("x-ai/grok-4.7", "openrouter"),
+                {"harness": "codex", "model": "gpt-6-luna"})], ["github-copilot", None, "openrouter", None])
+            self.assertEqual(model_arg(model="mai-code-2", provider=routing.bound_provider(self._oc("mai-code-2"))),
+                             "github-copilot/mai-code-2#high")
+
+    # ------------------------------------------------------------ local models
+
+    def test_local_model_families_and_gpt_oss_is_openai(self):
+        self.assertEqual({m: routing.family(m) for m in (
+            "qwen3:8b", "qwen3-coder:30b", "deepseek-r1:14b", "llama3.1:8b", "mistral-small-3.2", "gemma3:12b", "glm-4.6",
+            "phi4", "gpt-oss-20b", "openai/gpt-oss-20b", "gemini-4-neon", "mai-code-2", "halogen-7b", "kimi-k3.1-pro")}, {
+            "qwen3:8b": "alibaba", "qwen3-coder:30b": "alibaba", "deepseek-r1:14b": "deepseek", "llama3.1:8b": "meta",
+            "mistral-small-3.2": "mistral", "gemma3:12b": "google", "glm-4.6": "zhipu", "phi4": "microsoft",
+            "gpt-oss-20b": "openai", "openai/gpt-oss-20b": "openai", "gemini-4-neon": "google", "mai-code-2": "microsoft",
+            "halogen-7b": "local", "kimi-k3.1-pro": "moonshot"})
+        self.assertEqual([routing.family_name(w) for w in ("qwen", "meta", "phi")], ["alibaba", "meta", "microsoft"])
+        rules = {"constraints": {"reviewer.main": {"other_family_than": ["implementer.main", "researcher.main"]}}}
+        bound = {("implementer", "main"): {"gpt-6.2-sol"}}
+        with patch.object(routing, "routing", lambda: rules), \
+                patch.object(routing, "sibling_models", lambda j, r, s: bound.get((r, s), set())):
+            job = {"role": "reviewer", "route": {"slot": "main"}}
+            self.assertEqual(routing.route_problems(job, self._oc("gpt-oss-20b", "local")),
+                             "same model family as implementer.main")
+            self.assertIsNone(routing.route_problems(job, self._oc("qwen3-coder:30b", "local")))
+
+    def test_one_pick_reads_the_routing_once(self):
+        """An edit between two reads cannot mix versions: candidates, constraints, quota threshold and busy policy of one
+        pick come from the same one."""
+        agy = {"harness": "agy", "model": "gemini-4-neon"}
+        local = {"roles": {"reviewer": {"main": [self._oc("gpt-oss-20b", "local"), agy]}},
+                 "constraints": {"reviewer.main": {"other_family_than": "implementer.main"}}}
+        reads = []
+
+        def read_routing():  # the file is edited right after the first read: no constraints any more
+            reads.append(1)
+            return local if len(reads) == 1 else {"roles": {}}
+        bound = {("implementer", "main"): {"gpt-6.2-sol"}}
+        with patch.object(routing, "routing", read_routing), patch.object(routing, "down_marks", dict), \
+                patch.object(routing, "quota_view", dict), \
+                patch.object(routing, "sibling_models", lambda j, r, s: bound.get((r, s), set())):
+            job = {"id": "j", "project": "u", "role": "reviewer", "route": {"slot": "main"}}
+            self.assertEqual(routing.pick_route(job, {"name": "u", "repo": str(TMP)}, []), (agy, None))
+        self.assertEqual(len(reads), 1)
+
+    def test_a_local_reviewer_of_the_writers_family_does_not_count_as_foreign(self):
+        """A valid routing.local.json without reviewer constraints: the server's pipeline rule still flags the task."""
+        self._local_routing({"roles": {"reviewer": {"main": [self._oc("gpt-oss-20b", "local")],
+                                                    "second": [{"harness": "agy", "model": "gemini-4-neon-xhigh"}]}}})
+        P = "localrev"
+        mk = lambda i, **k: self._job_dir(P, i, {"id": i, "project": P, "branch": "feat/f", **k}, "done")
+        mk("o", role="orchestrator", harness="codex", model="m", started="2026-12-22T10:00:00")
+        mk("w", role="implementer", parent="o", harness="codex", model="gpt-6.2-sol", started="2026-12-22T10:01:00",
+           finished="2026-12-22T10:05:00")
+        for i, h, m in (("r1", "opencode", "gpt-oss-20b"), ("r2", "agy", "gemini-4-neon-xhigh")):
+            mk(i, role="reviewer", parent="o", harness=h, model=m, **({"provider": "local"} if h == "opencode" else {}),
+               started="2026-12-22T10:06:00", finished="2026-12-22T10:09:00")
+        self.assertIn("was reviewed by 1 model(s) of another family than its own (openai)",
+                      " ".join(server.pipeline_problems(P, "o")))
+
+    def test_the_local_startup_watcher_stops_only_an_unanswered_local_run(self):
+        start = json.dumps({"type": "step_start", "part": {"type": "step-start"}})
+        err = json.dumps({"type": "error", "error": {"name": "APIError", "data": {
+            "message": "Cannot connect to API: connect ECONNREFUSED 127.0.0.1:11434"}}})
+        nested = json.loads(err)
+        nested["error"]["message"] = "Provider request failed"
+        said = json.dumps({"type": "text", "part": {"type": "text", "text": "the test prints connection refused"}})
+        long_text = json.dumps({"type": "text", "part": {"type": "text", "text": "x" * 21000}})
+        tool = json.dumps({"type": "tool_use", "part": {"type": "tool", "state": {"output": "connect ECONNREFUSED"}}})
+        turn = "\n===== turn 1 10:00:00 =====\n"
+
+        def watch(*lines, log=turn, provider="local", r=None):
+            (self.d / "stdout.log").write_text("\n".join(lines) + "\n")
+            (self.d / "run.log").write_text(log)
+            r = r or {"d": self.d, "job": self._oc("qwen3:8b", provider)}
+            return server.local_startup_failure(r), r
+        refused = ("model", "local model server unreachable (cannot connect)")  # a fixed reason, not the error's text
+        self.assertEqual(watch(start, err)[0], refused)
+        self.assertEqual(watch(start, json.dumps(nested))[0], refused)
+        for answered in ((start, said, err), (start, tool, err), (start, long_text, err),
+                         (start, '{"type": "step-finish"}', err)):
+            hf, r = watch(*answered)
+            self.assertEqual((hf, r.get("answered")), (None, True))
+        self.assertIsNone(watch(start, err, r=r)[0])  # and off for that run from then on
+        self.assertIsNone(watch(start, err, provider="github-copilot")[0])
+        self.assertIsNone(watch(start, said)[0])  # model text is not the harness's error
+        earlier = "\n===== turn 1 10:00:00 =====\nError: connect ECONNREFUSED 127.0.0.1:11434\n\n===== turn 2 10:05:00 =====\n"
+        self.assertIsNone(watch(start, log=earlier)[0])  # an earlier turn's run.log
+        self.assertEqual(watch(start, log=earlier + "Error: fetch failed\n")[0],
+                         ("model", "local model server unreachable (fetch failed)"))
+        # at exit: the same errors classify a local run as a model error; nothing changes for other providers
+        (self.d / "stdout.log").write_text(err + "\n")
+        (self.d / "run.log").write_text(turn)
+        (self.d / "result.md").write_text("SERVER: opencode error: unknown.\n")
+        self.assertEqual(routing.harness_failure(self.d, "opencode error: unknown", self._oc("qwen3:8b", "local")), refused)
+        for job in (self._oc("qwen3:8b", "github-copilot"), None):
+            self.assertIsNone(routing.harness_failure(self.d, "opencode error: connect ECONNREFUSED", job))
+        (self.d / "stdout.log").write_text(said + "\n")
+        self.assertIsNone(routing.harness_failure(self.d, "opencode produced no output", self._oc("qwen3:8b", "local")))
+        # the connection lost after real work (a tool call, a text): no model error at exit either, so no fresh retry
+        for worked in (tool, said, long_text):
+            (self.d / "stdout.log").write_text("\n".join([start, worked, err]) + "\n")
+            self.assertIsNone(routing.harness_failure(self.d, "opencode error: Provider request failed",
+                                                      self._oc("qwen3:8b", "local")))
+        # a complete error event longer than any tail still counts, on both paths
+        big = json.loads(err)
+        big["error"]["data"]["detail"] = "y" * 30000
+        (self.d / "stdout.log").write_text(start + "\n" + json.dumps(big) + "\n")
+        self.assertEqual(routing.harness_failure(self.d, "opencode error: unknown", self._oc("qwen3:8b", "local")), refused)
+        self.assertEqual(watch(start, json.dumps(big))[0], refused)
+
+    def test_local_reap_rechecks_for_work_after_the_watcher_fires(self):
+        job = {**self._oc("qwen3:8b", "local"), "role": "explorer", "turn": 1,
+               "route": {"bound": "opencode/local/qwen3:8b"}}
+        run = {"d": self.d, "job": job, "p": subprocess.CompletedProcess([], 1), "files": (), "before": None}
+        stdout = self.d / "stdout.log"
+        err = json.dumps({"type": "error", "sessionID": "s", "error": {"message": "connect ECONNREFUSED"}})
+        stdout.write_text(err + "\n")
+        failure = server.local_startup_failure(run)
+        self.assertEqual(failure, ("model", "local model server unreachable (econnrefused)"))
+
+        # The provider recovers long enough to start work before the stop takes effect.
+        tool = json.dumps({"type": "tool_use", "part": {"type": "tool"}})
+        stdout.write_text(err + "\n" + tool + "\n")
+        with patch.object(server, "mark_down") as mark:
+            server.reap(run, failure=failure)
+        mark.assert_not_called()
+        self.assertEqual((self.d / "status").read_text(), "failed")
+        self.assertEqual(job["session"], "s")
+        self.assertNotIn("fallbacks", job["route"])
+
+    def test_a_local_connection_error_never_copies_its_text(self):
+        """An endpoint URL with credentials in the error stays in stdout.log: results, marks and logs get a fixed reason."""
+        secret = "http://u:SENTINEL-SECRET@10.0.0.5:8080/v1"
+        err = json.dumps({"type": "error", "error": {"name": "APIError", "message": f"fetch failed for {secret}",
+                                                     "data": {"message": f"connect ECONNREFUSED {secret}"}}})
+        (self.d / "stdout.log").write_text(err + "\n")
+        (self.d / "run.log").write_text(f"\n===== turn 1 10:00:00 =====\nError: unable to connect to {secret}\n")
+        job = {**self._oc("qwen3:8b", "local"), "turn": 1}
+        error = server.collect_result({"d": self.d, "job": job})
+        why = "local model server unreachable (fetch failed)"
+        self.assertEqual((error, routing.harness_failure(self.d, error, job)), (f"opencode error: {why}", ("model", why)))
+        self.assertNotIn("SENTINEL", (self.d / "result.md").read_text())
+        hf = server.local_startup_failure({"d": self.d, "job": job})
+        self.assertEqual(hf[0], "model")
+        self.assertRegex(hf[1], r"^local model server unreachable \((fetch failed|unable to connect|econnrefused)\)$")
+        # other providers: their error text unchanged (no local endpoint; their classifiers as before)
+        other = {**self._oc("qwen3:8b", "github-copilot"), "turn": 1}
+        self.assertEqual(server.collect_result({"d": self.d, "job": other}), f"opencode error: fetch failed for {secret}")
+
+        # The last error can echo the URL without repeating the connection reason.
+        final = json.dumps({"type": "error", "error": {"message": f"Provider request failed for {secret}"}})
+        for stdout, stderr, code in ((err + "\n" + final, "", "fetch failed"),
+                                     (final, "Error: unable to connect\n", "unable to connect")):
+            with self.subTest(code=code):
+                (self.d / "stdout.log").write_text(stdout + "\n")
+                (self.d / "run.log").write_text("\n===== turn 1 10:00:00 =====\n" + stderr)
+                why = f"local model server unreachable ({code})"
+                error = server.collect_result({"d": self.d, "job": job})
+                self.assertEqual((error, routing.harness_failure(self.d, error, job)),
+                                 (f"opencode error: {why}", ("model", why)))
+                self.assertNotIn("SENTINEL", (self.d / "result.md").read_text())
+
+    def test_the_local_provider_costs_nothing(self):
+        P, T = "localfree", "2026-12-23T10:00:00"
+        step = lambda cost, msg, **k: json.dumps({"type": "step_finish", "sessionID": "s", "part": {
+            "type": "step-finish", "messageID": msg, "sessionID": "s", "cost": cost, **k,
+            "tokens": {"input": 10, "output": 4}}})
+        # a local message (named by its text event; its step names no provider) and a Copilot one in one run
+        mixed = [json.dumps({"type": "text", "sessionID": "s", "part": {"type": "text", "messageID": "m1", "sessionID": "s",
+                                                                       "text": "ok", "modelID": "qwen3:8b",
+                                                                       "providerID": "local"}}),
+                 step(0.1, "m1"), step(0.2, "m2", modelID="mai-code-2", providerID="github-copilot")]
+        jobs_ = [("j1", "qwen3:8b", "local", mixed), ("j2", "qwen3:8b", "local", [step(0.05, "m1")]),
+                 ("j3", "mai-code-2", None, [step(0.3, "m1")])]
+        pairs = []
+        with patch.object(usage, "METERED", {"opencode"}), patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            for jid, model, provider, out in jobs_:
+                job = {"id": jid, "project": P, "role": "explorer", "harness": "opencode", "model": model, "turn": 1,
+                       "started": T, **({"provider": provider} if provider else {})}
+                d = self._job_dir(P, jid, job, "done")
+                (d / "stdout.log").write_text("\n".join(out) + "\n")
+                job["runs"] = [usage.run_record(d, job, "done")]
+                server.collect_result({"d": d, "job": job})
+                pairs.append((d, job))
+            runs = {j["id"]: j["runs"][0] for _, j in pairs}
+            self.assertEqual([(m["model"], m["provider"], m["cost_usd"]) for m in runs["j1"]["models"]],
+                             [("qwen3:8b", "local", 0.0), ("mai-code-2", "github-copilot", 0.2)])
+            self.assertEqual({i: r["cost_usd"] for i, r in runs.items()}, {"j1": 0.2, "j2": 0.0, "j3": 0.3})
+            self.assertEqual([(d / "cost").read_text() for d, _ in pairs], ["0.2000", "0.0000", "0.3000"])  # agent wait
+            s = usage.summarize(pairs)
+            text = usage.usage_text(s)
+        self.assertEqual([(p["provider"], p["runs"], p["cost_usd"], p["output"]) for p in s["by_provider"]],
+                         [("local", 2, 0.0, 8), (usage.PROVIDERS["opencode"], 2, 0.5, 8)])
+        self.assertEqual((s["totals"]["billed_usd"], s["totals"]["plan_usd"], s["totals"]["output"]), (0.5, 0.0, 16))
+        self.assertEqual({m["label"]: m["billed_usd"] for m in s["by_model"]},
+                         {"opencode/local/qwen3:8b": 0.0, "opencode/mai-code-2": 0.5})
+        self.assertIn("| opencode — local | 2 |", text)
+
+    def test_opencode_cost_and_usage_follow_a_provider_without_a_model_id(self):
+        job = {**self._oc("qwen3:8b", "local"), "turn": 1}
+
+        def step(cost, provider=None, model=None, message=None):
+            return json.dumps({"type": "step_finish", "part": {"type": "step-finish", "cost": cost,
+                                                               "providerID": provider, "modelID": model,
+                                                               "messageID": message}})
+
+        events = [step(0.5), step(0.00006, "p1"), step(0.00006, model="helper", message="m1"),
+                  json.dumps({"type": "text", "messageID": "m1", "providerID": "p1"})]
+        (self.d / "stdout.log").write_text("\n".join(events))
+        server.collect_result({"d": self.d, "job": job})
+        run = usage.run_record(self.d, job, "done")
+        self.assertEqual((self.d / "cost").read_text(), "0.0001")
+        self.assertEqual(run["cost_usd"], 0.0001)
+        self.assertEqual([key for key, _ in usage.run_parts(run)],
+                         [("opencode", "local", "qwen3:8b"), ("opencode", "p1", "qwen3:8b"),
+                          ("opencode", "p1", "helper")])
+        (self.d / "stdout.log").write_text("\n".join(events[:2]))
+        run = usage.run_record(self.d, job, "done")
+        costs = {key[1]: part["cost_usd"] for key, part in usage.run_parts(run)}
+        self.assertEqual(costs, {"local": 0.0, "p1": 0.0001})
+
+    def test_a_busy_first_candidate_falls_to_an_idle_local_model_not_a_metered_one(self):
+        local = self._oc("qwen3-coder:30b", "local")
+        rules = {"when_busy": "next_subscription", "roles": {"implementer": {"main": [
+            {"harness": "claude-code", "model": "claude-opus-5-5"}, self._oc("mai-code-2"), local]}}}
+        job = {"id": "j", "project": "u", "role": "implementer", "route": {"slot": "main"}}
+        running = [{"job": {"harness": "claude-code", "role": "implementer"}}]
+        with patch.object(routing, "METERED", {"opencode"}), patch.dict(config.OPENCODE, {"default_provider": "github-copilot"}):
+            self.assertEqual(self._route_with(rules, job, running), (local, None))
+            self.assertFalse(routing.metered(local))
+            self.assertTrue(routing.metered(self._oc("mai-code-2")))
 
     def test_preference_reorders_only_usable_candidates_and_keeps_the_rules(self):
         c = lambda h, m: {"harness": h, "model": m}

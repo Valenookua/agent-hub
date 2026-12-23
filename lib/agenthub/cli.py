@@ -411,7 +411,9 @@ def cmd_resign(a):
 def cmd_routing(a):
     if a.action == "clear":
         marks = down_marks()
-        keep = {k: v for k, v in marks.items() if a.key and not (k == a.key or k.startswith(a.key + "/"))}
+        # by key or as shown (mark_label); `opencode` clears every provider, `opencode@<provider>` one of them
+        hit = lambda k: any(x == a.key or x.startswith((a.key + "/", a.key + "@")) for x in (k, mark_label(k)))
+        keep = {k: v for k, v in marks.items() if a.key and not hit(k)}
         DOWN_FILE.write_text(json.dumps(keep, indent=2)) if RUN.exists() else None
         print(f"cleared {len(marks) - len(keep)} mark(s)")
         return
@@ -419,15 +421,24 @@ def cmd_routing(a):
     if a.project and not cfg:
         sys.exit(f"no such project: {a.project}")
     marks = down_marks()
-    r = routing()
+    default = default_routing()
+    local, problem = (None, None) if a.markdown else local_routing()  # models.md always shows the shared file
+    r = local or default
+    if problem:
+        print(f"routing: {problem}; showing {ROUTING_FILE}, which the server uses meanwhile", file=sys.stderr)
+    elif local:
+        print(f"Routing: {ROUTING_LOCAL_FILE} (machine-local; replaces {ROUTING_FILE})")
+        for w in routing_gaps(local, default):
+            print(f"  warning: {w}")
     if a.markdown:
         print("| Role | Slot | Priority (first = preferred) |\n|---|---|---|")
     for role, slots in (r.get("roles") or {}).items():
         for slot in slots:
-            cs = candidates(role, slot, cfg["name"] if cfg else None)
+            cs = candidates(role, slot, cfg["name"] if cfg else None, rules=r)
             if a.markdown:
                 print(f"| {role} | {slot} | " + " → ".join(
-                    f"{c['harness']} `{c['model']}`" + (f" {c['effort']}" if c.get("effort") else "") for c in cs) + " |")
+                    f"{c['harness']} `{c['provider'] + '/' if c.get('provider') else ''}{c['model']}`"
+                    + (f" {c['effort']}" if c.get("effort") else "") for c in cs) + " |")
                 continue
             parts = []
             for c in cs:
@@ -448,8 +459,10 @@ def cmd_routing(a):
     if marks:
         print("\nDown now:")
         for k, v in marks.items():
-            print(f"  {k:<28} {v['kind']:<6} until {dt.datetime.fromtimestamp(v['until']):%H:%M}  {v['reason'][:100]}")
+            print(f"  {mark_label(k):<28} {v['kind']:<6} until {dt.datetime.fromtimestamp(v['until']):%H:%M}  {v['reason'][:100]}")
         print(f"(clear with `{SELF} routing clear [<harness>]`)")
+    if problem:
+        sys.exit(1)
 
 
 def cmd_usage(a):

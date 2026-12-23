@@ -1,4 +1,5 @@
-"""config/routing.json: candidates per role and slot, harnesses marked down, failure classification."""
+"""config/routing.json (or the machine-local routing.local.json): candidates per role and slot, harnesses marked
+down, failure classification."""
 import json
 import re
 import time
@@ -96,15 +97,151 @@ def family_pref(job):
     return prefer, avoid - prefer
 
 
-def routing():
+def default_routing():
     try:
         return json.loads(read(ROUTING_FILE, "{}") or "{}")
     except ValueError as e:
         raise SystemExit(f"config/routing.json is not valid JSON: {e}") from e
 
 
-def candidates(role, slot, project=None):
-    r = routing()
+def _number(v, low, high, above=False):
+    """A JSON number, not a boolean, NaN or infinite, in [low, high] (low itself excluded when above)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and (v > low if above else v >= low) and v <= high
+
+
+def candidate_problem(c):
+    if not isinstance(c, dict):
+        return "a candidate must be an object"
+    h, provider = c.get("harness"), c.get("provider")
+    if not isinstance(h, str) or h not in OUTPUT_MODES:
+        return f"unknown harness {h!r} (one of {', '.join(OUTPUT_MODES)})"
+    if not isinstance(c.get("model"), str) or not c["model"].strip():
+        return "model must be a non-empty string"
+    if c.get("effort") is not None and not isinstance(c["effort"], str):
+        return "effort must be a string or null"
+    for key in ("model", "effort", "provider"):
+        if isinstance(c.get(key), str) and re.search(r"[\x00\ud800-\udfff]", c[key]):
+            return f"{key} contains a NUL or invalid Unicode"
+    if "provider" in c and h not in MULTI_PROVIDER:
+        return f"{h} has one provider: \"provider\" is for {', '.join(sorted(MULTI_PROVIDER))}"
+    if "provider" in c and not (isinstance(provider, str) and re.fullmatch(r"[^\s/@#]+", provider)):
+        return f"provider {provider!r} must be a provider id (no spaces, '/', '@' or '#')"
+    return None
+
+
+def routing_problem(r):
+    """Why a routing file cannot be used, or None (routing.local.json is checked; config/routing.json is trusted).
+    Every value's type is checked before it is used, so no file content can raise here or later in the server."""
+    if not isinstance(r, dict):
+        return "expected a JSON object"
+    unknown = sorted(k for k in r if k not in ROUTING_KEYS and not k.startswith("_"))
+    if unknown:
+        return f"unknown key {', '.join(unknown)} (known: {', '.join(sorted(ROUTING_KEYS))}; comments start with _)"
+    if not isinstance(r.get("roles"), dict) or not r["roles"]:
+        return "roles must be a non-empty object: {\"<role>\": {\"<slot>\": [candidates]}}"
+    if r.get("projects") is not None and not isinstance(r["projects"], dict):
+        return "projects must be an object: {\"<project>\": {\"<role>\": {\"<slot>\": [candidates]}}}"
+    lists = [(f"roles.{role}", role, slots) for role, slots in r["roles"].items()]
+    for name, over in (r.get("projects") or {}).items():
+        if not isinstance(over, dict):
+            return f"projects.{name} must be an object of roles"
+        lists += [(f"projects.{name}.{role}", role, slots) for role, slots in over.items()]
+    for where, role, slots in lists:
+        if role not in ROLES:
+            return f"{where}: unknown role (one of {', '.join(ROLES)})"
+        if not isinstance(slots, dict):
+            return f"{where} must be an object of slots"
+        for slot, cs in slots.items():
+            if not isinstance(cs, list):
+                return f"{where}.{slot} must be a list of candidates"
+            for i, c in enumerate(cs):
+                why = candidate_problem(c)
+                if why:
+                    return f"{where}.{slot}[{i}]: {why}"
+    if r.get("constraints") is not None and not isinstance(r["constraints"], dict):
+        return "constraints must be an object: {\"<role>.<slot>\": {\"other_family_than\": …}}"
+    for k, rule in (r.get("constraints") or {}).items():
+        if not isinstance(rule, dict):
+            return f"constraints.{k} must be an object"
+        for x in ("other_family_than", "not_same_model_as"):
+            v = rule.get(x, [])
+            if not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(y, str) for y in v)):
+                return f"constraints.{k}.{x} must be a \"<role>.<slot>\" or a list of them"
+    minutes = r.get("down_minutes")
+    if minutes is not None and (not isinstance(minutes, dict)
+                                or not all(_number(v, 0, 525600, above=True) for v in minutes.values())):
+        return "down_minutes must map kinds (quota, auth, model) to minutes, 0 < minutes <= 525600"
+    if "quota_min_remaining_pct" in r and not _number(r["quota_min_remaining_pct"], 0, 100):
+        return "quota_min_remaining_pct must be a number from 0 to 100"
+    if r.get("when_busy") not in (None, "wait", "next_subscription"):
+        return "when_busy must be \"wait\" or \"next_subscription\""
+    return None
+
+
+def local_routing():
+    """(rules, None) from routing.local.json, (None, problem) when it cannot be used, (None, None) without one.
+    Never raises and never logs: the server logs changes (note_routing_change), `agent routing` shows them."""
+    try:
+        r = json.loads(ROUTING_LOCAL_FILE.read_text())
+        # Escaped lone surrogates can pass JSON decoding but cannot be written to logs or CLI output.
+        json.dumps(r, ensure_ascii=False).encode()
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError, RecursionError) as e:
+        return None, f"{ROUTING_LOCAL_FILE} is not usable: {e}"
+    why = routing_problem(r)
+    return (None, f"{ROUTING_LOCAL_FILE} is not usable: {why}") if why else (r, None)
+
+
+def routing():
+    """The routing in effect: routing.local.json when it is usable (it replaces config/routing.json as a whole),
+    else config/routing.json. Read on every call, so the server follows edits without a restart."""
+    return local_routing()[0] or default_routing()
+
+
+def active_routing_file():
+    return ROUTING_LOCAL_FILE if local_routing()[0] else ROUTING_FILE
+
+
+def routing_gaps(local, default):
+    """What a machine-local routing lacks that the default has: roles, slots, constraint entries and their rules,
+    settings. Warnings only: a missing role cannot be routed, missing settings take the code defaults."""
+    out, roles, rules = [], local.get("roles") or {}, local.get("constraints") or {}
+    for role, slots in (default.get("roles") or {}).items():
+        if role not in roles:
+            out.append(f"no role {role}: routed {role} jobs cannot start")
+            continue
+        out += [f"no slot {role}.{s}" for s in slots if s not in roles[role]]
+    for k, rule in (default.get("constraints") or {}).items():
+        if k not in rules:
+            out.append(f"no constraints entry {k}")
+            continue
+        out += [f"constraints.{k} has no {x}" for x in rule if x not in rules[k]]
+    out += [f"no {k}: the code default applies" for k in ("down_minutes", "quota_min_remaining_pct", "when_busy")
+            if k in default and k not in local]
+    if isinstance(local.get("down_minutes"), dict):
+        out += [f"down_minutes has no {k}: 60 minutes apply" for k in default.get("down_minutes") or {}
+                if k not in local["down_minutes"]]
+    return out
+
+
+_routing_noted = [(False, None)]  # (routing.local.json in use, its problem) as this process last logged it
+
+
+def note_routing_change():
+    """One server log line whenever the routing file in effect, or the problem of routing.local.json, changes (the
+    server calls this every tick). Silent while there is no local file."""
+    rules, problem = local_routing()
+    state = (rules is not None, problem)
+    if state != _routing_noted[0]:
+        _routing_noted[0] = state
+        log(f"routing: {problem}; using {ROUTING_FILE}" if problem
+            else f"routing: using {ROUTING_LOCAL_FILE if rules is not None else ROUTING_FILE}")
+
+
+def candidates(role, slot, project=None, rules=None):
+    r = routing() if rules is None else rules
     over = ((r.get("projects") or {}).get(project or "") or {}).get(role, {})
     return list(over.get(slot) or (r.get("roles") or {}).get(role, {}).get(slot) or [])
 
@@ -132,13 +269,64 @@ def mark_down(key, kind, reason):
     log(f"marked down {key} ({kind}, {minutes} min): {reason[:120]}")
 
 
+def provider_of(c):
+    """Who serves a candidate or job on a multi-provider harness: its "provider", else its model's prefix, else
+    opencode's default_provider (local.json); None on one-provider harnesses and when nothing names one."""
+    if c.get("harness") not in MULTI_PROVIDER:
+        return None
+    m = c.get("model") or ""
+    return c.get("provider") or (m.split("/", 1)[0] if "/" in m else OPENCODE.get("default_provider")) or None
+
+
+def bound_provider(c):
+    """The provider a routed job keeps from its candidate (job.json "provider"), so a reply or recovery after a change
+    of default_provider runs, bills and marks the same one: the candidate's own, or for a bare opencode id the default
+    provider when it is bound. None for a provider-prefixed id (it names its own; never prefixed twice) and on
+    one-provider harnesses."""
+    return c.get("provider") or ("/" not in c["model"] and provider_of(c)) or None
+
+
+def is_local(provider):
+    return (provider or "").lower() == LOCAL_PROVIDER
+
+
+def metered(c):
+    """Billed per token: a candidate on a metered harness (local.json), unless its local provider serves it."""
+    return c["harness"] in METERED and not is_local(provider_of(c))
+
+
+def mark_keys(c):
+    """(provider key, model key) of a candidate's or job's down-marks and quota: `codex` and `codex/<model>` on
+    one-provider harnesses (and opencode without a known provider); else `opencode@<provider>` and
+    `opencode@<provider>/<model without its provider>`, so the bare, prefixed and explicit forms of one model share
+    a key and two providers never do."""
+    h, m, p = c["harness"], c["model"], provider_of(c)
+    if not p:
+        return h, f"{h}/{m}"
+    return f"{h}@{p}", f"{h}@{p}/{m if c.get('provider') or '/' not in m else m.split('/', 1)[1]}"
+
+
+def mark_label(k):
+    """A mark key as shown: the default provider's `opencode@<provider>…` reads `opencode…`, as before providers
+    (local keeps its name, also as the default)."""
+    p = OPENCODE.get("default_provider")
+    for h in MULTI_PROVIDER:
+        if p and not is_local(p) and (k == f"{h}@{p}" or k.startswith(f"{h}@{p}/")):
+            return h + k[len(f"{h}@{p}"):]
+    return k
+
+
 def is_down(c, marks=None):
     marks = down_marks() if marks is None else marks
-    return marks.get(c["harness"]) or marks.get(f"{c['harness']}/{c['model']}")
+    keys = mark_keys(c)
+    if provider_of(c) and provider_of(c) == OPENCODE.get("default_provider"):  # marks written before providers
+        keys += (c["harness"], f"{c['harness']}/{c['model']}")
+    return next((marks[k] for k in keys if marks.get(k)), None)
 
 
 def ckey(c):
-    return f"{c['harness']}/{c['model']}" + (f"/{c['effort']}" if c.get("effort") else "")
+    return f"{c['harness']}/" + (f"{c['provider']}/" if c.get("provider") else "") + c["model"] \
+        + (f"/{c['effort']}" if c.get("effort") else "")
 
 
 def run_model(run, routed=None):
@@ -209,11 +397,12 @@ def sibling_models(job, role, slot):
     return out
 
 
-def route_problems(job, c):
-    """Why candidate c may not run this routed job (constraints from routing.json), or None."""
+def route_problems(job, c, rules=None):
+    """Why candidate c may not run this routed job (constraints from rules, else the routing in effect), or None."""
     role, slot = job["role"], (job.get("route") or {}).get("slot", "main")
     model = canonical_model(c["model"])  # the same model through another harness is still the same model
-    rule = (routing().get("constraints") or {}).get(f"{role}.{slot}") or {}
+    constraints = (routing() if rules is None else rules).get("constraints") or {}
+    rule = constraints.get(f"{role}.{slot}") or {}
     others = rule.get("other_family_than") or []
     for ref in [others] if isinstance(others, str) else others:  # one "role.slot" or a list of them
         r2, s2 = (ref.split(".") + ["main"])[:2]
@@ -227,7 +416,7 @@ def route_problems(job, c):
     # the other way round: a slot that must differ from this one may already be bound (a helper or second reviewer
     # can start first, or main falls back after it)
     me = f"{role}.{slot}"
-    for other, r in (routing().get("constraints") or {}).items():
+    for other, r in constraints.items():
         r2, s2 = (other.split(".") + ["main"])[:2]
         if me in as_list((r or {}).get("not_same_model_as")) and \
                 model in {canonical_model(m) for m in sibling_models(job, r2, s2)}:
@@ -239,10 +428,12 @@ def route_problems(job, c):
     return None
 
 
-def quota_low(c):
-    """Why a candidate's subscription is (nearly) used up, from the last known quota; None if fine or unknown."""
-    e = quota_view().get(c["harness"])
-    min_left = routing().get("quota_min_remaining_pct", 10)
+def quota_low(c, rules=None):
+    """Why a candidate's subscription is (nearly) used up, from the last known quota of its harness, or of its
+    provider on opencode (`opencode@<provider>`); None if fine or unknown. The threshold from rules, else the routing
+    in effect."""
+    e = quota_view().get(mark_keys(c)[0])
+    min_left = (routing() if rules is None else rules).get("quota_min_remaining_pct", 10)
     for k, w in ((e or {}).get("windows") or {}).items():
         if w.get("status") == "rejected" or 100 - (w.get("used") or 0) < min_left:
             return f"quota: {k} window {w.get('used', 0):.0f}% used"
@@ -250,18 +441,21 @@ def quota_low(c):
 
 
 def pick_route(job, cfg, running):
-    """(candidate, None) to start now; (None, None) to wait; (None, reason) when nothing can ever run it."""
-    route = job.get("route") or {}
+    """(candidate, None) to start now; (None, None) to wait; (None, reason) when nothing can ever run it.
+    The routing is read once: candidates, constraints, quota threshold and busy policy of one pick come from the same
+    version of the file, also while it is being edited."""
+    rules, route = routing(), job.get("route") or {}
     marks, tried = down_marks(), set(route.get("tried") or [])
     route.pop("by_preference", None); route.pop("preference_note", None)  # from an earlier pick (before a fallback)
     busy = lambda h: sum(x["job"]["harness"] == h and x["job"]["role"] != "orchestrator" for x in running) \
         >= harness_limit(h)
-    listed, usable, skipped = candidates(job["role"], route.get("slot", "main"), cfg["name"]), [], []
+    listed, usable, skipped = candidates(job["role"], route.get("slot", "main"), cfg["name"], rules), [], []
     for c in listed:
         why = ("tried" if ckey(c) in tried else None) or harness_refusal(c["harness"], cfg, job["role"]) \
-            or (f"down: {is_down(c, marks)['reason'][:80]}" if is_down(c, marks) else None) or route_problems(job, c)
+            or (f"down: {is_down(c, marks)['reason'][:80]}" if is_down(c, marks) else None) \
+            or route_problems(job, c, rules)
         (skipped if why else usable).append((c, why))
-    low = [(c, w) for c, _ in usable if (w := quota_low(c))]
+    low = [(c, w) for c, _ in usable if (w := quota_low(c, rules))]
     if low and len(low) < len(usable):  # prefer candidates with quota left; if none has, try anyway
         usable = [(c, w) for c, w in usable if c not in [x for x, _ in low]]
         skipped += low
@@ -276,14 +470,14 @@ def pick_route(job, cfg, running):
                                                      prefer, avoid, rank)
         return None, never + (f"; family preference {note}" if note else "")
     normal = [c for c, _ in usable]
-    when_busy = routing().get("when_busy")
+    when_busy = rules.get("when_busy")
 
     def choose(ordered):  # the busy policy on either order; avoided families come last, so they are reached last
         first = ordered[0]
         if job["role"] == "orchestrator" or not busy(first["harness"]):
             return first
         if when_busy == "next_subscription":
-            return next((c for c in ordered[1:] if c["harness"] not in METERED and not busy(c["harness"])), None)
+            return next((c for c in ordered[1:] if not metered(c) and not busy(c["harness"])), None)
         return None
 
     if not (prefer or avoid):
@@ -293,7 +487,7 @@ def pick_route(job, cfg, running):
     if chosen:
         why = {ckey(c): w for c, w in skipped}
         if chosen != ordered[0]:
-            why.update((ckey(c), "metered fallback disabled") for c in ordered[1:] if c["harness"] in METERED)
+            why.update((ckey(c), "metered fallback disabled") for c in ordered[1:] if metered(c))
         route.update(by_preference=chosen != choose(normal),
                      preference_note=preference_note(job, chosen, listed, why, prefer, avoid, rank))
     return chosen, None
@@ -315,11 +509,71 @@ def preference_note(job, chosen, listed, why, prefer, avoid, rank):
     return "; ".join(out) or None
 
 
-def harness_failure(d, error):
-    """(kind, text) when a failed run looks like the harness could not serve it (quota, licence, model)."""
+def json_events(text):
+    """The JSON objects among the lines of a harness's output; other lines (and a partly written last one) skipped."""
+    out = []
+    for l in text.splitlines():
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def opencode_error(e):
+    """Messages from an OpenCode error event, including the detail nested by the AI SDK."""
+    err = e.get("error") if e.get("type") == "error" and isinstance(e.get("error"), dict) else {}
+    data = err.get("data") if isinstance(err.get("data"), dict) else {}
+    return "\n".join(msg for msg in (err.get("message"), data.get("message")) if isinstance(msg, str))
+
+
+def turn_log(d, limit=20000):
+    """The tail of run.log from the current turn's `===== turn` header (start_job writes one per turn)."""
+    text = read(d / "run.log")
+    return text[text.rfind("\n===== turn ") + 1:][-limit:]
+
+
+def connect_reason(text):
+    """A fixed reason when text says that a model server cannot be reached (CONNECT_RE), or None. Never the line
+    itself: an adapter's error can carry its endpoint URL with credentials, and the reason reaches down-marks, the
+    server log, fallbacks and job results. Only the matched word (one of CONNECT_RE's) is kept, as a code."""
+    m = CONNECT_RE.search(text)
+    return f"local model server unreachable ({m.group(0).lower()})" if m else None
+
+
+def did_work(e):
+    """Whether an opencode event shows the model at work: a text, tool or step-finish event."""
+    part = e.get("part") if isinstance(e.get("part"), dict) else {}
+    return e.get("type") in ("text", "tool", "tool_use", "step_finish", "step-finish") \
+        or part.get("type") in ("text", "tool", "step-finish")
+
+
+def local_connection_reason(d, events, error=None):
+    return connect_reason("\n".join([error or "", turn_log(d), *map(opencode_error, events)]))
+
+
+def local_unreachable(d, error=None):
+    """(worked, reason) of a run on the local provider, from the complete events of its whole stdout.log (an event
+    can be longer than any tail): worked once it printed a did_work event; reason (connect_reason) when its error
+    events, the harness's error or this turn's run.log say that the model server cannot be reached. Only a run that
+    never worked failed at startup: after that its worktree may hold its edits, so it is not retried fresh."""
+    events = json_events(read(d / "stdout.log"))
+    return any(map(did_work, events)), local_connection_reason(d, events, error)
+
+
+def harness_failure(d, error, job=None):
+    """(kind, text) when a failed run looks like the harness could not serve it (quota, licence, model). A local
+    model server that cannot be reached is a model error, read from the harness's own errors only (its error
+    events, error text and this turn's run.log), never from what the model wrote."""
     res = read(d / "result.md")
     if res.strip() and not res.lstrip().startswith("SERVER:") and "STATUS:" in res:
         return None  # the agent itself answered: not a harness failure
+    if job and is_local(provider_of(job)):
+        worked, why = local_unreachable(d, error)
+        if why:  # after real work: a failed run (no down-mark, no fresh retry), `agent reply` continues it
+            return None if worked else ("model", why)
     # claude prints a rate_limit_event on every run, also when it is allowed: telemetry, not an error
     out = "\n".join(l for l in read(d / "stdout.log")[-20000:].splitlines() if '"rate_limit_event"' not in l)[-4000:]
     text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], out]))

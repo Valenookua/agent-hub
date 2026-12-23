@@ -190,10 +190,11 @@ def _safe(line):
 
 
 def quota_view():
-    """Stored quota with windows whose reset time has passed shown as reset (used 0)."""
+    """Stored quota with windows whose reset time has passed shown as reset (used 0). Keys `opencode@<provider>`
+    (one provider of a multi-provider harness, see routing.mark_keys) pass through as stored."""
     q, t = load_quota(), dt.datetime.now().astimezone()
     out = {}
-    for h in QUOTA_HARNESSES:
+    for h in (*QUOTA_HARNESSES, *sorted(k for k in q if "@" in k)):
         e = q.get(h)
         if not e:
             continue

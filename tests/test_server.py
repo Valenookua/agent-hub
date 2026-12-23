@@ -1185,6 +1185,192 @@ class ServerTest(unittest.TestCase):
         self.h.wait(e2)
         self.assertEqual(self.h.job(e2)["harness"], "claude-code")
 
+    # ------------------------------------------------------------ machine-local routing.local.json
+
+    def test_routing_output_is_unchanged_without_a_local_file(self):
+        """models.md holds `agent routing --markdown` byte for byte (install.sh writes it); the plain table keeps the
+        base format, written out here independently of the code that prints it; a local file only adds its header."""
+        import re
+
+        from helpers import HUB_SRC
+        block = re.search(r"<!-- routing:begin -->\n(.*?)<!-- routing:end -->",
+                          (HUB_SRC / "config" / "models.md").read_text(), re.S).group(1)
+        r = json.loads((HUB_SRC / "config" / "routing.json").read_text())
+        plain = "".join(f"{role + '.' + slot:<20} " + "  →  ".join(
+            f"{c['harness']}/{c['model']}" + (f"/{c['effort']}" if c.get("effort") else "") for c in cs) + "\n"
+            for role, slots in r["roles"].items() for slot, cs in slots.items())
+        out = self.h.agent("routing")
+        self.assertEqual((out.stdout, out.stderr), (plain, ""))
+        self.assertEqual(self.h.agent("routing", "--markdown").stdout, block)
+        local = self.h.hub / "routing.local.json"
+        local.write_text(json.dumps(r))  # an exact copy: the header line, no warnings
+        self.assertEqual(self.h.agent("routing").stdout,
+                         f"Routing: {local} (machine-local; replaces {self.h.hub / 'config' / 'routing.json'})\n{plain}")
+        r["roles"]["explorer"]["main"].reverse()
+        local.write_text(json.dumps(r))
+        self.assertEqual(self.h.agent("routing", "--markdown").stdout, block)  # models.md never shows the local file
+
+    def test_a_local_routing_is_followed_within_the_server_rules(self):
+        """routing.local.json replaces routing.json; work-repository bans and quota still apply to its candidates."""
+        work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
+        self.h.register(work)
+        local = self.h.hub / "routing.local.json"
+        r = json.loads((self.h.hub / "config" / "routing.json").read_text())
+        luna, sonnet = {"harness": "codex", "model": "gpt-6-luna"}, {"harness": "claude-code", "model": "claude-sonnet-5-5"}
+        r["roles"]["explorer"]["main"] = [luna, sonnet]
+        del r["roles"]["tracker"], r["constraints"]["reviewer.third"]
+        local.write_text(json.dumps(r))
+        shown = self.h.agent("routing").stdout
+        self.assertTrue(shown.startswith(f"Routing: {local} (machine-local;"), shown)
+        self.assertIn("  warning: no role tracker: routed tracker jobs cannot start\n", shown)
+        self.assertIn("  warning: no constraints entry reviewer.third\n", shown)
+        self.assertIn("explorer.main        codex/gpt-6-luna  →  claude-code/claude-sonnet-5-5\n", shown)
+        self.h.start()
+        e1 = self.h.route("explorer")  # the default lists Sonnet first
+        self.h.wait(e1)
+        self.assertEqual((self.h.job(e1)["harness"], self.h.status(e1)), ("codex", "done"))
+        r["roles"]["explorer"]["main"] = [sonnet, luna]
+        local.write_text(json.dumps(r))
+        e2 = self.h.route("explorer", repo=work)  # claude-code first in the local file, but never in a work repository
+        self.h.wait(e2)
+        self.assertEqual((self.h.job(e2)["harness"], self.h.status(e2), self.h.calls("claude")), ("codex", "done", []))
+        run = self.h.hub / "state" / "run"
+        (run / "quota.json").write_text(json.dumps({"claude-code": {"as_of": "2026-12-19T10:00:00", "source": "test",
+            "windows": {"5h": {"used": 95.0, "resets": "2099-01-01T00:00:00+00:00", "status": "allowed"}}}}))
+        e3 = self.h.route("explorer")  # personal repository, but Claude's quota is nearly used up
+        self.h.wait(e3)
+        self.assertEqual((self.h.job(e3)["harness"], self.h.calls("claude")), ("codex", []))
+        (run / "quota.json").unlink()
+        e4 = self.h.route("explorer")
+        self.h.wait(e4)
+        self.assertEqual(self.h.job(e4)["harness"], "claude-code")
+
+    def test_a_broken_local_routing_never_stops_the_server(self):
+        local = self.h.hub / "routing.local.json"
+        default_table = self.h.agent("routing").stdout
+        overflow = json.dumps({"roles": {"explorer": {"main": []}}, "quota_min_remaining_pct": 10**400})
+        for broken, why in (("{", "Expecting property name"),
+                            (json.dumps({"roles": {"explorer": {"main": [{"harness": "codex"}]}}}),
+                             "roles.explorer.main[0]: model must be a non-empty string"),
+                            (overflow, "quota_min_remaining_pct must be a number from 0 to 100")):
+            local.write_text(broken)
+            out = self.h.agent("routing", check=False)
+            self.assertEqual((out.returncode, out.stdout), (1, default_table))
+            self.assertIn(f"routing: {local} is not usable: {why}", out.stderr)
+        local.write_text(overflow)
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        self.assertEqual((self.h.job(e1)["harness"], self.h.status(e1)), ("claude-code", "done"))  # the default
+        log = lambda: (self.h.hub / "state" / "run" / "server.log").read_text()
+        self.assertEqual(log().count(f"routing: {local} is not usable"), 1)
+        r = json.loads((self.h.hub / "config" / "routing.json").read_text())
+        r["roles"]["explorer"]["main"] = [{"harness": "agy", "model": "gemini-4-hydrogen-high"}]
+        local.write_text(json.dumps(r))  # fixed: followed from the next job on, no restart
+        e2 = self.h.route("explorer")
+        self.h.wait(e2)
+        self.assertEqual((self.h.job(e2)["harness"], self.h.status(e2)), ("agy", "done"))
+        self.assertIn(f"routing: using {local}", log())
+
+    def test_two_providers_of_one_harness_are_marked_down_and_quota_checked_apart(self):
+        local = self.h.hub / "routing.local.json"
+        order = lambda *ps: local.write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "provider": p, "model": "mai-code-2", "effort": "high"} for p in ps]}}}))
+        runs = lambda p: sum(c["argv"][c["argv"].index("-m") + 1] == f"{p}/mai-code-2#high" for c in self.h.calls("opencode"))
+        order("p1", "p2")
+        self.h.harness_down("provider-p1")
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["provider"], runs("p1"), runs("p2")), ("done", "p2", 1, 1))
+        self.assertIn("opencode/p1/mai-code-2/high → quota", self.h.result(e1))
+        shown = self.h.agent("routing").stdout
+        self.assertRegex(shown, r"explorer\.main +opencode/p1/mai-code-2/high \[down: quota until \d\d:\d\d\]  →  "
+                                r"opencode/p2/mai-code-2/high\n")
+        self.assertRegex(shown.split("Down now:")[1], r"^\n  opencode@p1 +quota ")
+        e2 = self.h.route("explorer")  # p1 is down, p2 is not: no p1 call
+        self.h.wait(e2)
+        self.assertEqual((self.h.job(e2)["provider"], runs("p1"), runs("p2")), ("p2", 1, 2))
+        self.assertIn("cleared 1", self.h.agent("routing", "clear", "opencode@p1").stdout)
+        self.h.harness_down("provider-p1", down=False)
+        quota = self.h.hub / "state" / "run" / "quota.json"
+        for low, other in (("p1", "p2"), ("p2", "p1")):  # the provider out of quota first, both ways round
+            order(low, other)
+            quota.write_text(json.dumps({f"opencode@{low}": {"as_of": "2026-12-23T10:00:00", "source": "test", "windows": {
+                "5h": {"used": 100.0, "resets": "2099-01-01T00:00:00+00:00", "status": "rejected"}}}}))
+            before = runs(low), runs(other)
+            e = self.h.route("explorer")
+            self.h.wait(e)
+            self.assertEqual((self.h.status(e), self.h.job(e)["provider"], runs(low), runs(other)),
+                             ("done", other, before[0], before[1] + 1))
+
+    def test_a_bare_opencode_pick_keeps_its_default_provider_after_the_default_changes(self):
+        (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "model": "mai-code-2"}]}}}))
+        self.h.start()
+        e1 = self.h.route("explorer")
+        self.h.wait(e1)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["provider"]), ("done", "github-copilot"))
+        self.h.stop()
+        lj = self.h.hub / "local.json"
+        lj.write_text(json.dumps({**json.loads(lj.read_text()), "opencode": {"default_provider": "p2"}}))
+        self.h.start()
+        self.h.agent("reply", e1, "again")
+        self.h.wait(e1)
+        self.assertEqual(self.h.status(e1), "done")
+        self.assertEqual([c["argv"][c["argv"].index("-m") + 1] for c in self.h.calls("opencode")],
+                         ["github-copilot/mai-code-2"] * 2)
+        self.assertEqual([r["provider"] for r in self.h.job(e1)["runs"]], ["github-copilot"] * 2)
+
+    def test_an_unreachable_local_model_server_falls_back_at_once(self):
+        (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "provider": "local", "model": "qwen3-coder:30b"}, {"harness": "codex", "model": "gpt-6-luna"}]}}}))
+        self.h.harness_down("provider-local")  # the fake reports ECONNREFUSED, then keeps running for 30 s
+        self.h.start()
+        t0 = time.time()
+        e1 = self.h.route("explorer")
+        self.assertEqual(self.h.wait(e1, timeout=15).returncode, 0)
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["harness"]), ("done", "codex"))
+        why = "local model server unreachable (cannot connect)"  # fixed: never the error's text
+        self.assertIn(f"opencode/local/qwen3-coder:30b → model: {why}", self.h.result(e1))
+        early = (self.h.job_dir(e1) / "history" / "fallback1-result.md").read_text()
+        self.assertIn(f"SERVER: stopped early: {why}", early)
+        down = self.h.hub / "state" / "run" / "harness_down.json"
+        marks = json.loads(down.read_text())
+        self.assertEqual((marks["opencode@local/qwen3-coder:30b"]["kind"], marks["opencode@local/qwen3-coder:30b"]["reason"]),
+                         ("model", why))
+        shown = self.h.agent("routing").stdout
+        self.assertRegex(shown.split("Down now:")[1], r"\n  opencode@local/qwen3-coder:30b +model ")
+        self.assertIn("| opencode — local | 1 |", self.h.agent("usage", e1).stdout)
+        for where, text in (("marks", down.read_text()), ("routing", shown), ("server log", self.server_log()),
+                            ("result", self.h.result(e1)), ("stopped run", early), ("wait", self.h.wait(e1).stdout),
+                            ("job", (self.h.job_dir(e1) / "job.json").read_text())):
+            self.assertNotIn("SENTINEL", text, where)
+
+    def test_a_local_run_that_lost_its_server_after_work_is_not_retried_fresh(self):
+        (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "provider": "local", "model": "qwen3-coder:30b"}, {"harness": "codex", "model": "gpt-6-luna"}]}}}))
+        self.h.start()
+        e1 = self.h.route("explorer", "LOSTCONN")  # a tool call, then the connection error, then exit 1
+        self.h.wait(e1)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["harness"], self.h.job(e1)["route"].get("fallbacks") or []),
+                         ("failed", "opencode", []))
+        self.assertEqual(self.h.calls("codex"), [])
+        self.assertFalse((self.h.hub / "state" / "run" / "harness_down.json").exists())
+
+    def test_a_slow_local_model_run_is_never_stopped_early(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        (self.h.hub / "routing.local.json").write_text(json.dumps({"roles": {"explorer": {"main": [
+            {"harness": "opencode", "provider": "local", "model": "qwen3-coder:30b"}]}}}))
+        self.h.start()
+        e1 = self.h.route("explorer", "LATESESSION")  # prints nothing for 3 s, then answers
+        self.h.wait(e1)
+        self.assertEqual((self.h.status(e1), self.h.job(e1)["provider"]), ("done", "local"))
+        self.assertEqual([c["argv"][c["argv"].index("-m") + 1] for c in self.h.calls("opencode")], ["local/qwen3-coder:30b"])
+        self.assertFalse((self.h.hub / "state" / "run" / "harness_down.json").exists())
+        self.assertEqual((self.h.job_dir(e1) / "cost").read_text(), "0.0000")  # the fake reports $0.0012
+
     def test_researcher_pair(self):
         work = self.h.make_repo("w", remote="git@github.com:example-labs/w.git")
         self.h.register(work)

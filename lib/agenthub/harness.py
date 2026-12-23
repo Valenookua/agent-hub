@@ -63,6 +63,8 @@ def harness_cmd(job, prompt, workdir, d, session=None):
     if h == "opencode":
         prov = OPENCODE.get("default_provider")
         m = model if "/" in model or not prov else f"{prov}/{model}"  # provider/model, or a bare id + default provider
+        if job.get("provider"):  # the candidate's own provider; its model id as written (OpenRouter's x-ai/grok-4.7)
+            m = f"{job['provider']}/{model}"
         if effort and "#" not in m:
             m += f"#{effort}"
         cmd = ["opencode", "run", "-m", m, "--agent", "build" if writes else "plan", "--format", "json"]
@@ -99,6 +101,31 @@ def opencode_message(event, part):
 
 def opencode_answer(texts, session):
     return next((key for key in reversed(texts) if key[0] in (None, session)), (None, None))
+
+
+def opencode_own(e, part):
+    return part.get("modelID") or e.get("modelID"), part.get("providerID") or e.get("providerID")
+
+
+def opencode_models(events):
+    """Model and provider metadata by OpenCode message, assembled from the events that carry it."""
+    named = {}
+    for e in events:
+        p = e.get("part") or {}
+        key, (mid, provider) = opencode_message(e, p), opencode_own(e, p)
+        if key[1] and (mid or provider):
+            old_model, old_provider = named.get(key, (None, None))
+            named[key] = mid or old_model, provider or (old_provider if old_model in (None, mid) else None)
+    return named
+
+
+def opencode_step(e, part, named):
+    """(model, provider) one opencode event counts to: its own, else its message's (that provider only for that
+    message's model); None for what nothing names (the route's)."""
+    mid, provider = opencode_own(e, part)
+    message_model, message_provider = named.get(opencode_message(e, part), (None, None))
+    mid = mid or message_model
+    return mid, provider or (message_provider if message_model in (None, mid) else None)
 
 
 def collect_result(r):
@@ -150,11 +177,9 @@ def collect_result(r):
     elif job["harness"] == "opencode":
         texts, cost = {}, 0.0
         session = job.get("session")  # a resumed turn runs in the session passed to --session; a new run names it
-        for l in raw.splitlines():
-            try:
-                e = json.loads(l)
-            except ValueError:
-                continue
+        events = json_events(raw)
+        named, route = opencode_models(events), provider_of(job)
+        for e in events:
             part = e.get("part") or {}
             key = opencode_message(e, part)
             session = session or key[0]
@@ -163,7 +188,10 @@ def collect_result(r):
                 error = f"opencode error: {err.get('message') or err.get('type') or 'unknown'}"
             if e.get("type") == "text":
                 texts.setdefault(key, []).append(part.get("text", ""))
-            cost += part.get("cost") or 0
+            if not is_local(opencode_step(e, part, named)[1] or route):  # the local provider costs nothing
+                cost += part.get("cost") or 0
+        if error and is_local(route) and (why := local_connection_reason(d, events, error)):
+            error = f"opencode error: {why}"  # never the raw text: it can carry an endpoint's credentials
         last = texts.get(opencode_answer(texts, session), [])
         (d / "result.md").write_text("\n".join(last).strip() + "\n")
         if error and not "".join(last).strip():

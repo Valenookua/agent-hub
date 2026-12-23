@@ -260,7 +260,23 @@ def pipeline_problems(project, root):
     return out
 
 
-def reap(r, forced=None):
+def local_startup_failure(r):
+    """("model", reason) when a run on the local provider reports, before its model answered anything, that the model
+    server cannot be reached: an explicit error event in stdout.log or this turn's run.log, so the server stops it
+    at once instead of at its timeout. Off for every other provider and, for good, once the run printed a text,
+    tool or step-finish event (slow or busy work is never stopped; the same check as at exit, local_unreachable).
+    Nothing is probed: a run that retries without printing an error still ends only at its timeout."""
+    if r.get("answered") or not is_local(provider_of(r["job"])):
+        return None
+    try:
+        worked, why = local_unreachable(r["d"])
+    except UnicodeDecodeError:  # an in-flight write can end partway through a character
+        return None
+    r["answered"] = worked
+    return ("model", why) if why and not worked else None
+
+
+def reap(r, forced=None, failure=None):
     for f in r["files"]:
         f.close()
     d, job = r["d"], r["job"]
@@ -280,11 +296,17 @@ def reap(r, forced=None):
     rc = r["p"].returncode
     if r.get("adopted"):  # not our child: exit code unknown, judge by the result
         rc = 0 if res.strip() and not error else 1
-    if not forced and (error or rc != 0):
-        hf = harness_failure(d, error)
+    if failure or (not forced and (error or rc != 0)):
+        if failure and local_unreachable(d)[0]:  # work may arrive between the startup check and the stop
+            hf = None
+        else:
+            hf = failure or harness_failure(d, error, job)
         if hf:
             kind, why = hf
-            mark_down(job["harness"] if kind != "model" else f"{job['harness']}/{job['model']}", kind, why)
+            if failure:  # stopped by the server (local_startup_failure), not by the harness
+                append(d / "result.md", f"\n\nSERVER: stopped early: {why}\n")
+            pk, mk = mark_keys(job)  # opencode: per provider
+            mark_down(mk if kind == "model" else pk, kind, why)
             if job.get("route") and not job["route"].get("forced") and job.get("turn", 1) <= 1 \
                     and fallback(d, job, kind, why):
                 return
@@ -326,6 +348,7 @@ def fallback(d, job, kind, why):
             (d / f).rename(hist / f"fallback{len(tried)}-{f}")
     job.update(harness="auto", model=f"{job['role']}.{route.get('slot', 'main')}", effort=None, session=None,
                turn=0, started=None, finished=None, pid=None, pid_start=None)
+    job.pop("provider", None)
     route.pop("bound", None)
     route.pop("by_preference", None)
     route.pop("preference_note", None)
@@ -601,6 +624,8 @@ def schedule(running, rr, drain=False):
                         continue  # its harness is busy: wait for it
                     # in memory only: start_job saves it; a job held by the limits below is routed again next pass
                     job.update(harness=c["harness"], model=c["model"], effort=c.get("effort"))
+                    job.pop("provider", None)
+                    job.update({"provider": p} if (p := bound_provider(c)) else {})  # replies keep it too
                     job["route"]["bound"] = ckey(c)
                 elif job.get("route"):
                     # a routed job queued with its route bound restarts on it (a reply, a recovery in its session or
@@ -666,6 +691,8 @@ def serve():
                 reap(r)
             elif (r["d"] / "cancel").exists():
                 kill(r); reap(r, "cancelled")
+            elif hf := local_startup_failure(r):
+                kill(r); reap(r, failure=hf)
             elif time.time() - r["t0"] > (job_timeout(cfg_r, r["job"]) if (cfg_r := load_project(r["job"]["project"]))
                                           else r["limit"]):
                 # the project's current timeout: `agent project set --timeout` applies to running jobs too
@@ -678,6 +705,7 @@ def serve():
             agy_next[0] = time.time() + AGY_REFRESH
             import threading
             threading.Thread(target=refresh_agy, daemon=True).start()
+        note_routing_change()  # routing.local.json is read on every routing decision: log when that changes
         if DRAIN.exists():
             if not running:
                 log("drained: no running jobs")

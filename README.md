@@ -29,7 +29,7 @@ lib/agenthub/               server code, modules in dependency order (each impor
   projects.py               projects, work repositories and forbidden harnesses, git identity and signing
   quota.py                  subscription quota: 5-hour and 7-day windows of claude-code, codex, agy (agent quota)
   pipeline.py               pipelines from blocks (spec, explore, design, research, implement, conform, review, fix, verify) and presets
-  routing.py                routing.json: candidates, harnesses that are down, failure classification
+  routing.py                routing.json or routing.local.json: candidates, harnesses that are down, failure classification
   jobs.py                   job files, summaries, per-turn data, log lines when a job ends
   prompts.py                role prompts
   harness.py                harness command lines, work directories, collecting results
@@ -46,6 +46,7 @@ local.example.json          template for ~/agent-hub/local.json
   config/                   built by install.sh: .md rendered with local values, .json symlinked to the repository
     projects/<name>.json    registered projects and their settings (only here)
   local.json                private: work repositories and harnesses forbidden there, the OpenCode provider
+  routing.local.json        optional, private: this machine's routing; replaces config/routing.json as a whole
   bin -> <repo>/bin         so ~/agent-hub/bin/agent keeps working
   state/                    ← written by the server
     jobs/<project>/<id>/    job queue
@@ -89,6 +90,19 @@ Work-only skills (`tracker`) are not installed for Claude Code when `local.json`
 - `claude_config_dir` — optional: Claude Code's config folder when it is not `~/.claude` (the login service does not inherit `CLAUDE_CONFIG_DIR` from your shell).
 - Tags and `tag_policies` — projects carry tags (`agent project set <name> --tags a,b | --add-tag t | --remove-tag t`, `agent project list --tag t`); `"tag_policies": {"<tag>": {"forbidden_harnesses": [...]}}` bans harnesses per tag, the bans of all a project's tags add up, work repositories always keep the tag `work`, and `work.forbidden_harnesses` is still read as `tag_policies.work`. Fail closed: while `local.json` is missing or unusable (unreadable, or a policy it cannot understand), jobs are blocked with the reason (`agent reply` starts them once it is fixed), `delegate`, `reply`, `project add` and tag changes are refused, and every other command runs with a warning; a server that started without it blocks every start until `agent server reload`.
 - `opencode` — OpenCode can use any provider. `default_provider` supplies the provider for bare model IDs from `routing.json` (`gemini-4-neon` → `github-copilot/gemini-4-neon`). IDs containing `/` are used as written. With `metered: true`, routing prefers subscription harnesses and usage reports show OpenCode costs as billed. Accounting reads JSON events from stdout. If a step names a model, accounting uses that model and its provider when given. It uses the provider passed via `-m` when the step gives no provider (a model ID is never split at `/`: OpenRouter's `x-ai/grok-4.7` is one model, not provider `x-ai`), and the full route when the step omits the model ID. A switch within a run is visible only when the events report it. Current OpenCode versions print no model in these events (checked 2026-12-23), so in practice each run counts to its route; OpenCode's session storage and exports are never read.
+- Provider per candidate — a routing candidate on `opencode` may name its own `"provider"` (`{"harness": "opencode", "provider": "openrouter", "model": "x-ai/grok-4.7"}` runs `-m openrouter/x-ai/grok-4.7`); without it the rules above apply. Down-marks and quota are kept per provider (see `models.md`, "How the server picks").
+- Local models — models served on this machine (Ollama, LM Studio, llama-server) are used through an OpenCode provider with the id `local`, which you configure in OpenCode yourself. They have no role by default: add them as candidates in `routing.local.json` where you want them. The `local` provider is never billed (usage shows it as `local`, at $0), is not counted as metered, and a local run whose server cannot be reached is stopped as soon as OpenCode reports the connection error, marked down as a model error and routed to the next candidate.
+
+## Machine-local routing: `~/agent-hub/routing.local.json`
+
+Optional. When it exists and is valid it **replaces** `config/routing.json` as a whole (same format, no merge; `projects` overrides come only from it), so each machine can order harnesses and models for its own subscriptions and GPUs while the shared file stays generic. Start from a copy of the default and edit it:
+
+```bash
+cp ~/agent-hub/config/routing.json ~/agent-hub/routing.local.json && $EDITOR ~/agent-hub/routing.local.json
+agent routing        # names the active file and warns about roles, slots, constraints and settings it lacks
+```
+
+The server reads it on every routing decision (no restart). A file that cannot be used (bad JSON, unknown keys, wrong types or numbers out of range) is ignored: the server keeps using `config/routing.json` and logs the problem once, and `agent routing` prints it and exits 1. Server rules outside the routing file apply unchanged: work-repository and tag bans, pipeline review rules, quota and harness limits. `agent routing --markdown` (the table in `models.md`) always shows the shared file.
 
 The guide and skills for agents contain placeholders (`{{WORK_REPOS}}`, `{{WORK_FORBIDDEN}}`, `{{OPENCODE}}`, `{{REPO}}`); install.sh fills them from `local.json` and the repository path, so private names never get into git.
 
