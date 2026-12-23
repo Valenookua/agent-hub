@@ -1248,14 +1248,16 @@ class ServerTest(unittest.TestCase):
     def test_a_broken_local_routing_never_stops_the_server(self):
         local = self.h.hub / "routing.local.json"
         default_table = self.h.agent("routing").stdout
+        overflow = json.dumps({"roles": {"explorer": {"main": []}}, "quota_min_remaining_pct": 10**400})
         for broken, why in (("{", "Expecting property name"),
                             (json.dumps({"roles": {"explorer": {"main": [{"harness": "codex"}]}}}),
-                             "roles.explorer.main[0]: model must be a non-empty string")):
+                             "roles.explorer.main[0]: model must be a non-empty string"),
+                            (overflow, "quota_min_remaining_pct must be a number from 0 to 100")):
             local.write_text(broken)
             out = self.h.agent("routing", check=False)
             self.assertEqual((out.returncode, out.stdout), (1, default_table))
             self.assertIn(f"routing: {local} is not usable: {why}", out.stderr)
-        local.write_text("{")
+        local.write_text(overflow)
         self.h.start()
         e1 = self.h.route("explorer")
         self.h.wait(e1)

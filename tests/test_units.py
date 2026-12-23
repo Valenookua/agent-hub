@@ -1065,16 +1065,20 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
                                                  {"roles": {"explorer": {"main": [{"harness": "codex"}]}}}],
             "unknown harness": [one({"harness": "cursor"}), one({"harness": ["codex"]})],
             "effort must be a string or null": [one({"effort": 3})],
+            "contains a NUL or invalid Unicode": [one({"model": "m\x00"}), one({"effort": "\ud800"}),
+                                                   one({"harness": "opencode", "provider": "p\x00"})],
             "codex has one provider": [one({"provider": "local"})],
             "must be a provider id": [one({"harness": "opencode", "provider": p}) for p in ("a/b", "", ["local"], "a b", 1)],
-            "constraints must be an object": [one(constraints=[1])],
+            "constraints must be an object": [one(constraints=[1]), one(constraints=[])],
             "constraints.reviewer.main must be an object": [one(constraints={"reviewer.main": "implementer.main"})],
             "other_family_than must be": [one(constraints={"reviewer.main": {"other_family_than": [1]}})],
-            "projects must be an object": [one(projects=[1])],
+            "projects must be an object": [one(projects=[1]), one(projects=False)],
             "projects.p must be an object of roles": [one(projects={"p": ["explorer"]})],
-            "down_minutes must map": [one(down_minutes=v) for v in ([5], {"model": True}, {"model": nan}, {"model": 0},
-                                                                    {"model": 525601}, {"model": "60"}, {"model": inf})],
-            "quota_min_remaining_pct must be": [one(quota_min_remaining_pct=v) for v in (True, -1, 101, None, nan, "10")],
+            "down_minutes must map": [one(down_minutes=v) for v in (
+                [5], "", {"model": True}, {"model": nan}, {"model": 0}, {"model": 525601}, {"model": "60"},
+                {"model": inf}, {"model": 10**400})],
+            "quota_min_remaining_pct must be": [one(quota_min_remaining_pct=v) for v in (
+                True, -1, 101, None, nan, "10", 10**400)],
             "when_busy must be": [one(when_busy="x"), one(when_busy=["wait"])],
         }
         for why, cases in bad.items():
@@ -1101,6 +1105,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
             self.assertEqual((routing.candidates("tracker", "main"), routing.slots_of("tracker")), ([], []))  # no merge
             self.assertEqual(routing.candidates("tracker", "main", rules=shared), shared["roles"]["tracker"]["main"])
             for broken in ("{", "[]", "NaN", json.dumps({"roles": {"explorer": {"main": [{"harness": "codex"}]}}}),
+                           json.dumps({"roles": {"explorer": {"\ud800": []}}}),
                            '{"roles": {"explorer": {"main": []}}, "down_minutes": {"model": NaN}}', "[" * 100000):
                 with self.subTest(broken=broken[:60]):
                     self._local_routing(broken)

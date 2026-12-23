@@ -1,7 +1,6 @@
 """config/routing.json (or the machine-local routing.local.json): candidates per role and slot, harnesses marked
 down, failure classification."""
 import json
-import math
 import re
 import time
 
@@ -107,7 +106,7 @@ def default_routing():
 
 def _number(v, low, high, above=False):
     """A JSON number, not a boolean, NaN or infinite, in [low, high] (low itself excluded when above)."""
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) \
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
         and (v > low if above else v >= low) and v <= high
 
 
@@ -121,6 +120,9 @@ def candidate_problem(c):
         return "model must be a non-empty string"
     if c.get("effort") is not None and not isinstance(c["effort"], str):
         return "effort must be a string or null"
+    for key in ("model", "effort", "provider"):
+        if isinstance(c.get(key), str) and re.search(r"[\x00\ud800-\udfff]", c[key]):
+            return f"{key} contains a NUL or invalid Unicode"
     if "provider" in c and h not in MULTI_PROVIDER:
         return f"{h} has one provider: \"provider\" is for {', '.join(sorted(MULTI_PROVIDER))}"
     if "provider" in c and not (isinstance(provider, str) and re.fullmatch(r"[^\s/@#]+", provider)):
@@ -138,7 +140,7 @@ def routing_problem(r):
         return f"unknown key {', '.join(unknown)} (known: {', '.join(sorted(ROUTING_KEYS))}; comments start with _)"
     if not isinstance(r.get("roles"), dict) or not r["roles"]:
         return "roles must be a non-empty object: {\"<role>\": {\"<slot>\": [candidates]}}"
-    if not isinstance(r.get("projects") or {}, dict):
+    if r.get("projects") is not None and not isinstance(r["projects"], dict):
         return "projects must be an object: {\"<project>\": {\"<role>\": {\"<slot>\": [candidates]}}}"
     lists = [(f"roles.{role}", role, slots) for role, slots in r["roles"].items()]
     for name, over in (r.get("projects") or {}).items():
@@ -157,7 +159,7 @@ def routing_problem(r):
                 why = candidate_problem(c)
                 if why:
                     return f"{where}.{slot}[{i}]: {why}"
-    if not isinstance(r.get("constraints") or {}, dict):
+    if r.get("constraints") is not None and not isinstance(r["constraints"], dict):
         return "constraints must be an object: {\"<role>.<slot>\": {\"other_family_than\": …}}"
     for k, rule in (r.get("constraints") or {}).items():
         if not isinstance(rule, dict):
@@ -166,8 +168,9 @@ def routing_problem(r):
             v = rule.get(x, [])
             if not isinstance(v, str) and not (isinstance(v, list) and all(isinstance(y, str) for y in v)):
                 return f"constraints.{k}.{x} must be a \"<role>.<slot>\" or a list of them"
-    minutes = r.get("down_minutes") or {}
-    if not isinstance(minutes, dict) or not all(_number(v, 0, 525600, above=True) for v in minutes.values()):
+    minutes = r.get("down_minutes")
+    if minutes is not None and (not isinstance(minutes, dict)
+                                or not all(_number(v, 0, 525600, above=True) for v in minutes.values())):
         return "down_minutes must map kinds (quota, auth, model) to minutes, 0 < minutes <= 525600"
     if "quota_min_remaining_pct" in r and not _number(r["quota_min_remaining_pct"], 0, 100):
         return "quota_min_remaining_pct must be a number from 0 to 100"
@@ -181,6 +184,8 @@ def local_routing():
     Never raises and never logs: the server logs changes (note_routing_change), `agent routing` shows them."""
     try:
         r = json.loads(ROUTING_LOCAL_FILE.read_text())
+        # Escaped lone surrogates can pass JSON decoding but cannot be written to logs or CLI output.
+        json.dumps(r, ensure_ascii=False).encode()
     except FileNotFoundError:
         return None, None
     except (OSError, ValueError, RecursionError) as e:
