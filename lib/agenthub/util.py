@@ -4,7 +4,7 @@ import hashlib
 import os
 import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import *  # noqa: F401,F403
 
@@ -45,6 +45,16 @@ def git(path, *args):
 def git_root(path):
     r = git(path, "rev-parse", "--show-toplevel")
     return Path(r.stdout.strip()).resolve() if r.returncode == 0 else None
+
+
+def line_kind(path):
+    """How a changed file counts against a size budget: tests, docs or code."""
+    p = PurePosixPath(path.lower())
+    dirs = set(p.parts[:-1])
+    if dirs & {"test", "tests", "__tests__", "spec", "specs"} or p.name.startswith("test_") \
+            or re.search(r"[._](test|spec)\.\w+$", p.name):
+        return "tests"
+    return "docs" if p.suffix in (".md", ".rst", ".adoc") or dirs & {"doc", "docs"} else "code"
 
 
 def inside(path, parent):

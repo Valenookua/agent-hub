@@ -3764,7 +3764,9 @@ class Reports(unittest.TestCase):
                     self._docs(cfg, rec, src)
                 self.assertIn(field, str(cm.exception))
         ids = [f"E{i}" for i in range(120)]  # at the limits: 120 blocks, positions, columns and ids per column
-        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [e1(id=i) for i in ids], "layout": {
+        ns = [{"path": "calc.py", "why": "x"}]  # the changed file, listed rather than shown
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [e1(id=i, **({"not_shown": ns} if i == "E7" else {}))
+                                                              for i in ids], "layout": {
             i: {"x": 0, "y": 0} for i in ids}, "arrange": {"columns": [ids] + [[i] for i in ids[1:]]}})["en"]["blocks"]), 120)
 
     def test_code_excerpts_come_only_from_regular_text_files_at_the_recorded_head(self):
@@ -3792,15 +3794,18 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, {"blocks": [block]})
                 self.assertIn(field, str(cm.exception))
-        self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 21)]})  # 20 × 200 = 4000 lines
+        rest = {"id": "E1", "kind": "explain", "text": {"en": "a", "uk": "б"}, "not_shown": [  # no code block can show
+            {"path": p, "why": "x"} for p in ("bin.dat", "calc.py", "latin.txt", "link", "mod")]}
+        self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 21)] + [rest]})  # 20 × 200 lines
         with self.assertRaises(report.Refused) as cm:
-            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 22)]})
+            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 22)] + [rest]})
         self.assertIn("blocks[20]: past the budget of 60 code blocks and 4000 code lines", str(cm.exception))
-        self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 61)]})  # 60 code blocks
+        self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 61)] + [rest]})  # 60 code blocks
         with self.assertRaises(report.Refused) as cm:
-            self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 62)]})
+            self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 62)] + [rest]})
         self.assertIn("blocks[60]: past the budget", str(cm.exception))
-        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs)]})["en"]["blocks"][0]["segments"]), 8)
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs), rest]})["en"]["blocks"][0][
+            "segments"]), 8)
         self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
         g("checkout", "-q", "--orphan", "other"); g("commit", "-qm", "unrelated")
         other = g("rev-parse", "HEAD")
@@ -3896,7 +3901,9 @@ class Reports(unittest.TestCase):
                 self.assertIn(word, text)
 
         def names(cfg, word):  # True if cfg's report may name `word`
-            src = self._src({"id": "T1", "kind": "text", "content": {"en": f"about {word}", "uk": f"про {word}"}})
+            src = self._src({"id": "T1", "kind": "text", "content": {"en": f"about {word}", "uk": f"про {word}"}},
+                            *[{"id": "E2", "kind": "explain", "text": {"en": "a", "uk": "б"},  # pv1 also changed it
+                               "not_shown": [{"path": "names.py", "why": "x"}]}] * (cfg is work))
             try:
                 return bool(self._docs(cfg, recs[cfg["name"]], src, []))
             except report.Refused as e:
@@ -4043,7 +4050,10 @@ class Reports(unittest.TestCase):
         g("add", "binary.dat"); g("commit", "-qm", "add binary fixture")
         rec["head"] = g("rev-parse", "HEAD")
         f3["text"] = "`binary.dat:1` exists at head but no code block can show it"  # as for an absent file:
-        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+        listed = lambda *ps: {"id": "E2", "kind": "explain", "text": {"en": "a", "uk": "б"},
+                              "not_shown": [{"path": p, "why": "x"} for p in ps]}
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"]),
+                                       listed("binary.dat")),
                    [f1, f2, f3])  # a displayed code or text block, else the card could never pass
         with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 in its text"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["E1"])),
@@ -4052,8 +4062,8 @@ class Reports(unittest.TestCase):
         g("add", "__init__.py"); g("commit", "-qm", "empty file")
         rec["head"] = g("rev-parse", "HEAD")
         f3["text"] = "`__init__.py:1` was emptied by the fix"  # an empty file has no line to show: the same fallback
-        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
-                   [f1, f2, f3])
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"]),
+                                       listed("binary.dat", "__init__.py")), [f1, f2, f3])
 
     def test_a_long_branch_folds_duplicates_and_groups_minor_findings(self):
         cfg, rec, g = self._inputs("lb1")
@@ -4072,10 +4082,15 @@ class Reports(unittest.TestCase):
                           [[r2(23), r2(34)], [r2(24), r2(35)], *([r2(n)] for n in (*range(25, 31), 41, 42, 43))]))
         card = lambda i, ids: {"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0],
                                "refs": ["C1"], "text": {"en": "why", "uk": "чому"}}
-        src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)))
+        extra = {"id": "E2", "kind": "explain", "text": {"en": "Not shown", "uk": "Не показано"},
+                 "not_shown": [{"path": "extra.py", "why": {"en": "a constant", "uk": "стала"}}]}
+        src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)), extra)
         docs = self._docs(cfg, rec, src(cards), fs)
         en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
-        self.assertEqual(len(en), 74)  # more than the old 60
+        self.assertEqual(len(en), 75)  # more than the old 60
+        self.assertEqual((en[-1]["html"], uk[-1]["html"]), ("<p>Not shown</p><ul><li><code>extra.py</code> a constant"
+                                                            "</li></ul>", "<p>Не показано</p><ul><li><code>extra.py"
+                                                            "</code> стала</li></ul>"))
         k0, kf = en[2], en[2 + cards.index(fixed)]
         self.assertEqual((k0["author"], k0["badge"], k0["label"]), ("a1", "major · fixed", "F1 · major +6"))
         self.assertEqual(docs["en"]["authors"]["a1"], {"name": "reviewer · codex/m"})
@@ -4096,7 +4111,7 @@ class Reports(unittest.TestCase):
         self.assertIn(f"<p>також: <b>{r2(31)}</b>", uk[2 + cards.index(fixed)]["html"])
         self.assertEqual(en[3]["label"], "F2 · blocker +1")
         self.assertEqual(set(re.findall(r"</?(\w+)", "".join(b.get("html", "") for b in en + uk))),
-                         {"p", "b", "i", "code"})  # code: the reporter's own `x` markup
+                         {"p", "b", "i", "code", "ul", "li"})  # code: the reporter's own `x` markup; the not_shown list
         move = lambda k, to: [[*c, k] if c is to else [x for x in c if x != k] for c in cards]  # to None: off every card
         loose = [r2(n) for n in range(36, 41)]
         cases = [([[cards[0][-1], *cards[0][:-1]], *cards[1:]], "blocks[2].finding: a card with several findings starts"),
@@ -4166,6 +4181,102 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, src(*blocks), fs)
                 self.assertIn(field, str(cm.exception))
+
+    def test_changed_files_are_exact_and_fail_closed(self):
+        """base..head with exact paths (a tab or newline in a name, no renames), null counts for binary files and the
+        shared test classification; failing git or a malformed or non-UTF-8 record gives None."""
+        cfg, rec, g = self._inputs("cf1")
+        repo = Path(cfg["repo"])
+        for name, data in (("bin.dat", b"\x00\x01"), ("a\tb.py", b"x = 1\n"), ("new\nline.py", b"y = 2\nz = 3\n"),
+                           ("src/a.py", b"a\n"), ("srcx/a.py", b"b\n"), ("tests/test_a.py", b"t\n")):
+            (repo / name).parent.mkdir(exist_ok=True)
+            (repo / name).write_bytes(data)
+        g("add", "."); g("commit", "-qm", "files")
+        rec["head"] = g("rev-parse", "HEAD")
+        files = report.changed_files(repo, rec["base"], rec["head"])
+        self.assertEqual(files, [{"path": p, "added": a, "removed": r, "test": t} for p, a, r, t in (
+            ("a\tb.py", 1, 0, False), ("bin.dat", None, None, False), ("calc.py", 1, 1, False),
+            ("new\nline.py", 2, 0, False), ("src/a.py", 1, 0, False), ("srcx/a.py", 1, 0, False),
+            ("tests/test_a.py", 1, 0, True))])
+        self.assertIsNone(report.changed_files(repo, "0" * 40, rec["head"]))  # git fails
+        for out in (b"1\t1\tcalc.py", b"x\t1\tcalc.py\0", b"1\t1\t\0", b"1\t1\t\xff.py\0", None):
+            with self.subTest(out=out), patch.object(report, "_git", lambda *a, out=out, **kw: out):
+                self.assertIsNone(report.changed_files(repo, rec["base"], rec["head"]))
+        listed = lambda *ps: {"id": "E2", "kind": "explain", "text": {"en": "a", "uk": "б"},
+                              "not_shown": [{"path": p, "why": "x"} for p in ps]}
+        self._docs(cfg, rec, self._src(listed("a\tb.py", "bin.dat", "new\nline.py", "src/", "srcx/")))
+        with self.assertRaises(report.Refused) as cm:  # src/ covers src/a.py, not srcx/a.py
+            self._docs(cfg, rec, self._src(listed("a\tb.py", "bin.dat", "new\nline.py", "src/")))
+        self.assertIn("blocks: changed files neither shown in a code block nor listed in not_shown: 1 (facts.json "
+                      "files[5])", str(cm.exception))
+        with patch.object(report, "changed_files", lambda *a: None), self.assertRaisesRegex(
+                report.Refused, "blocks: cannot list the branch's changed files"):
+            self._docs(cfg, rec, self._src(listed("src/")))
+
+    def test_every_changed_non_test_file_is_shown_or_listed(self):
+        """Deleted files and the old path of a rename are listed too; docs and conftest-like files count, test files
+        are exempt; a file created and removed again within the branch needs no entry; entries must name changed
+        files, one block lists them, and refusals give facts.json positions, never paths."""
+        repo, _, _, g = self._repo("cv1")
+        cfg = self._project("cv1", repo)
+        g("checkout", "-q", "main")
+        for name in ("gone.py", "old.py", "docs/x.md"):
+            (repo / name).parent.mkdir(exist_ok=True)
+            (repo / name).write_text(f"# {name}\n")
+        g("add", "."); g("commit", "-qm", "more files")
+        base = g("rev-parse", "HEAD")
+        g("checkout", "-qb", "feat/gone")
+        g("rm", "-q", "gone.py")
+        g("commit", "-qm", "delete")
+        gone = {"branch": "feat/gone", "base": base, "head": g("rev-parse", "HEAD")}
+        g("checkout", "-qb", "feat/cov")
+        g("mv", "old.py", "new.py")
+        (repo / "docs" / "x.md").write_text("# docs/x.md\nmore\n")
+        for name in ("tests/test_x.py", "pkg/x_test.go", "web/x.spec.ts", "conftest.py", "tmp.py"):
+            (repo / name).parent.mkdir(exist_ok=True)
+            (repo / name).write_text("x\n")
+        g("add", "."); g("commit", "-qm", "rename and tests")
+        g("rm", "-q", "tmp.py"); g("commit", "-qm", "drop tmp")  # created and removed between base and head
+        rec = {"branch": "feat/cov", "base": base, "head": g("rev-parse", "HEAD")}
+        self.assertEqual([(f["path"], f["test"]) for f in report.changed_files(repo, base, rec["head"])], [
+            ("conftest.py", False), ("docs/x.md", False), ("gone.py", False), ("new.py", False), ("old.py", False),
+            ("pkg/x_test.go", True), ("tests/test_x.py", True), ("web/x.spec.ts", True)])
+        e1 = {"id": "E1", "kind": "explain", "text": {"en": "a", "uk": "б"}}
+        new = {"id": "C1", "kind": "code", "path": "new.py", "lines": [[1, 1]]}
+        listed = lambda *ps, i=2: {"id": f"E{i}", "kind": "explain", "text": {"en": "a", "uk": "б"},
+                                   "not_shown": [{"path": p, "why": {"en": "why", "uk": "чому"}} for p in ps]}
+        everything = ("conftest.py", "docs/x.md", "gone.py", "old.py")
+        self._docs(cfg, rec, {"blocks": [e1, new, listed(*everything)]})
+        self._docs(cfg, rec, {"blocks": [e1, new, listed("conftest.py", "docs/", "gone.py", "old.py")]})
+        self._docs(cfg, gone, {"blocks": [e1, listed("gone.py")]})  # a branch that only deletes
+        refused = [({"blocks": [e1]}, "blocks: changed files neither shown in a code block nor listed in not_shown: 1 "
+                    "(facts.json files[0])", gone),
+                   ({"blocks": [e1, listed(*everything)]}, "not_shown: 1 (facts.json files[3])", rec),  # new.py
+                   ({"blocks": [e1, new, listed(*everything[:3])]}, "not_shown: 1 (facts.json files[4])", rec),
+                   ({"blocks": [e1, new, listed("conftest.py", "docs/x.md", "old.py")]}, "(facts.json files[2])", rec),
+                   ({"blocks": [e1, new, listed("conftest.py", "gone.py", "old.py")]}, "(facts.json files[1])", rec),
+                   ({"blocks": [e1, new, listed(*everything[1:])]}, "(facts.json files[0])", rec),
+                   ({"blocks": [e1]}, "not_shown: 5 (facts.json files[0], files[1], files[2], files[3], files[4])",
+                    rec),
+                   ({"blocks": [e1, listed()]}, "blocks[1].not_shown: 1 to 300 entries", rec),
+                   ({"blocks": [e1, listed(*["gone.py"] * 301)]}, "blocks[1].not_shown: 1 to 300 entries", rec),
+                   ({"blocks": [e1, {**listed("gone.py"), "not_shown": "gone.py"}]}, "blocks[1].not_shown: 1 to", rec),
+                   ({"blocks": [e1, {**listed(), "not_shown": [{"path": "gone.py"}]}]}, "not_shown[0].why", rec),
+                   ({"blocks": [e1, {**listed(), "not_shown": [{"path": "", "why": "x"}]}]}, "not_shown[0].path", rec),
+                   ({"blocks": [e1, {**listed(), "not_shown": [{"path": "a", "why": "x", "x": 1}]}]},
+                    "blocks[1].not_shown[0]: unexpected field", rec),
+                   ({"blocks": [e1, {**listed(), "not_shown": [{"path": "a", "why": "x" * 301}]}]},
+                    "blocks[1].not_shown[0].why: must be a text of 1 to 300", rec),
+                   ({"blocks": [e1, listed("gone.py"), listed("old.py", i=3)]}, "one block at most lists not_shown",
+                    rec),
+                   *(({"blocks": [e1, new, listed(*everything, p)]}, "blocks[2].not_shown[4].path: matches no changed "
+                      "file", rec) for p in ("doc/", "tmp.py", "/", "docs/x.md/", "new.py ", "NEW.PY"))]
+        for src, field, r in refused:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, r, src)
+                self.assertIn(field, str(cm.exception))
+                self.assertNotRegex(str(cm.exception), r"gone\.py|old\.py|docs/|tmp\.py")
 
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
         cfg, rec, g = self._inputs("in6")
@@ -4361,6 +4472,13 @@ class Reports(unittest.TestCase):
         (config.JOBS / "ar1" / imp / "result.md").write_text("Summary: x\n- [C1] major wrong sign\nSTATUS: done\n")
         (config.JOBS / "ar1" / orch / "outcomes.jsonl").write_text(json.dumps(  # a lone surrogate in a ledger field
             {"ref": f"{imp}#C1", "outcome": "duplicate", "same_as": "\ud800"}) + "\n")
+        for name, value, why in (("check_revs", "base is not an ancestor of head", "base is not an ancestor"),
+                                 ("changed_files", None, "cannot list the changed files")):  # checked before any file
+            with self.subTest(gate=name), patch.object(cli, name, lambda *x, v=value: v), \
+                    self.assertRaisesRegex(SystemExit, f"cannot report: {why}"):
+                cli.cmd_report(a)
+            self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
+                              sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)
         rid = out.getvalue().strip()
@@ -4368,6 +4486,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(req, {**rec, "created": req["created"]})
         facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
         self.assertEqual((facts["branch"], facts["head"]), ("feat/sum", rec["head"]))  # the branch's jobs only
+        self.assertEqual(facts["files"], [{"path": "calc.py", "added": 1, "removed": 1, "test": False}])
         self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
         self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):

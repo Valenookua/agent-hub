@@ -419,12 +419,16 @@ def cmd_report(a):
         if other := head_owner(p, branch, head):
             return print(f"already published for {head[:12]}: {report_url(p, other)}"
                          if os.path.lexists(REPORTS / p / other) else other)
+        why = check_revs(repo, base, head)  # the commits are read safely before the diff is listed (fail closed)
+        files = None if why else changed_files(repo, base, head)
+        if files is None:
+            sys.exit(f"cannot report: {why or 'cannot list the changed files of the branch'}")
         rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
         rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
         pairs = branch_jobs(p, rec)
         tasks = report_tasks(p, pairs, a.target if root else None)
         d.mkdir(parents=True)
-        (d / "facts.json").write_text(json.dumps({**rec, "findings": [
+        (d / "facts.json").write_text(json.dumps({**rec, "files": files, "findings": [
             {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
                                                                   "commits", "commits_exact")}} for f in task_findings(p, pairs)],
             "tasks": sorted(set(tasks).union(f for _, j in pairs for f in project_job_tasks(p, j))),
@@ -436,7 +440,7 @@ def cmd_report(a):
             "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch,
             "inputs": [str(d / "facts.json"), *tasks],
             "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); read facts.json first: it lists the "
-                    "task files and results.",
+                    "changed files (files), the findings, the task files and results.",
             "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
         write_atomic(d / "status", "queued")
         print(rid)
