@@ -221,7 +221,7 @@ def cmd_delegate(a):
     inputs = [str(Path(p).expanduser().resolve()) for p in a.inputs]
     if a.role == "orchestrator" and not any(project_task_file(cfg["name"], i) for i in inputs):
         found = list(dict.fromkeys(f for t in task_refs(a.task) if (f := project_task_file(cfg["name"], t))))
-        inputs += found  # the task file named in --task: the orchestrator then shows in its task
+        inputs = found + inputs  # the task file named in --task, first: the orchestrator then shows in its task
         if not found:
             print(f"warning: no task file of {cfg['name']} in --inputs or named in --task (tasks/<name>.md); "
                   "the orchestrator will not show in a task", file=sys.stderr)

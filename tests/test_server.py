@@ -1985,8 +1985,13 @@ class ServerTest(unittest.TestCase):
         calc = str(self.h.repo / "calc.py")  # an unrelated explicit input does not stop the inference
         r = orch("Deliver `tasks/2026-12-24-x.md`.", "--inputs", calc, "--prefer", "claude")
         o = r.stdout.strip()
-        self.assertEqual(self.h.job(o)["inputs"], [calc, str(tdir / "2026-12-24-x.md")])
+        self.assertEqual(self.h.job(o)["inputs"], [str(tdir / "2026-12-24-x.md"), calc])
         self.assertNotIn("no task file", r.stderr)
+        (tdir / "dir.md").mkdir()
+        for bad in ("missing.md", "dir.md"):  # an invalid entry in the tasks folder: the named task comes first
+            with self.subTest(bad=bad):
+                r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", str(tdir / bad))
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md"), str(tdir / bad)])
         self.assertIn(f"Families: prefer anthropic — orchestrator {o}", (tdir / "2026-12-24-x.md").read_text())
         r = orch("Deliver tasks/2026-12-24-z.md", "--inputs", str(tdir / "2026-12-24-x.md"))  # given: kept as given
         self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md")])
