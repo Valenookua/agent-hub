@@ -1,5 +1,7 @@
 """Readable live view of harness output (agent tail, web UI Live tab)."""
+import contextlib
 import json
+import os
 import re
 import time
 
@@ -12,6 +14,77 @@ from .routing import *  # noqa: F401,F403
 from .stats import *  # noqa: F401,F403
 from .usage import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
+
+# Match assignments from the keyword on. Quoted values scan once to the matching delimiter, across lines (a decoded
+# or assembled message can hold a multi-line value), else to the end of the line. Raw log lines are redacted apart.
+_KEY = r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)"
+SECRET_KEY = re.compile(rf"[\w-]*?{_KEY}", re.I)  # fullmatch on dict keys in scrub()
+_QUOTED_BODY = (r"(?:(?:\\[\s\S]|(?!(?P=quote))[^\\])*+(?P<close>(?P=quote))"
+                r"|(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*+\\?)")
+_QUOTED_VALUE = rf"(?P<quote>[\"']){_QUOTED_BODY}"
+_AUTH = r"authorization[\"']?[ \t]*[:=][ \t]*+"
+_AUTH_VALUE = r"""(?:\\[^\r\n]|"(?:\\[\s\S]|[^"\\])*+"|'(?:\\[\s\S]|[^'\\])*+'|[^\r\n])++"""
+_URL_USER = r"[a-z][a-z0-9+.-]{0,30}://[^\s/@:'\"]++:"  # user and password: to their delimiter, whatever the length
+_URL_PASSWORD = r"[^\s/@'\"]++"
+_TOKEN_PREFIXES = (("sk-", r"[\w-]", 6), ("gh[pousr]_", "[A-Za-z0-9]", 6), ("github_pat_", r"\w", 20),
+                   ("glpat-", r"[\w-]", 20), ("xox[abprs]-", r"[\w-]", 10), ("AKIA", "[0-9A-Z]", 16), ("AIza", r"[\w-]", 30))
+_PREFIXED_TOKEN = "|".join(rf"{prefix}{chars}{{{length},}}" for prefix, chars, length in _TOKEN_PREFIXES)
+_SHORT_TOKEN = "|".join(rf"{prefix}{chars}{{0,{length - 1}}}" for prefix, chars, length in _TOKEN_PREFIXES)
+_PARTIAL_CREDENTIAL = re.compile(rf"\b(?:{_SHORT_TOKEN}|(?P<url>(?i:{_URL_USER})){_URL_PASSWORD})\ufffd?(?=[ \t]*\Z)")
+# Keep a completed host and port next to ordinary query, anchor or sentence punctuation.
+_HOST_PORT = re.compile(r"[a-z][a-z0-9+.-]*://(?:\[[0-9a-f:.]*\]|[^\s/@:'\"\[\]]+)"
+                        r"(?::[0-9]+)?(?:[?#]\S*|[.,;!)\]]*)", re.I)
+SECRETS = [
+    (re.compile(rf"(?i)\b({_URL_USER}){_URL_PASSWORD}@"), r"\1[redacted]@"),
+    # A shell argument quotes the whole header. An unquoted header can contain quoted parameters (e.g. Digest).
+    (re.compile(rf"(?i)(?<!\\)(?P<quote>[\"'])(authorization[ \t]*[:=][ \t]*+){_QUOTED_BODY}"),
+     r"\g<quote>\2[redacted]\g<close>"),
+    (re.compile(rf"(?i)\b({_AUTH})(?!\[redacted\](?:\\?[\"']|\r?$))(?:{_QUOTED_VALUE}|{_AUTH_VALUE})", re.M),
+     lambda m: m[1] + (m["quote"] or "") + "[redacted]" + (m["close"] or "")),
+    (re.compile(r"(?i)\b(bearer[ \t]+)([\w.~+/=-]+)"),
+     lambda m: m[0] if m[2].lower().rstrip(".") in ("authentication", "token", "tokens", "scheme", "credentials")
+     else m[1] + "[redacted]"),
+    (re.compile(rf"\b(?:{_PREFIXED_TOKEN})"), "[redacted]"),
+    (re.compile(rf"(?i)({_KEY}[\"']?[ \t]*[:=][ \t]*+)(?:{_QUOTED_VALUE}|(?!\[redacted\])[^\s\"',;&]+)"),
+     lambda m: m[1] + (m["quote"] or "") + "[redacted]" + (m["close"] or "")),
+]
+
+
+def redact(text):
+    """Mask credential-like values (tokens, API keys, Authorization/Bearer values, password=… pairs) in text."""
+    for rx, rep in SECRETS:
+        text = rx.sub(rep, text)
+    return text
+
+
+def held(text, end=None):
+    """Text with a trailing fragment that may be the start of a credential held back (a short `sk-…`-style key, or
+    what follows `scheme://user:`) wherever the text may have been cut: before each lone carriage return (a progress
+    line drawn over) and, with `end`, at its end ("open": output that may still grow, "final": finished output).
+    Only finished output keeps a completed host and port; a redraw keeps nothing after `scheme://user:`, digits
+    too (no port check). Only the last line before each cut is searched."""
+    parts = text.split("\r")
+    cuts = [(i, False) for i in range(len(parts) - 1) if not parts[i + 1].startswith("\n")]  # CRLF ends a line
+    if end:
+        cuts.append((len(parts) - 1, end == "final"))
+    for i, finished in cuts:
+        head, nl, seg = parts[i].rpartition("\n")
+        parts[i] = head + nl + _PARTIAL_CREDENTIAL.sub(
+            lambda m, finished=finished: m[0] if finished and m["url"] and _HOST_PORT.fullmatch(m[0]) else m["url"] or "",
+            seg)
+    return "\r".join(parts)
+
+
+def scrub(x, key=""):
+    """A harness event with every string redacted; a string under a credential-named key is masked whole.
+    agy text deltas stay raw: they are redacted once assembled, so a secret split over deltas is masked whole."""
+    if isinstance(x, dict):
+        return {k: v if k == "text_delta" else scrub(v, str(k)) for k, v in x.items()}
+    if isinstance(x, list):
+        return [scrub(v, key) for v in x]
+    if isinstance(x, str):
+        return "[redacted]" if key and x and SECRET_KEY.fullmatch(key) else held(redact(x))
+    return x
 
 
 def readable_agy(e, state):
@@ -31,8 +104,8 @@ def readable_agy(e, state):
         if u.get("text_delta"):
             state.setdefault("text", {}).setdefault(idx, []).append(u["text_delta"])
         if st == "DONE":
-            text = "".join(state.get("text", {}).pop(idx, []))
-            return [("msg", text.strip())] if text.strip() else []
+            text = held("".join(state.get("text", {}).pop(idx, []))).strip()
+            return [("msg", text)] if text else []
         return []
     if kind != "tool":
         return []
@@ -159,64 +232,147 @@ def readable(e, state=None):
 
 def readable_lines(raw, state=None):
     """Parse complete lines of a harness stdout; plain-text lines pass through. `state` carries text deltas
-    across calls when the output is read in chunks."""
+    across calls when the output is read in chunks. Credential-like text is masked before anything is cut."""
     state = {} if state is None else state
     out = []
-    for l in raw.splitlines():
+    for l in raw.split("\n"):
+        l = l.removesuffix("\r")
         try:
             e = json.JSONDecoder(strict=False).decode(l)
         except ValueError:
             if l.strip():
-                out.append(("out", l[:2000]))
+                out.append(("out", held(redact(l))[:2000]))
             continue
-        out.extend(readable(e, state))
-    return out
+        out.extend(readable(scrub(e), state))
+    return [(k, held(redact(t))) for k, t in out]
+
+
+def _whole(text):
+    """Whether text is one complete JSON record."""
+    try:
+        json.JSONDecoder(strict=False).decode(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _agy_message(line):
+    """The agy agent_response event of a log line, else None."""
+    if '"agent_response"' in line:
+        with contextlib.suppress(ValueError):
+            e = json.JSONDecoder(strict=False).decode(line)
+            step = e.get("step_update") if isinstance(e, dict) and e.get("event") == "step_update" else None
+            if isinstance(step, dict) and step.get("step_type") == "agent_response":
+                return e
+    return None
+
+
+def prime(raw, state):
+    """Earlier output before a display boundary, read only for agy message pieces: a message that began before the
+    boundary is assembled and masked whole when it ends after it. Nothing of it is shown (no replay)."""
+    for l in raw.split("\n"):
+        if (e := _agy_message(l)) is not None:
+            readable_agy(e, state)
+    return state
+
+
+def edge_lines(line, began, state):
+    """The record that holds a display boundary, once its line is whole (`began`: its part before the boundary).
+    An agy message piece in it is read once: a message it completes is shown, assembled and masked whole. A record
+    already whole before the boundary, and any other record, is earlier output (prime)."""
+    if _whole(began) or _agy_message(line) is None:
+        prime(line, state)
+        return []
+    return readable_lines(line, state)
+
+
+_EVENT_START = re.compile(r'\s*\{\s*"')  # every harness event is a JSON object with string keys
+
+
+def tail_line(line, final):
+    """The last line of output, without its newline: a decodable JSON record, or plain text (bracketed log lines
+    too). A harness event still being written or cut (an undecodable `{"…`) is held back, and so is a trailing
+    fragment that may be the start of a credential (held): at its end while the output may still grow, and before
+    a carriage return (a progress line being redrawn)."""
+    if _whole(line):
+        return line
+    if _EVENT_START.match(line):
+        return ""
+    return held(redact(line), "final" if final else "open")
 
 
 def activity(d, job):
-    """Readable lines from the harness stdout, for the Activity tab."""
+    """Readable lines from the harness stdout, for the Activity tab: its last 400 KB, from the first whole line."""
     mark = {"cmd": "", "out": "  ", "msg": "» ", "think": "~ ", "edit": "✎ ", "tool": "· ", "err": "! ", "info": "# "}
+    final = read(d / "status").strip() in FINAL  # read first: the final status follows the harness's last output
+    try:
+        text = (d / "stdout.log").read_bytes().decode("utf-8", "replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    body = text.rstrip("\r")  # line ends as in text mode, but carriage returns at the end belong to the last line
+    raw = held(body).replace("\r\n", "\n").replace("\r", "\n") + text[len(body):]  # held: what a lone CR redraws
     lines = []
-    for k, text in readable_lines(read(d / "stdout.log")[-400000:]):
+    cut = max(0, len(raw) - 400000)
+    start = raw.rfind("\n", 0, cut) + 1  # the record that holds the window's first byte
+    state, edge = prime(raw[:start], {}), []
+    if start < cut:  # the window starts mid-line: that record is earlier output, but for an agy message it ends
+        end = raw.find("\n", cut) + 1 or len(raw)
+        edge, cut = edge_lines(raw[start:end], raw[start:cut], state), end
+    window, nl, last = raw[cut:].rpartition("\n")
+    if last:
+        window += nl + tail_line(last, final)
+    for k, text in edge + readable_lines(window, state):
         lines.extend(mark[k] + l for l in (text.splitlines() or [""])[:40])
     return lines[-500:]
 
 
 def follow(d, from_start=True, poll=0.5):
     """Yield (kind, text) from a job's stdout as it grows; ends when the job reaches a final status.
-    A new turn truncates stdout.log: then it restarts from the top."""
+    A new turn replaces stdout.log: then it restarts from the top. Not from_start (`agent tail --new`): what is
+    already written is earlier output, read only for the message context (prime); a record cut by the start counts
+    as earlier output too once its line completes, except for an agy message it ends (hold: its part before the
+    start, see edge_lines)."""
     f = d / "stdout.log"
-    pos = 0 if from_start else f.stat().st_size if f.exists() else 0
-    ino = f.stat().st_ino if f.exists() else None
-    buf, turn, state = b"", None, {}
+    buf, turn, state, hold, pos, ino = b"", None, {}, None, 0, None
+    prime_head = not from_start
     while True:
         job = json.loads(read(d / "job.json", "{}"))
         if job.get("turn") != turn:
             if turn is not None:
                 yield ("info", f"── turn {job.get('turn')} ──")
             turn = job.get("turn")
-        st_f = f.stat() if f.exists() else None
-        size = st_f.st_size if st_f else 0
-        if st_f and st_f.st_ino != ino:  # each turn writes a new stdout.log: read it from the top
-            ino, pos, buf, state = st_f.st_ino, 0, b"", {}
-        elif size < pos:
-            pos, buf, state = 0, b"", {}
-        if size > pos:
+        st = read(d / "status").strip()  # final status is written after the harness's last output
+        chunk = b""
+        try:
             with open(f, "rb") as fh:
+                snap = os.fstat(fh.fileno())  # use the inode and offset of this open file, even during rotation
+                if snap.st_ino != ino or snap.st_size < pos:
+                    ino, pos, buf, state, hold = snap.st_ino, 0, b"", {}, None
                 fh.seek(pos)
-                chunk = fh.read(size - pos)
-            pos = size
+                chunk = fh.read(snap.st_size - pos)
+        except FileNotFoundError:  # the server unlinks stdout before creating the next turn's log
+            ino, pos, buf, state, hold = None, 0, b"", {}, None
+        pos += len(chunk)
+        if prime_head:
+            done, _, buf = chunk.rpartition(b"\n")
+            prime(done.decode("utf-8", "replace"), state)
+            hold, prime_head = buf.decode("utf-8", "replace") if buf else None, False
+        elif chunk:
             buf += chunk
+            if hold is not None and b"\n" in buf:
+                cut, buf = buf.split(b"\n", 1)
+                yield from edge_lines(cut.decode("utf-8", "replace"), hold, state)
+                hold = None
             if b"\n" in buf:
                 done, buf = buf.rsplit(b"\n", 1)
                 yield from readable_lines(done.decode("utf-8", "replace"), state)
             continue
-        st = read(d / "status").strip()
-        if st in FINAL and not buf.strip():
+        if st in FINAL:
+            if hold is not None:  # the record cut by the start ends the output without a newline
+                yield from edge_lines(buf.decode("utf-8", "replace"), hold, state)
+            elif buf.strip():
+                yield from readable_lines(tail_line(buf.decode("utf-8", "replace"), True), state)
             yield ("end", st)
             return
-        if st in FINAL and buf.strip():
-            yield from readable_lines(buf.decode("utf-8", "replace"), state); buf = b""
-            continue
         yield ("tick", "")
         time.sleep(poll)

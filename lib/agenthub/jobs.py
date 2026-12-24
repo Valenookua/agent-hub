@@ -24,27 +24,42 @@ def find_job(job_id):
 NO_BRANCH = "(no branch)"  # a job with no branch recorded or found; the space makes it an impossible git ref
 
 
-def job_task_files(project, job):
-    """The task files a job names: its inputs in the project's tasks folder (agent usage's membership)."""
-    tasks_dir = LOGS / project / "tasks"
-    return list(dict.fromkeys(Path(i).name for i in job.get("inputs") or []
-                              if isinstance(i, str) and Path(i).parent == tasks_dir))
+def job_task_files(project, job, name=None):
+    """Names of the task files a job belongs to (agent usage's membership), in input order: for orchestrators and
+    reporters its inputs that pass project_task_file, for other roles (legacy) its inputs in the tasks folder and its
+    valid bare `tasks/<name>` inputs (a job.json edit survives turns). With name, only inputs of that file name are
+    looked at, so the other jobs of a task scan cost no file system call."""
+    tasks_dir, strict, out = LOGS / project / "tasks", job.get("role") in ("orchestrator", "reporter"), []
+    for i in job.get("inputs") if isinstance(job.get("inputs"), list) else []:
+        if not isinstance(i, str) or name is not None and Path(i).name != name:
+            continue
+        if not strict and Path(i).parent == tasks_dir:
+            out.append(Path(i).name)
+        elif (strict or i.startswith("tasks/")) and (f := project_task_file(project, i)):
+            out.append(Path(f).name)
+    return list(dict.fromkeys(out))
 
 
 def project_task_file(project, p):
     """str(LOGS/<project>/tasks/<name>) when p names a task file of this project, else None: `tasks/<name>`, or an
-    absolute or ~ path without `..` that really is <real tasks folder>/<name>; a regular file, not a symlink."""
+    absolute or ~ path without `..` that really is <real tasks folder>/<name>; a regular file, not a symlink. The
+    project's folder and its tasks folder must not lead elsewhere (a link below the logs root; a linked hub is fine)."""
     tasks = LOGS / project / "tasks"
     if not isinstance(p, str):
         return None
     try:  # job.json is editable: a NUL byte or an odd path is no task file, never an error
         if p.startswith("tasks/") and p.count("/") == 1:
-            name = p[6:]
+            name, source, real = p[6:], None, None
         elif p.startswith(("/", "~/")) and ".." not in Path(p).parts:
-            name = Path(p).name
-            if os.path.realpath(Path(p).expanduser()) != os.path.join(os.path.realpath(tasks), name):
-                return None
+            source = Path(p).expanduser()
+            name, real = source.name, os.path.realpath(source)
         else:
+            return None
+        base = os.path.realpath(tasks)
+        if base != os.path.join(os.path.realpath(LOGS), project, "tasks") or \
+                real not in (None, os.path.join(base, name)):
+            return None
+        if source is not None and source.is_symlink():
             return None
         ok = TASK_NAME.fullmatch(name) and stat.S_ISREG(os.lstat(tasks / name).st_mode)
     except (OSError, ValueError):
@@ -140,12 +155,27 @@ def job_summary(d, job=None):
             "parent": job.get("parent"), "branch": job.get("branch") or job.get("checkout_branch"), "track": job.get("track"), "pipeline": job.get("pipeline"), "slot": (job.get("route") or {}).get("slot"),
             "tokens": sum(sum(r.get(k) or 0 for k in ("input", "cached", "output")) for r in job.get("runs") or []), "task": (job.get("task") or "")[:300],
             "created": job.get("created"), "started": job.get("started"), "seconds": secs,
-            "cost": read(d / "cost").strip() or None, "first": first[:200],
+            "cost": shown_cost(d, job, status), "first": first[:200],
             "status_line": st_line[:300], "not_started": bool(job.get("not_started")),
             "families": families_text(job.get("families")) or None,
             "by_preference": bool((job.get("route") or {}).get("by_preference")),
             "preference_note": (job.get("route") or {}).get("preference_note"),
             "turns": job_turns(d, job, status)}
+
+
+def shown_cost(d, job, status):
+    """The cost the UI and `agent wait` show: the sum of the job's recorded runs, so a result collected twice (a
+    restart during a report build) or a continued job cannot count twice; a run counts once reap/finish_build
+    records it. Jobs from before runs kept their cost show the `cost` file once final; a first run in progress
+    shows nothing rather than a file that may be inflated. Accounting (`agent usage`, stats) is separate."""
+    runs = job.get("runs") or []
+    if runs and all("cost_usd" in r for r in runs):
+        total = sum(r["cost_usd"] or 0 for r in runs)
+        return f"{total:.4f}" if total else None
+    try:
+        return f"{float(read(d / 'cost')):.4f}" if status in FINAL and read(d / "cost").strip() else None
+    except ValueError:
+        return None
 
 
 def job_turns(d, job, status):
@@ -155,6 +185,7 @@ def job_turns(d, job, status):
     if n <= 1:
         return []
     hist, out = d / "history", []
+    modern = bool(job.get("runs")) and all("cost_usd" in r for r in job["runs"])
     stamp = lambda f: dt.datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds")
     for k in range(1, n + 1):
         req, res = hist / f"turn-{k}-request.md", hist / f"turn-{k}-result.md"
@@ -178,8 +209,12 @@ def job_turns(d, job, status):
             pass
         runs = [r for r in job.get("runs") or [] if r.get("turn") == k]  # none yet while the turn runs
         tokens = sum(sum(r.get(x) or 0 for x in ("input", "cached", "output")) for r in runs) if runs else None
+        if modern:
+            cost = f"{c:.4f}" if (c := sum(r["cost_usd"] or 0 for r in runs)) else None
+        else:  # older jobs: the whole job's cost once, on its last turn
+            cost = shown_cost(d, job, status) if last else None
         out.append({"n": k, "start": start, "end": end, "status": st, "seconds": secs, "tokens": tokens,
-                    "first": summary_line(text)[:200]})
+                    "cost": cost, "first": summary_line(text)[:200]})
     return out
 
 
@@ -276,7 +311,7 @@ def finish(d, job, status):
     problem = problem_line(res, status)
     model = slug(job.get("model") or "unknown")
     harness = job.get("harness", "unknown")
-    cost = read(d / "cost").strip()
+    cost = shown_cost(d, job, status)
     secs = None
     try:
         secs = int((stamp - dt.datetime.fromisoformat(job["started"])).total_seconds())

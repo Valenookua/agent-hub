@@ -43,7 +43,7 @@ The stage table below lists every stage in order; a pipeline runs only the stage
 | 4 | Implement | `implement` | implementer pair (main, then helper) | orchestrator; plan problems come back to stage 3 |
 | 4b | Conform | `design` (Plan conformance) | architect (read-only) | orchestrator: each `[P…]` removed or escalated (Scope guard) |
 | 5 | Review | `review` | reviewer pair (main + second) | — |
-| 6 | Fix | `implement` | implementer pair | blockers and majors only; then back to 5; max 2 rounds |
+| 6 | Fix | `implement` | implementer pair | blockers and majors only, one commit per fix round; then back to 5; max 2 rounds |
 | 7 | Report | — | orchestrator | project-owner accepts or rejects |
 
 ## Rules

@@ -1,7 +1,6 @@
 """Resource accounting: tokens and cost per harness run, time per role and model, totals per task."""
 import datetime as dt
 import json
-from pathlib import Path
 
 from .config import *  # noqa: F401,F403
 from .harness import *  # noqa: F401,F403
@@ -181,12 +180,12 @@ def task_jobs(project, root=None, task=None):
 
 
 def _members(project, jobs, root, task):
-    tasks_dir = LOGS / project / "tasks"
     if root:
         seeds = {root} & set(jobs)
+    elif task is None:
+        return []
     else:
-        seeds = {i for i, j in jobs.items()
-                 if any(Path(x).parent == tasks_dir and Path(x).name == task for x in j.get("inputs") or [])}
+        seeds = {i for i, j in jobs.items() if job_task_files(project, j, task)}
     keep, grew = set(seeds), True
     while grew:
         grew = False

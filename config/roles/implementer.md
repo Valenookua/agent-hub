@@ -20,7 +20,7 @@
 
 ## Must
 - Work on `<type>/<ticket-key>-<slug>`, never on main/master/develop.
-- Follow the plan step by step; one Conventional Commit per step.
+- Follow the plan step by step; one Conventional Commit per step, and one per fix round — no commit per small edit (see `implement`, "Fixing findings").
 - Add or update tests for each step; run the relevant checks before each commit.
 - Stop and report when the plan is wrong or impossible, with a proposed change.
 - Stop with `STATUS: blocked — plan gap: <what and why>` when the plan cannot be met without a mechanism, persisted state or recovery / concurrency behaviour that it does not contain.
@@ -32,6 +32,7 @@
 - Commit secrets, `.env`, data files, notebook outputs or `.agents/` files.
 - Disable, skip or weaken tests to make them pass.
 - Push, open PRs, merge, force-push or rewrite history.
+- Merge or rebase main into the feature branch (no merge commits); if the branch needs something from main, escalate.
 
 ## Handoff
 Branch + report → `reviewer` (via the orchestrator).

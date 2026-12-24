@@ -40,4 +40,5 @@ After implement, before review. Input: the approved plan (or the brief / spec th
 - [P1] `path:line` — <what is not in the plan> — remove
 - [P2] `path:line` — <what> — plan gap: <why the plan cannot be met without it>
 ```
+Changes that follow directly from an acceptance criterion (test fixtures, expected values) are in the plan; do not list them.
 If everything is in the plan, say `no unplanned code`.

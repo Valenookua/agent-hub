@@ -141,7 +141,7 @@ function gOpen(k){return COLL.has(k)}
 // chronological steps of an orchestrator: consecutive jobs of the same role form one step (pairs, parallel explorers)
 // a job continued with `agent reply` appears once per turn, where that turn ran (same id, _t = turn, _of = turns)
 function turnViews(k){if(!(k.turns&&k.turns.length>1))return [Object.assign({},k,{_t:k.turn||1,_of:1,_start:k.created||''})];
- return k.turns.map(t=>Object.assign({},k,{turn:t.n,status:t.status,seconds:t.seconds,tokens:t.tokens,first:t.first||k.first,_t:t.n,_of:k.turns.length,_start:t.start||k.created||''}))}
+ return k.turns.map(t=>Object.assign({},k,{turn:t.n,status:t.status,seconds:t.seconds,tokens:t.tokens,cost:t.cost,first:t.first||k.first,_t:t.n,_of:k.turns.length,_start:t.start||k.created||''}))}
 // branch filter: a whole job counts on one branch (ran_on: --branch, else the checkout at its first start; later
 // turns and fallbacks keep it); NOB: none recorded or found, shown as "unknown"; a job that never started is on none
 const NOB='(no branch)';
@@ -276,7 +276,7 @@ function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w
  const w=el('div','gwrap');w.append(svg);return w}
 function rootRows(L,roots,asc){for(const r of roots){L.append(jobRow(r,asc));if(!isColl('j:'+r.id)&&asc.some(x=>x.parent===r.id))L.append(stages(asc,r.id))}}
 function taskRow(t,jobsOfTask){const key='t:'+t.project+'/'+t.file,r=el('div','task'+(sel&&sel.task===t.file&&sel.project===t.project?' sel':''));
- const l1=el('div','l1');const tb=el('span','trk trk-'+(t.preset||(t.pipeline?'custom':'none')),t.pipeline?(t.preset||'custom')+(t.changed?' +':''):'pipeline?');tb.title='pipeline: '+(t.pipeline||'not chosen yet')+' — '+t.how+(t.changed?' (extended from: '+t.started_as+')':'');
+ const l1=el('div','l1');const tb=el('span','trk trk-'+(t.preset||(t.pipeline?'custom':'none')),t.pipeline?(t.preset||'custom')+(t.changed?' +':''):t.raw?(/^unknown block/.test(t.how)?'unknown block':'invalid pipeline'):'pipeline?');tb.title='pipeline: '+(t.pipeline||t.raw||'not chosen yet')+' — '+t.how+(t.changed?' (extended from: '+t.started_as+')':'');
  l1.append(caret(key,1),tb,el('span','ttl',t.title),el('span','sp'));
  const run=jobsOfTask.filter(x=>x.status==='running').length;
  l1.append(el('span','m',jobsOfTask.filter(x=>!x._neutral).length+' jobs'+(run?', '+run+' running':'')));if(t.status)l1.append(el('span','st task-'+t.status,t.status));
@@ -349,9 +349,10 @@ function attnBox(items){const b=el('div','attn'),open=!COLL.has('attn');const h=
 const BLOCK_ROLE={spec:'analyst',explore:'explorer',design:'architect',research:'researcher',implement:'implementer',review:'reviewer'};
 function pipeState(list,rootFinal){if(!list.length)return rootFinal?'skipped':'pending';
  if(list.some(x=>['running','queued'].includes(x.status)))return 'running';return list.some(x=>x.status==='done')?'done':'failed'}
-function pipeOf(root){if(root.pipeline)return root.pipeline;const t=(data.tasks||[]).find(t=>t.project===root.project&&t.file===root.task_file);return t?t.pipeline:null}
+function taskOf(root){return (data.tasks||[]).find(t=>t.project===root.project&&t.file===root.task_file)}
+function pipeOf(root){if(root.pipeline)return root.pipeline;const t=taskOf(root);return t?t.pipeline:null}
 function pipelineBar(pipe,root,jobs){const w=el('div','pipe');w.append(el('span','m','pipeline:'));
- if(!pipe){w.append(el('span','pb pending','not chosen yet'));return w}
+ if(!pipe){const t=taskOf(root);w.append(t&&t.raw?el('span','pb failed',t.raw+' — '+t.how):el('span','pb pending','not chosen yet'));return w}
  const steps=stepsOf(jobs.filter(j=>!j._neutral),root.id),rootFinal=FINAL.includes(root.status),used=new Set();
  pipe.split(/\s*>\s*/).forEach((b,i)=>{const [name,arg]=b.split(':');let list=[],label=b,st;
   if(name==='fix'){const ss=steps.filter(s=>/^(fix|re-review) /.test(s.label)),n=steps.filter(s=>/^fix /.test(s.label)).length;
@@ -517,7 +518,7 @@ function liveOpen(j,D){const key=j.project+'/'+j.id;const bar=el('div','termbar'
  stream.onmessage=ev=>{const m=JSON.parse(ev.data);put(m.k,m.t)};
  stream.addEventListener('end',ev=>{const m=JSON.parse(ev.data);put('end','── job '+m.t+' ──');st.textContent='finished: '+m.t;dot.className='dot off';if(es===stream)liveClose()});
  stream.onerror=()=>{st.textContent='disconnected';dot.className='dot off'}}
-async function loadDetail(force){if(force)lastDraw='';const request=++detailRequest;if(!sel)return;if(sel.overview){liveClose();return loadOverview(force,request)}
+async function loadDetail(force){if(force)lastDraw='';const request=++detailRequest;if(!sel)return;if(sel.overview){liveClose();if(!data)return;return loadOverview(force,request)}  // the first job list draws it
  if(sel.task){liveClose();return loadTask(request)}
  if(tab==='live'&&es&&esKey===sel.project+'/'+sel.id)return;  // keep the live stream; do not re-render
  liveClose();const r=await fetch('/api/job?project='+encodeURIComponent(sel.project)+'&id='+encodeURIComponent(sel.id));

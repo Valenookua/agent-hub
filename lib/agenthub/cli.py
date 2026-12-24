@@ -31,10 +31,12 @@ import json
 import os
 import plistlib
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -218,18 +220,28 @@ def cmd_delegate(a):
     if isinstance(inherited, dict):  # the task's setting reaches every child; a kind given here replaces it
         families = {**inherited, **families}
     job_id = f"{now():%Y%m%d-%H%M%S}-{a.role}-{secrets.token_hex(2)}"
-    paths = [Path(p).expanduser() for p in a.inputs]
+    project = cfg["name"]
+    paths = [Path(p).expanduser().absolute() for p in a.inputs]
     inputs = [str(p.resolve()) for p in paths]
+    note_inputs = [str(p) for p in paths]
     if a.role == "orchestrator":
-        # Check explicit paths before resolving symlinks or collapsing parent segments.
-        explicit_tasks = [project_task_file(cfg["name"], str(p.absolute())) for p in paths]
-        inputs = [task or path for task, path in zip(explicit_tasks, inputs, strict=True)]
+        # Check explicit paths before resolving symlinks or collapsing parent segments. `tasks/<name>` with no such
+        # file here is the project's task shorthand; a file that exists here stays the attachment it names.
+        explicit_tasks = [project_task_file(project, raw if raw.startswith("tasks/") and not os.path.lexists(p)
+                                            else str(p)) for raw, p in zip(a.inputs, paths, strict=True)]
+        for index, task in enumerate(explicit_tasks):
+            if task:
+                inputs[index] = task
+            elif project_task_file(project, inputs[index]):
+                # Keep the original attachment if resolving it would turn a rejected path into a task input.
+                inputs[index] = str(paths[index])
         if not any(explicit_tasks):
             found = list(dict.fromkeys(f for t in task_refs(a.task) if (f := project_task_file(cfg["name"], t))))
             inputs = found + inputs
             if not found:
                 print(f"warning: no task file of {cfg['name']} in --inputs or named in --task (tasks/<name>.md); "
                       "the orchestrator will not show in a task", file=sys.stderr)
+        note_inputs = inputs
     # --slot with a forced model: that slot's identity and routing rules, no fallback (route.forced)
     route = {"slot": slot, "forced": True} if a.harness and a.slot else \
         None if a.harness else {"slot": slot, "tried": [], "fallbacks": []}
@@ -248,9 +260,8 @@ def cmd_delegate(a):
     d.mkdir(parents=True)
     (d / "job.json").write_text(json.dumps(job, indent=2))
     (d / "status").write_text("queued")
-    tasks_dir = LOGS / cfg["name"] / "tasks"
-    if families and not parent:  # the task file records the task's setting next to its pipeline
-        for t in (Path(i) for i in job["inputs"] if Path(i).parent == tasks_dir):
+    if families and not parent:  # the task file records the task's setting next to its pipeline; checked files only
+        for t in map(Path, dict.fromkeys(project_job_tasks(project, {"inputs": note_inputs}))):
             try:
                 append(t, f"\n### Family preference\nFamilies: {families_text(families)} — {a.role} {job_id}, "
                           f"{now():%Y-%m-%d %H:%M}\n")
@@ -446,7 +457,7 @@ def cmd_cancel(a):
         sys.exit(f"no such job: {a.id}")
     with job_lock(d):  # the server re-checks the status under the same lock before it starts a job
         st = read(d / "status").strip()
-        if st in ("queued", "interrupted"):
+        if st in ("queued", "interrupted", "blocked"):  # blocked: no harness to stop (also held, never started)
             (d / "pending_reply.json").unlink(missing_ok=True)
             (d / "status").write_text("cancelled")
             print("cancelled")
@@ -458,15 +469,27 @@ def cmd_cancel(a):
 
 
 def cmd_resign(a):
-    """Re-sign every commit of a branch that is not pushed yet: rebase --force-rebase --gpg-sign onto its base."""
+    """Re-sign every commit of a branch that is not pushed yet: replay it linearly (merge commits dropped) with
+    --gpg-sign onto its base in a detached temporary worktree; the branch moves only when the files are identical."""
     cfg = load_project(a.project)
     if not cfg:
         sys.exit(f"no such project: {a.project}")
     repo = Path(cfg["repo"])
-    branch = a.branch or git(repo, "branch", "--show-current").stdout.strip()
+
+    def checked(*args, path=repo, empty_ok=False, missing_ok=False):
+        r = git(path, *args)
+        value = r.stdout.strip()
+        if missing_ok and r.returncode == 1 and not value:
+            return ""
+        if r.returncode != 0 or not (empty_ok or value):
+            sys.exit(f"refused: git {args[0]} failed ({r.stderr.strip()[:200]}); nothing changed")
+        return value
+
+    branch = a.branch or checked("branch", "--show-current", empty_ok=True)
     if not branch:
         sys.exit("no branch: pass --branch")
-    if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+    old = checked("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", missing_ok=True)
+    if not old:
         sys.exit(f"no local branch {branch}")
     busy = [c.name for c in (JOBS / cfg["name"]).glob("*") if (c / "job.json").exists()
             and read(c / "status").strip() in ("queued", "running", "interrupted")
@@ -475,51 +498,73 @@ def cmd_resign(a):
         sys.exit(f"jobs still work on {branch}: {' '.join(busy)}")
     onto = a.onto
     if not onto:
-        head = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+        head = checked("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", missing_ok=True)
         onto = head or next((b for b in ("origin/main", "origin/master", "main", "master")
-                             if git(repo, "rev-parse", "--verify", "--quiet", b).returncode == 0), None)
+                             if checked("rev-parse", "--verify", "--quiet", b, missing_ok=True)), None)
     if not onto:
         sys.exit("cannot find the base branch: pass --onto")
-    base = git(repo, "merge-base", onto, branch).stdout.strip()
-    commits = git(repo, "rev-list", "--reverse", f"{base}..{branch}").stdout.split()
+
+    base = checked("merge-base", onto, old)
+    commits = checked("rev-list", "--reverse", f"{base}..{old}", empty_ok=True).split()
     if not commits:
         sys.exit(f"{branch} has no commits on top of {onto}")
-    on_remote = git(repo, "branch", "-r", "--contains", commits[0]).stdout.strip()
-    if on_remote:
-        sys.exit(f"refused: commits of {branch} are already on a remote ({on_remote.split()[0]}); "
-                 "re-signing would need a force-push")
+
+    def unpublished():  # checked again right before the branch moves: a push can land while it waits or signs
+        r = git(repo, "rev-list", f"{base}..{old}", "--not", "--remotes")
+        if r.returncode != 0:
+            sys.exit(f"refused: could not check whether commits of {branch} are already on a remote; nothing changed")
+        if len(r.stdout.split()) != len(commits):
+            sys.exit(f"refused: commits of {branch} are already on a remote; re-signing would need a force-push")
+
+    unpublished()
+    merges = checked("rev-list", "--merges", f"{base}..{old}", empty_ok=True).split()
     wt = None
-    for block in git(repo, "worktree", "list", "--porcelain").stdout.split("\n\n"):
+    for block in checked("worktree", "list", "--porcelain").split("\n\n"):
         lines = dict(l.split(" ", 1) for l in block.splitlines() if " " in l)
         if lines.get("branch") == f"refs/heads/{branch}":
             wt = Path(lines["worktree"])
-    if wt and git(wt, "status", "--porcelain").stdout.strip():
+    if wt and checked("status", "--porcelain", path=wt, empty_ok=True):
         sys.exit(f"refused: {wt} has uncommitted changes")
     print(f"{len(commits)} commit(s) of {branch} on top of {onto} ({base[:8]}):")
-    print(git(repo, "log", "--format=  %h %G? %an  %s", f"{base}..{branch}").stdout.rstrip())
+    print(checked("log", "--format=  %h %G? %an  %s", f"{base}..{old}"))
     print("(%G?: N = unsigned, G = good signature)")
+    if merges:
+        print(f"{len(merges)} merge commit(s): linearized (no merge commits on feature branches)")
     if not a.yes:
-        if input(f"Re-sign them{' in ' + str(wt) if wt else ''}? [y/N] ").strip().lower() != "y":
+        if input("Re-sign them? [y/N] ").strip().lower() != "y":
             sys.exit("nothing changed")
-    merges = git(repo, "rev-list", "--merges", f"{base}..{branch}").stdout.strip()
-    rebase = ["rebase", "--force-rebase", "--gpg-sign", *(["--rebase-merges"] if merges else []), base]
     renv = dict(os.environ, **identity_env(cfg))
-    key_owner = git(repo, "config", "user.email").stdout.strip()
+    key_owner = checked("config", "user.email", empty_ok=True, missing_ok=True)
     if cfg.get("git_email") and key_owner.lower() != cfg["git_email"].lower():
         print(f"warning: your active git profile is {key_owner}; its signing key may not match "
               f"{cfg['git_email']} (GitHub then shows the commits as unverified)")
-    if wt:
-        r = subprocess.run(["git", "-C", str(wt), *rebase], env=renv)
-    else:  # not checked out anywhere: use a temporary worktree
-        tmp = STATE / "run" / f"resign-{slug(branch)}"
-        subprocess.run(["git", "-C", str(repo), "worktree", "add", "--quiet", str(tmp), branch], check=True)
-        try:
-            r = subprocess.run(["git", "-C", str(tmp), *rebase], env=renv)
-        finally:
-            subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(tmp)])
-    if r.returncode != 0:
-        sys.exit("rebase failed; run `git rebase --abort` in that worktree if it is still in progress")
-    print(git(repo, "log", "--format=  %h %G? %s", f"{base}..{branch}").stdout.rstrip())
+    RUN.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="resign-", dir=RUN))
+    work = tmp / "wt"  # the user's checkout is never touched: its HEAD follows the ref, the files stay identical
+    try:
+        checked("worktree", "add", "--quiet", "--detach", str(work), old, empty_ok=True)
+        r = subprocess.run(["git", "-C", str(work), "-c", "rebase.updateRefs=false", "rebase", "--no-rebase-merges",
+                            "--force-rebase", "--gpg-sign", base], env=renv)
+        if r.returncode != 0:
+            git(work, "rebase", "--abort")
+            sys.exit(f"refused: re-signing {branch} onto {base[:8]} failed (see git above); nothing changed"
+                     + (f"\nrebase it onto {onto} yourself, without merge commits, then run agent resign again"
+                        if merges else ""))
+        new = checked("rev-parse", "--verify", "HEAD^{commit}", path=work)
+        if checked("rev-parse", f"{old}^{{tree}}") != checked("rev-parse", f"{new}^{{tree}}"):
+            sys.exit("refused: the linear history would change the branch's files (a merge commit carried its own "
+                     "changes); nothing changed")
+        if checked("rev-list", "--merges", f"{base}..{new}", empty_ok=True):
+            sys.exit("refused: the re-signed history still has merge commits; nothing changed")
+        unpublished()
+        if git(repo, "update-ref", "-m", "agent resign", f"refs/heads/{branch}", new, old).returncode != 0:
+            sys.exit(f"refused: {branch} moved meanwhile; nothing changed")
+    finally:
+        git(repo, "worktree", "remove", "--force", str(work))
+        shutil.rmtree(tmp, ignore_errors=True)
+    preview = git(repo, "log", "--format=  %h %G? %s", f"{base}..{new}")
+    if preview.returncode == 0:
+        print(preview.stdout.rstrip())
     print(f"re-signed {branch}; push when ready")
 
 

@@ -562,6 +562,23 @@ class ServerTest(unittest.TestCase):
         self.assertIn("work.forbidden_harnesses must be a list of strings", r.stderr)
         self.assertIn("work.forbidden_harnesses must be a list of strings", self._refused(self.h.repo, "codex") or "")
 
+    def test_a_job_stops_when_its_worktree_is_removed(self):
+        self.h.start()
+        i = self.h.delegate("reviewer", "codex", "m", "SLOWME", "--branch", "feat/gone")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        end = time.time() + 10
+        while not self.h.job(i).get("session") and time.time() < end:  # agent reply below needs the session
+            time.sleep(0.1)
+        wt = self.h.hub / "state" / "worktrees" / "repo" / "feat-gone"
+        shutil.rmtree(wt); subprocess.run(["git", "-C", str(self.h.repo), "worktree", "prune"], env=self.h.git_env)
+        self.assertTrue(self.h.wait_status(i, "failed", timeout=10))
+        self.assertIn(f"its work directory {wt} was removed while the job ran", self.h.result(i))
+        self.h.agent("reply", i, "go on")
+        self.h.wait(i)
+        self.assertEqual(self.h.status(i), "failed")
+        self.assertIn(f"Server could not start the job: its worktree {wt} no longer exists", self.h.result(i))
+        self.assertFalse(wt.exists())
+
     def test_cancel_running_job(self):
         self.h.start()
         i = self.h.delegate(task="SLOWME")
@@ -894,6 +911,20 @@ class ServerTest(unittest.TestCase):
         head = lambda w: subprocess.run(["git", "-C", str(w), "symbolic-ref", "--short", "HEAD"], capture_output=True,
                                         text=True, env=self.h.git_env).stdout.strip()
         self.assertEqual((head(wa), head(wb)), ("feat/a-b", "feat/a/b"))
+        # The second branch's disambiguated path still exists after the plain slug is removed.
+        subprocess.run(["git", "-C", str(self.h.repo), "worktree", "remove", str(wa)], check=True, env=self.h.git_env)
+        self.h.agent("reply", b, "continue in the same worktree")
+        self.assertEqual(self.h.wait(b).returncode, 0)
+        self.assertEqual((self.h.status(b), Path(self.h.job(b)["workdir"]), head(wb)), ("done", wb, "feat/a/b"))
+        self.assertFalse(wa.exists())
+        subprocess.run(["git", "-C", str(self.h.repo), "worktree", "remove", str(wb)], check=True, env=self.h.git_env)
+        replacement = self.h.delegate("explorer", "codex", "m", "t", "--branch", "feat/a/b")
+        self.assertEqual(self.h.wait(replacement).returncode, 0)
+        self.assertEqual(head(wa), "feat/a/b")
+        self.h.agent("reply", b, "the same worktree is gone")
+        self.h.wait(b)
+        self.assertEqual(self.h.status(b), "failed")
+        self.assertIn(f"its worktree {wb} no longer exists", self.h.result(b))
         # without --branch a job records the checkout at its first start and keeps it: a reply after the checkout
         # changed stays on the first branch (one branch per job)
         c = self.h.delegate("explorer", "codex", "m", "t")
@@ -1120,6 +1151,75 @@ class ServerTest(unittest.TestCase):
         r = self.h.agent("resign", "repo", "--branch", "feat/s", "--onto", base, "--yes", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("already on a remote", r.stderr)
+
+    def test_resign_linearizes_merges_and_refuses_unsafe_histories(self):
+        import subprocess
+        repo = self.h.repo
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+                                      env=self.h.git_env).stdout.strip()
+        base = g("rev-parse", "--abbrev-ref", "HEAD")
+        put = lambda f, text, msg: ((repo / f).write_text(text), g("add", "."), g("commit", "-qm", msg))
+        put("shared.txt", "orig\n", "chore: shared")
+
+        def branch(b, mine, theirs, how="clean"):  # b: a commit, main: a commit, main merged into b, b: one more
+            g("checkout", "-qb", b, base); put(*mine, "feat: one")
+            g("checkout", "-q", base); put(*theirs, "chore: main moves")
+            g("checkout", "-q", b)
+            if how == "conflict":
+                subprocess.run(["git", "-C", str(repo), "merge", "-q", base], capture_output=True, env=self.h.git_env)
+                (repo / "shared.txt").write_text("resolved\n"); g("add", "."); g("commit", "-qm", "merge main")
+            else:
+                g("merge", "-q", "--no-ff", "--no-commit", base)
+                if how == "evil":
+                    (repo / "evil.txt").write_text("extra\n"); g("add", ".")
+                g("commit", "-qm", "merge main")
+            put(f"{b.replace('/', '-')}-2.txt", "2\n", "feat: two")
+            g("checkout", "-q", base)
+            return g("rev-parse", b)
+
+        a = branch("feat/a", ("a.txt", "a\n"), ("ma.txt", "m\n"))
+        bc = branch("feat/b", ("shared.txt", "branch\n"), ("shared.txt", "main\n"), "conflict")
+        c = branch("feat/c", ("c.txt", "c\n"), ("mc.txt", "m\n"), "evil")
+        g("checkout", "-qb", "feat/d", base); put("d.txt", "d\n", "feat: d")
+        g("checkout", "-qb", "feat/e", base); put("e.txt", "e\n", "feat: e"); g("checkout", "-q", "feat/a")
+        e = g("rev-parse", "feat/e")
+        self.ssh_signing_repo(repo)
+        g("config", "rebase.rebaseMerges", "true")  # --no-rebase-merges overrides it
+        resign = lambda b: self.h.agent("resign", "repo", "--branch", b, "--onto", base, "--yes", check=False)
+        no_leftovers = lambda: (self.assertEqual(g("worktree", "list", "--porcelain").count("worktree "), 1),
+                                self.assertEqual(list((self.h.hub / "state" / "run").glob("resign-*")), []))
+        r = resign("feat/a")  # checked out in the user's repo
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 merge commit(s): linearized", r.stdout)
+        self.assertEqual(g("rev-list", "--merges", f"{base}..feat/a"), "")
+        self.assertEqual(g("rev-list", "--count", f"{base}..feat/a"), "2")
+        for rev in ("feat/a", "feat/a~1"):
+            self.assertIn("gpgsig", g("cat-file", "commit", rev))
+        self.assertEqual(g("rev-parse", "feat/a^{tree}"), g("rev-parse", f"{a}^{{tree}}"))
+        self.assertEqual((g("status", "--porcelain"), g("rev-parse", "HEAD")), ("", g("rev-parse", "feat/a")))
+        no_leftovers()
+        for b, old, why in (("feat/b", bc, "failed (see git above); nothing changed"),
+                            ("feat/c", c, "would change the branch's files")):
+            r = resign(b)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(why, r.stderr)
+            self.assertEqual(g("rev-parse", b), old)
+            no_leftovers()
+        self.assertIn("without merge commits", resign("feat/b").stderr)
+        hook = Path(g("rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks" / "post-rewrite"  # moves the branch mid-resign
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ngit update-ref refs/heads/feat/d {a}\n"); hook.chmod(0o755)
+        r = resign("feat/d")
+        hook.unlink()
+        self.assertIn("refused: feat/d moved meanwhile; nothing changed", r.stderr)
+        self.assertEqual(g("rev-parse", "feat/d"), a)
+        no_leftovers()
+        hook.write_text(f"#!/bin/sh\ngit update-ref refs/remotes/origin/feat/e {e}\n"); hook.chmod(0o755)  # pushed meanwhile
+        r = resign("feat/e")
+        hook.unlink()
+        self.assertIn("refused: commits of feat/e are already on a remote", r.stderr)
+        self.assertEqual(g("rev-parse", "feat/e"), e)
+        no_leftovers()
 
     def test_commit_messages_are_checked_for_body_and_attribution(self):
         self.h.start()
@@ -1750,6 +1850,18 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(task_status("# T\nStatus: in-progress\n\nStatus: escalated\n"), "escalated")
         self.assertEqual(task_status("# T\nStatus: done\n\nStatus: in-progress\n"), "done")
         self.assertIsNone(task_status("# T\n"))
+        reopened = "# T\nStatus: in-progress\n## Brief\n### Round 1 accepted (project-owner)\n"  # then reopened by a reply
+        for tail, want in [("### Round 2 — accepted (project-owner, 2026-12-24)\n", "done"),
+                           ("## Acceptance (project-owner, 2026-12-24)\n- Accepted at 10:00\n", "done"),
+                           ("## Acceptance (project-owner)\n\n- **Accepted** at 10:00\n", "done"),
+                           ("### Round 2 — rejected (project-owner + user)\n", "rejected"),
+                           ("Status: reopened\n", "reopened")]:
+            self.assertEqual(task_status(reopened + tail), want, tail)
+        fresh = "# T\nStatus: in-progress\n"
+        for tail in ("## Acceptance (project-owner)\n## Notes\naccepted later\n",  # an empty template
+                     "## Acceptance (project-owner)\nApproved design — Option A\n",
+                     "### Round 2 — not accepted (project-owner)\n", "## Report\nNot accepted: x (project-owner)\n"):
+            self.assertEqual(task_status(fresh + tail), "in-progress", tail)
 
     def test_ui_shows_the_pipeline_of_a_task(self):
         import subprocess
@@ -1762,16 +1874,20 @@ class ServerTest(unittest.TestCase):
         (tasks / "2026-12-19-c.md").write_text("# C\n")
         (tasks / "2026-12-19-d.md").write_text("# D\n## Brief\nx\n### Pipeline\nPipeline: `research:single > review:single` — a"
                                                " short calculation\nPipeline: research:pair > review:pair > fix:1 — numbers disagree\n")
+        (tasks / "2026-12-19-e.md").write_text("# E\n### Pipeline\nPipeline: explore:1 > foo:2\n### Track\nlight\n")
+        (tasks / "2026-12-19-f.md").write_text("# F\n### Pipeline\nPipeline: explore:1 > foo:2\nPipeline: light\n")
         self.h.start()
         o = self.h.delegate("orchestrator", "codex", "m", "deliver", "--track", "heavy", "--inputs", tasks / "2026-12-19-c.md")
         self.h.wait(o)
         code = (f"import sys,json; sys.path.insert(0,{str(HUB_SRC / 'lib')!r}); from agenthub import web; "
-                "print(json.dumps({t['file']: [t['preset'], t['how'], t['changed']] for t in web.all_tasks()}))")
+                "print(json.dumps({t['file']: [t['preset'], t['how'], t['changed'], t.get('raw')] for t in web.all_tasks()}))")
         out = json.loads(subprocess.run([sys.executable, "-c", code], env=self.h.env, capture_output=True, text=True).stdout)
-        self.assertEqual(out, {"2026-12-19-a.md": ["light", "forced in the brief", False],
-                               "2026-12-19-b.md": [None, "not chosen yet", False],
-                               "2026-12-19-c.md": ["heavy", "forced by project-owner", False],
-                               "2026-12-19-d.md": ["research", "chosen by the orchestrator", True]})
+        self.assertEqual(out, {"2026-12-19-a.md": ["light", "forced in the brief", False, None],
+                               "2026-12-19-b.md": [None, "not chosen yet", False, None],
+                               "2026-12-19-c.md": ["heavy", "forced by project-owner", False, None],
+                               "2026-12-19-d.md": ["research", "chosen by the orchestrator", True, None],
+                               "2026-12-19-e.md": [None, "unknown block 'foo'", False, "explore:1 > foo:2"],
+                               "2026-12-19-f.md": ["light", "chosen by the orchestrator", False, None]})
 
     def test_orchestrator_has_its_own_timeout(self):
         import sys
@@ -1996,8 +2112,9 @@ class ServerTest(unittest.TestCase):
         (tdir / "link.md").symlink_to(z)
         for bad in (tdir / "link.md", tdir / ".." / "tasks" / z.name):
             with self.subTest(bad=bad):
-                r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", bad)
-                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md"), str(z)])
+                r = orch("Deliver tasks/2026-12-24-x.md", "--prefer", "claude", "--inputs", bad)
+                self.assertEqual(z.read_text(), "# T\n")
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md"), str(bad)])
         self.assertIn(f"Families: prefer anthropic — orchestrator {o}", (tdir / "2026-12-24-x.md").read_text())
         r = orch("Deliver tasks/2026-12-24-z.md", "--inputs", str(tdir / "2026-12-24-x.md"))  # given: kept as given
         self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md")])
@@ -2018,6 +2135,72 @@ class ServerTest(unittest.TestCase):
                          "--task", "Map tasks/2026-12-24-x.md")  # other roles: unchanged
         self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [])
         self.assertNotIn("no task file", r.stderr)
+
+    def test_task_inference_and_family_notes_do_not_follow_a_redirected_folder(self):
+        logs = self.h.hub / "logs"
+        other = logs / "elsewhere" / "tasks"
+        other.mkdir(parents=True)
+        brief = other / "2026-12-24-y.md"
+        brief.write_text("# T\n")
+        orch = lambda task, *extra: self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness",
+                                                 "codex", "--model", "m", "--task", task, "--prefer", "claude", *extra)
+        (logs / "repo").mkdir(parents=True, exist_ok=True)
+        for case in ("tasks folder", "project folder"):
+            if case == "tasks folder":
+                (logs / "repo" / "tasks").symlink_to(other, target_is_directory=True)
+            else:
+                (logs / "repo").rename(logs / "repo-old")
+                (logs / "repo").symlink_to(other.parent, target_is_directory=True)
+            with self.subTest(case=case):
+                r = orch("Deliver tasks/2026-12-24-y.md")
+                self.assertIn("warning: no task file of repo", r.stderr)
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [])
+                r = orch("Deliver it", "--inputs", logs / "repo" / "tasks" / brief.name)  # the user's attachment: kept
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(brief)])
+                self.assertIn("warning: no task file of repo", r.stderr)
+        self.assertEqual(brief.read_text(), "# T\n")  # no family note through the link
+
+    def test_orchestrator_inputs_take_the_project_task_shorthand(self):
+        tdir = self.h.hub / "logs" / "repo" / "tasks"
+        tdir.mkdir(parents=True)
+        for n in ("2026-12-24-x.md", "2026-12-24-z.md"):
+            (tdir / n).write_text("# T\n")
+        run = lambda role, task, *inputs: self.h.agent("delegate", role, "--repo", self.h.repo, "--harness", "codex",
+                                                       "--model", "m", "--task", task, "--inputs", *inputs,
+                                                       cwd=self.h.repo)
+        r = run("orchestrator", "Deliver it", "tasks/2026-12-24-x.md")  # no such file here: the project's task
+        self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md")])
+        self.assertNotIn("no task file", r.stderr)
+        r = run("orchestrator", "Deliver it", "tasks/missing.md")  # no task either: the path, as before
+        self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(self.h.repo / "tasks" / "missing.md")])
+        self.assertIn("warning: no task file of repo", r.stderr)
+        local = self.h.repo / "tasks" / "2026-12-24-x.md"
+        local.parent.mkdir()
+        local.write_text("# a file of the repository\n")
+        r = run("orchestrator", "Deliver tasks/2026-12-24-z.md", "tasks/2026-12-24-x.md")  # it exists here: attached
+        self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-z.md"), str(local)])
+        local.unlink()
+        local.symlink_to(tdir / local.name)
+        r = run("orchestrator", "Deliver tasks/2026-12-24-z.md", "tasks/2026-12-24-x.md")
+        self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-z.md"), str(local)])
+        r = run("explorer", "Map it", "tasks/2026-12-24-z.md")  # other roles: the path, as before
+        self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(self.h.repo / "tasks" / "2026-12-24-z.md")])
+
+    def test_family_notes_go_to_checked_task_files_only(self):
+        tdir = self.h.hub / "logs" / "repo" / "tasks"
+        tdir.mkdir(parents=True)
+        for n in ("2026-12-24-b.md", "2026-12-24-a.md"):
+            (tdir / n).write_text("# T\n")
+        (tdir / "dir.md").mkdir()
+        given = [tdir / "missing.md", tdir / "dir.md", tdir / "2026-12-24-b.md", tdir / "2026-12-24-a.md"]
+        r = self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
+                         "--task", "Deliver it", "--prefer", "claude", "--inputs", *given)
+        o = r.stdout.strip()
+        self.assertEqual(self.h.job(o)["inputs"], [str(p) for p in given])  # attachments as given, in order
+        self.assertFalse((tdir / "missing.md").exists())  # a family note creates no task file
+        self.assertNotIn("could not note the family preference", r.stderr)
+        for n in ("2026-12-24-b.md", "2026-12-24-a.md"):
+            self.assertEqual((tdir / n).read_text().count(f"Families: prefer anthropic — orchestrator {o}"), 1)
 
     def test_inputs_edited_during_a_turn_survive_it_and_a_reply(self):
         self.h.env["FAKE_SLOW"] = "2"
@@ -2102,6 +2285,51 @@ class ServerTest(unittest.TestCase):
             page = (self.h.hub / "state" / "reports" / "repo" / rid / lang / "index.html").read_text()
             self.assertNotIn("<script>alert(1)", page)
             self.assertIn("\\u003cscript>alert(1)", page)
+
+    def _work_report(self, real=False):
+        """A work project (origin in work organisation A) whose code and ledger name organisation B and a separate
+        configured work folder: published in both languages."""
+        local = json.loads((self.h.hub / "local.json").read_text())
+        local["work"]["paths"] = [str(self.h.tmp / "labwork")]
+        (self.h.hub / "local.json").write_text(json.dumps(local))
+        subprocess.run(["git", "-C", str(self.h.repo), "remote", "add", "origin",
+                        "git@github.com:example-corp/repo.git"], check=True, env=self.h.git_env)  # organisation A
+        g, _ = self._report_setup(real)
+        g("checkout", "-q", "feat/sum")
+        (self.h.repo / "calc.py").write_text("def add(a, b):  # example-labs, labwork\n    return b + a\n")
+        g("commit", "-qam", "fix: name the lab")
+        g("checkout", "-q", "-")
+        jobs, orch, rv = self.h.hub / "state" / "jobs" / "repo", "20261224-000000-orchestrator-0c01", \
+            "20261224-000100-reviewer-0c01"
+        common = {"project": "repo", "harness": "codex", "model": "m", "branch": "feat/sum",
+                  "started": "2026-12-24T00:00:00"}
+        for i, role in ((orch, "orchestrator"), (rv, "reviewer")):
+            (jobs / i).mkdir(parents=True)
+            (jobs / i / "job.json").write_text(json.dumps({"id": i, "role": role, "parent": None if i == orch else orch,
+                                                           **common}))
+            (jobs / i / "status").write_text("done")
+        (jobs / rv / "result.md").write_text("Summary: x\n- [F1] major `calc.py:1` example-labs order, labwork\n"
+                                             "STATUS: done\n")  # the ledger names organisation B and the folder
+        (jobs / orch / "outcomes.jsonl").write_text(json.dumps({"ref": f"{rv}#F1", "outcome": "fixed"}) + "\n")
+        rid = self._report()
+        self.assertTrue(self.h.wait_status(rid, "done", 120), self.h.result(rid))
+        for lang in ("en", "uk"):
+            doc = json.loads((self.h.hub / "state" / "reports" / "repo" / rid / lang / "review.json").read_text())
+            code = "".join(x["text"] for b in doc["blocks"] if b["kind"] == "code"
+                           for s in b["segments"] for x in s["lines"])
+            cards = "".join(b["html"] for b in doc["blocks"] if b["kind"] == "comment")
+            for word in ("example-labs", "labwork"):
+                self.assertIn(word, code)
+                self.assertIn(word, cards)
+
+    def test_a_work_project_report_names_all_work_organisations_and_folders(self):
+        self._work_report()
+
+    def test_a_work_project_report_with_the_real_renderer(self):
+        if not os.environ.get("AGENT_CANVAS_ZIP"):
+            self.skipTest("needs AGENT_CANVAS_ZIP (the real renderer ZIP)")
+        self.assertTrue(shutil.which("node"), "AGENT_CANVAS_ZIP is set, but node is not on PATH")
+        self._work_report(real=True)
 
     def test_agent_report_of_a_long_branch(self):
         self._long_report()

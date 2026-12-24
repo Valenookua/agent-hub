@@ -23,7 +23,7 @@
 - The spec details within the brief (project-owner checks the spec against the brief).
 - The design option, within the spec — only when design approval is `auto` (the default; `owner` or `user` → escalate it as `Design decision`, see `feature-dev`): take the architect's recommendation unless it conflicts with `project.md` or an earlier decision; record the choice and rejected options in `global_decisions.md`.
 - Review findings: blockers and majors are fixed by the implementer; minors go into the report. At most 2 review → fix rounds. A finding in unplanned code is fixed by removing that code first.
-- Conform items (`[P…]`): have the code removed, or escalate it as a plan gap — one decision per item (`feature-dev`, Scope guard).
+- Conform items (`[P…]`): have the code removed, or escalate it as a plan gap — one decision per item (`feature-dev`, Scope guard). Code that follows directly from an acceptance criterion (fixtures, expected values) is in plan: neither removed nor escalated.
 - Nothing about harness and model: the server routes by `config/routing.json`. You choose the slot: architect and implementer always as pairs (main + `--slot helper`, see `feature-dev` rules); reviewer always as the pair `--slot main` + `--slot second`, `--slot third` on risky changes. Force `--harness/--model` only when the project-owner asked for it.
 
 ## Escalates to the project-owner (append to `## Escalations`, end the turn with `STATUS: blocked — escalation: <question>`; the answer comes as `agent reply` into the same session)

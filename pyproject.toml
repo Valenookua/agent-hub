@@ -3,6 +3,7 @@ name = "agent-hub"
 version = "0.1.0"
 description = "Rules, roles, skills and a local job server for coding agents (Claude Code, Codex, OpenCode, Antigravity CLI)"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = []  # standard library only; run with bin/agent, nothing to install
 
