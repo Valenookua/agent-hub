@@ -152,6 +152,12 @@ echo "== Command =="
 link "$REPO/bin" "$HUB/bin"                       # ~/agent-hub/bin/agent keeps working for agents and docs
 link "$REPO/bin/agent" "$HOME/.local/bin/agent"   # `agent` on PATH (~/.local/bin is in PATH via ~/.zshrc)
 
+echo "== Canvas renderer (config/canvas.json) =="  # a failed or offline download never stops the install
+if (( DRY )); then echo "  [dry] download, verify and unpack the pinned renderer"
+elif ! AGENT_HUB="$HUB" PYTHONPATH="$REPO/lib" python3 -c 'import sys; from agenthub.report import install_renderer; ok, m = install_renderer(); print(m); sys.exit(0 if ok else 1)'; then
+  echo "warning: renderer not installed; Canvas reports say so until bin/install.sh runs again"
+fi
+
 echo "== Global instructions =="
 for t in "${INSTRUCTION_TARGETS[@]}"; do link "$SRC/AGENTS.md" "$t"; done
 

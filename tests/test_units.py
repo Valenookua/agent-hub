@@ -1,6 +1,7 @@
 """In-process tests of single functions, against a throw-away AGENT_HUB (set before agenthub is imported)."""
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -8,10 +9,14 @@ import os
 import re
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import warnings
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +26,8 @@ os.environ["AGENT_HUB"] = str(TMP / "hub")
 (TMP / "hub" / "local.json").write_text("{}")  # no work repositories (without the file nothing may start)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-from agenthub import cli, config, jobs, live, pipeline, projects, quota, routing, server, stats, usage, web  # noqa: E402
+import helpers  # noqa: E402
+from agenthub import cli, config, jobs, live, pipeline, projects, quota, report, routing, server, stats, usage, web  # noqa: E402
 
 
 def tearDownModule():
@@ -924,7 +930,7 @@ class Element {
  constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
  append(...nodes){this.children.push(...nodes)}
  querySelectorAll(){return []}
- setAttribute(){}
+ setAttribute(k,v){(this.attrs??={})[k]=String(v)}
  get lastChild(){return this.children.at(-1)}
  set textContent(t){this.text=t;this.children=[]}
  get textContent(){return [this.text,...this.children].map(x=>x?.textContent??x??'').join(' ')}
@@ -1026,6 +1032,48 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_the_canvas_tab_shows_a_report_in_a_sandboxed_frame_and_keeps_the_version(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        steps = r"""
+(async()=>{
+ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(r=>setTimeout(r,0))};
+ const answer=async(url,body)=>{await settle();assert(pending.has(url),url+' not requested: '+[...pending.keys()]);
+  pending.get(url)(body);pending.delete(url);await settle()};
+ const tFind=(e,f)=>f(e)?e:(e.children||[]).filter(c=>c&&typeof c==='object').map(c=>tFind(c,f)).find(Boolean)||null;
+ const frame=()=>tFind($('#detail'),e=>e.className==='canvas');
+ const V=(n,head)=>({id:'20261224-10000'+n+'-reporter-000'+n,branch:'A',head:head.repeat(40),built:'2026-12-24T10:00:0'+n});
+ const OV={tasks:{total:0,done:0,rejected:0,open:0},usage:{}};
+ data={projects:[{name:'p'}],jobs:[],tasks:[]};F.branch.p='A';sel={project:'p',overview:true};
+ loadDetail(true);await answer('/api/overview?project=p&days=&branch=A',OV);
+ tFind($('#detail'),e=>e.text==='Canvas').onclick();
+ assert.equal(JSON.parse(store['agenthub.overviewf']).view,'canvas');
+ await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(1,'a')]});
+ const f=frame();
+ assert.deepEqual(Object.entries(f.attrs),[['sandbox','allow-scripts'],['referrerpolicy','no-referrer'],['allow','fullscreen'],
+  ['src','/canvas/p/20261224-100001-reporter-0001/en/index.html']]);  // sandbox first, src last
+ assert.match($('#detail').textContent,/report of aaaaaaaaaaaa · built 2026-12-24T10:00:01 · 1 of 1/);
+ await loadDetail();assert(![...pending.keys()].some(u=>u.startsWith('/api/reports')));  // within 30 s: no refetch
+ CV.at=0;loadDetail();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
+ assert.equal(frame(),f);assert.match(f.attrs.src,/reporter-0001/);  // the version being read stays
+ const newest=tFind($('#detail'),e=>e.text==='open newest');assert(newest);assert.match($('#detail').textContent,/newer: bbbbbbbbbbbb/);
+ newest.onclick();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
+ assert.notEqual(frame(),f);assert.match(frame().attrs.src,/reporter-0002\/en\//);
+ const ls=tFind($('#detail'),e=>e.value==='en'&&e.onchange);ls.value='uk';ls.onchange();
+ assert.match(frame().attrs.src,/reporter-0002\/uk\/index.html$/);assert.equal(store['agenthub.canvaslang'],'uk');
+ F.branch.p='B';loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:true,versions:[]});
+ assert.match($('#detail').textContent,/agent report B/);assert.equal(frame(),null);
+ loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:false,versions:[]});
+ assert.match($('#detail').textContent,/run bin\/install.sh/);
+ tFind($('#detail'),e=>e.text==='Overview').onclick();await answer('/api/overview?project=p&days=&branch=B',OV);
+ assert.equal(JSON.parse(store['agenthub.overviewf']).view,'overview');assert.match($('#detail').textContent,/0 tasks/);
+})().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
+"""
+        result = subprocess.run(["node", "-e", self._UI_STUB + script + steps], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_the_branches_view_survives_reload_per_project(self):
         """Each page load is a fresh node process on the storage the previous one left: the view, each project's
         branch and the branch overview opened last come back; a broken stored value falls back to the Tasks view."""
@@ -1057,7 +1105,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 0, p.stderr)
             return json.loads(p.stdout)
-        # 1. fresh: switch to Branches, pick p's branch A: its tree under the row, its overview with the Canvas slot
+        # 1. fresh: switch to Branches, pick p's branch A: its tree under the row, its overview with the Canvas tab
         first = page({}, r"""
  F.branch={};$('#hideold').checked=false;
  answer('/api/jobs',LIST);await tick();assert.equal(F.view,'tasks');
@@ -1070,7 +1118,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
  bRows('A')[0].onclick();assert.equal(F.branch.p,'A');assert.equal(F.bproj,'p');
  L=$('#list').textContent;assert.match(L,/task of p/);assert.doesNotMatch(L,/task of q/);assert.match(bRows('A')[0].className,/sel/);
  assert.deepEqual(overviews(),['/api/overview?project=p&days=&branch=A']);answer(overviews()[0],OV);await tick();
- const cv=tFind($('#detail'),e=>e.text==='Canvas');assert(cv&&cv.disabled===true,'disabled Canvas slot');""")
+ const cv=tFind($('#detail'),e=>e.text==='Canvas');assert(cv&&!cv.disabled,'Canvas tab');""")
         self.assertEqual({k: v for k, v in json.loads(first["agenthub.filters"]).items() if k in ("view", "branch", "bproj")},
                          {"view": "branches", "branch": {"p": "A"}, "bproj": "p"})
         # 2. reload: the view, row A selected and p's overview on A again; 3. q's overview picker takes its own A
@@ -2903,6 +2951,939 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             self.assertEqual(opened, [])
         finally:
             urllib.request.urlopen, cli.subprocess.run, cli.start_ui = old_open, old_run, old_start
+
+
+class Reports(unittest.TestCase):
+    """Canvas reports: the reporter role, the pinned renderer, checked inputs, restricted builds, the Canvas route."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(dir=TMP))
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AGENT_JOB_ID", None)  # this suite may itself run inside an agent job
+
+    def _repo(self, name):
+        """A repository with main and a branch feat/sum that fixes calc.py: (repo, base, head, git)."""
+        repo = self.d / name
+        repo.mkdir()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+                                      env=env).stdout.strip()
+        g("init", "-q", "-b", "main"); g("config", "user.name", "t"); g("config", "user.email", "t@example.invalid")
+        g("config", "commit.gpgsign", "false")
+        (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+        g("add", "."); g("commit", "-qm", "init")
+        base = g("rev-parse", "HEAD")
+        g("checkout", "-qb", "feat/sum")
+        (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        g("commit", "-qam", "fix: sum")
+        return repo, base, g("rev-parse", "HEAD"), g
+
+    def _project(self, name, repo, tags=()):
+        projects.save_project({"name": name, "repo": str(repo), "tags": list(tags), **config.PROJECT_DEFAULTS})
+        return projects.load_project(name)
+
+    @staticmethod
+    def _job_dir(project, job_id, job, status="queued"):
+        d = config.JOBS / project / job_id
+        d.mkdir(parents=True)
+        jobs.save_job(d, job)
+        (d / "status").write_text(status)
+        return d
+
+    def test_the_reporter_is_started_and_continued_by_the_project_owner_only(self):
+        repo, *_ = self._repo("r1")
+        cfg = self._project("rep1", repo)
+        orch = "20261224-000000-orchestrator-abcd"
+        self.assertIsNone(projects.role_refusal("reporter", cfg, None))
+        self.assertIn("project-owner only", projects.role_refusal("reporter", cfg, orch))
+        self.assertIsNone(projects.harness_refusal("claude-code", cfg, "reporter"))
+        try:  # a work project never gets claude-code, as for every role
+            config.LOCAL_FILE.write_text(json.dumps({"tag_policies": {"work": {"forbidden_harnesses": ["claude-code"]}}}))
+            self.assertIn("work repositories", projects.harness_refusal("claude-code", {**cfg, "tags": ["work"]}, "reporter"))
+        finally:
+            config.LOCAL_FILE.write_text("{}")
+        with self.assertRaises(SystemExit) as cm:
+            cli.cmd_delegate(argparse.Namespace(role="reporter", repo=str(repo)))
+        self.assertIn("agent report", str(cm.exception))
+        rid = "20261224-000000-reporter-abcd"
+        d = self._job_dir("rep1", rid, {"id": rid, "project": "rep1", "role": "reporter", "repo": str(repo),
+                                        "branch": "feat/sum", "session": "s", "harness": "codex", "model": "m"}, "done")
+        job = jobs.load_job(d)
+        self.assertEqual(jobs.validate(job, d), (None, "no provenance record matches this reporter job"))
+        req = config.REPORTS / "rep1" / "requests" / f"{rid}.json"
+        req.parent.mkdir(parents=True)
+        req.write_text(json.dumps({"branch": "feat/sum", "base": "a" * 40, "head": "b" * 40}))
+        self.assertEqual(jobs.validate(job, d), (cfg, None))
+        self.assertIsNone(jobs.validate({**job, "branch": "feat/other"}, d)[0])
+        moved = d.rename(self.d / "job")
+        d.symlink_to(moved, target_is_directory=True)
+        self.assertIsNone(jobs.validate(job, d)[0])
+        d.unlink()
+        moved.rename(d)
+        a = argparse.Namespace(id=rid, message="fix the block", inputs=[])
+        with patch.dict(os.environ, {"AGENT_JOB_ID": orch}), self.assertRaises(SystemExit) as cm:
+            cli.reply_locked(a, d)
+        self.assertIn("project-owner only", str(cm.exception))
+        (config.REPORTS / "rep1" / rid).mkdir(parents=True)
+        with self.assertRaises(SystemExit) as cm:
+            cli.reply_locked(a, d)
+        self.assertIn("already published (versions are immutable)", str(cm.exception))
+        self.assertFalse((d / "pending_reply.json").exists())
+        self.assertEqual(server.workdir_for({"project": "rep1", "role": "reporter", "repo": str(repo),
+                                             "branch": "feat/sum"}), repo)  # no worktree, no checkout
+        self.assertFalse((config.WORKTREES / "rep1").exists())
+
+    # ------------------------------------------------------------ the pinned renderer
+
+    def _pin(self, renderer=b"// renderer\n", extra=(), **over):
+        """A test ZIP and a canvas.json that pins it, no renderer installed: (zip bytes, pin)."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z, warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # duplicate names on purpose
+            z.writestr(report.RENDERER, renderer)
+            z.writestr("LICENSE", "MIT")
+            for name, data in extra:
+                z.writestr(name, data)
+        data = buf.getvalue()
+        pin = {"tag": "v0.0.1-test.1", "url": "https://example.invalid/renderer.zip",
+               "sha256": hashlib.sha256(data).hexdigest(), "renderer_sha256": hashlib.sha256(renderer).hexdigest(), **over}
+        config.CANVAS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.CANVAS_FILE.write_text(json.dumps(pin))
+        self._no_vendor()
+        self.addCleanup(self._no_vendor)
+        self.addCleanup(config.CANVAS_FILE.unlink, missing_ok=True)
+        return data, pin
+
+    @staticmethod
+    def _no_vendor():
+        p = config.VENDOR.parent
+        p.unlink() if p.is_symlink() else shutil.rmtree(p, ignore_errors=True)
+
+    def test_install_checks_both_digests_and_keeps_a_good_install(self):
+        data, pin = self._pin()
+        offline = lambda url: (_ for _ in ()).throw(OSError("offline"))
+        self.assertEqual(report.verified_renderer()[0], None)
+        self.assertFalse(report.install_renderer(fetch=offline)[0])  # offline, nothing installed: not ok, no traceback
+        self.assertTrue(report.install_renderer(fetch=lambda url: data)[0])
+        f = config.VENDOR / pin["tag"] / report.RENDERER
+        self.assertEqual(report.verified_renderer(), (f, None))
+        self.assertEqual(sorted(p.name for p in f.parent.iterdir()), ["LICENSE", report.RENDERER])
+        self.assertEqual(report.install_renderer(fetch=offline), (True, f"ok      renderer {pin['tag']}"))  # no download
+        f.write_bytes(b"tampered")  # a bad install is replaced only by a verified download, never removed first
+        self.assertIn("does not match", report.verified_renderer()[1])
+        self.assertFalse(report.install_renderer(fetch=offline)[0])
+        self.assertFalse(report.install_renderer(fetch=lambda url: data + b"x")[0])
+        self.assertEqual(f.read_bytes(), b"tampered")
+        self.assertTrue(report.install_renderer(fetch=lambda url: data)[0])
+        self.assertEqual(report.verified_renderer()[0], f)
+        f.unlink(); f.symlink_to(self.d / "elsewhere.mjs")
+        (self.d / "elsewhere.mjs").write_bytes(b"// renderer\n")  # right digest, but through a symlink
+        self.assertIn("symlink", report.verified_renderer()[1])
+
+    def test_install_refuses_a_bad_zip_or_pin_and_unpacks_nothing(self):
+        data, pin = self._pin()
+        self.assertIn("pinned sha256", report.install_renderer(fetch=lambda url: data + b"x")[1])
+        link = zipfile.ZipInfo("link.mjs")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        cases = [({"renderer_sha256": "0" * 64}, (), "renderer_sha256"),
+                 ({}, [("../evil.mjs", "x")], "unexpected members"), ({}, [("sub/x.mjs", "x")], "unexpected members"),
+                 ({}, [("dir/", "")], "unexpected members"), ({}, [(link, "/etc/passwd")], "unexpected members"),
+                 ({}, [(report.RENDERER, "// other")], "unexpected members"),  # a duplicate member
+                 ({}, [(f"f{i}", "x") for i in range(10)], "unexpected members")]
+        for over, extra, why in cases:
+            with self.subTest(why=why, extra=[getattr(n, "filename", n) for n, _ in extra][:2]):
+                data, pin = self._pin(extra=extra, **over)
+                ok, msg = report.install_renderer(fetch=lambda url, data=data: data)
+                self.assertFalse(ok)
+                self.assertIn(why, msg)
+                self.assertFalse((config.VENDOR / pin["tag"]).exists())
+        for bad in ({"url": "http://example.invalid/r.zip"}, {"tag": "../x"}, {"sha256": "x"}):
+            with self.subTest(pin=bad):
+                data, pin = self._pin(**bad)
+                self.assertFalse(report.install_renderer(fetch=lambda url, data=data: data)[0])
+                self.assertIn("canvas.json", report.verified_renderer()[1])
+        data, pin = self._pin()
+        other = self.d / "other"
+        other.mkdir()
+        config.VENDOR.parent.mkdir(parents=True)
+        config.VENDOR.symlink_to(other)
+        ok, msg = report.install_renderer(fetch=lambda url: data)
+        self.assertEqual((ok, list(other.iterdir())), (False, []))
+        self.assertIn("symlink", msg)
+
+    def test_install_sh_goes_on_when_the_renderer_cannot_be_installed(self):
+        """The install.sh section as written: an unreachable download warns and the script continues (set -e)."""
+        root = Path(__file__).resolve().parents[1]
+        sh = (root / "bin" / "install.sh").read_text()
+        block = sh[sh.index('echo "== Canvas renderer'):]
+        block = block[:block.index("\nfi\n") + 4]
+        hub = self.d / "hub"
+        (hub / "config").mkdir(parents=True)
+        (hub / "local.json").write_text("{}")
+        pin = json.loads((root / "config" / "canvas.json").read_text())
+        (hub / "config" / "canvas.json").write_text(json.dumps({**pin, "url": "https://127.0.0.1:9/renderer.zip"}))
+        r = subprocess.run(["bash", "-c", "set -euo pipefail\nDRY=0\n" + block + "echo after"], capture_output=True,
+                           text=True, timeout=120, env={**os.environ, "REPO": str(root), "HUB": str(hub)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("renderer not installed", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("after"), r.stdout)
+        self.assertFalse((hub / "vendor" / "context-canvas" / pin["tag"]).exists())
+
+    def _install_real(self):
+        """The real pinned renderer from AGENT_CANVAS_ZIP, or skip."""
+        z = os.environ.get("AGENT_CANVAS_ZIP")
+        if not z:
+            self.skipTest("AGENT_CANVAS_ZIP is not set (path of the real renderer ZIP)")
+        config.CANVAS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path(__file__).resolve().parents[1] / "config" / "canvas.json", config.CANVAS_FILE)
+        self.addCleanup(config.CANVAS_FILE.unlink, missing_ok=True)
+        self._no_vendor()
+        self.addCleanup(self._no_vendor)
+        ok, msg = report.install_renderer(fetch=lambda url: Path(z).read_bytes())
+        self.assertTrue(ok, msg)
+        return report.verified_renderer()[0]
+
+    def test_install_of_the_real_pinned_zip(self):
+        f = self._install_real()
+        self.assertEqual(sorted(p.name for p in f.parent.iterdir()),
+                         ["INTEGRATION.md", "LICENSE", "canvas-build.mjs", "canvas-review-1.schema.json"])
+
+    # ------------------------------------------------------------ the renderer's input
+
+    RV, IMP = "20261224-010000-reviewer-0001", "20261224-020000-implementer-0002"
+
+    def _inputs(self, name):
+        repo, base, head, g = self._repo(name)
+        cfg = self._project(name, repo)
+        return cfg, {"branch": "feat/sum", "base": base, "head": head}, g
+
+    @staticmethod
+    def _src(*more, **over):
+        return {"title": {"en": "Sum fix", "uk": "Виправлення суми"},
+                "blocks": [{"id": "E1", "kind": "explain", "refs": ["C1"],
+                            "text": {"en": "`add` <b>fixed</b> [[C1:2|here]]\n\nnext", "uk": "`add` виправлено"}},
+                           {"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 2]], "note": "n"}, *more],
+                **over}
+
+    @staticmethod
+    def _docs(cfg, rec, src, findings=()):
+        return report.build_docs(src, list(findings), cfg, rec, report.path_forms(cfg), report.private_names(cfg))
+
+    def _finding(self, ref="F1", **over):
+        return {"job": self.RV, "ref": ref, "role": "reviewer", "model": "codex/gpt-6.2-sol", "severity": "major",
+                "text": "naming", "outcome": None, "by": None, "commits": [], "commits_exact": False, "same_as": None,
+                **over}
+
+    def test_inputs_are_rebuilt_from_the_allowlist_with_code_frozen_from_git(self):
+        cfg, rec, _ = self._inputs("in1")
+        (Path(cfg["repo"]) / "calc.py").write_text("uncommitted\n")  # the working tree is never read
+        docs = self._docs(cfg, rec, self._src(
+            {"id": "T1", "kind": "text", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
+            tours=[{"id": "walk", "steps": [{"caption": {"en": "Here.", "uk": "Тут."}, "focus": ["C1:2", ["C1", 1, 2]]}]}],
+            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"rows": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
+        en, uk = docs["en"], docs["uk"]
+        self.assertEqual((en["format"], en["id"], en["title"], uk["title"]),
+                         ("canvas-review/1", f"report-{rec['head'][:12]}", "Sum fix", "Виправлення суми"))
+        self.assertEqual(en["authors"], {"reporter": {"name": "reporter"}})
+        self.assertEqual(en["blocks"][0], {"id": "E1", "kind": "explain", "refs": ["C1"], "html":
+                         "<p><code>add</code> &lt;b&gt;fixed&lt;/b&gt; [[C1:2|here]]</p><p>next</p>"})
+        self.assertEqual(uk["blocks"][0]["html"], "<p><code>add</code> виправлено</p>")
+        self.assertEqual(en["blocks"][1], {
+            "id": "C1", "kind": "code", "note": "n", "path": "calc.py", "stamp": rec["head"][:12], "lang": "py",
+            "segments": [{"start": 1, "lines": [{"n": 1, "text": "def add(a, b):", "added": False},
+                                                {"n": 2, "text": "    return a + b", "added": True}]}]})
+        self.assertEqual((en["blocks"][2]["content"], en["blocks"][2]["title"], uk["blocks"][2]["title"]),
+                         ("2 passed", "Tests", "Тести"))
+        self.assertEqual(uk["tours"], [{"id": "walk", "steps": [{"caption": "Тут.", "focus": ["C1:2", ["C1", 1, 2]]}]}])
+        self.assertEqual((en["layout"], en["arrange"]["near"]), ({"C1": {"x": 10, "y": -2.5}}, {"T1": "C1:2"}))
+
+    def test_inputs_refuse_what_the_renderer_would_read_or_print_raw(self):
+        cfg, rec, _ = self._inputs("in2")
+        e1 = lambda **kw: {"id": "E1", "kind": "explain", "text": {"en": "a", "uk": "б"}, **kw}
+        cases = [({"layout": "layout.json"}, "layout"), ({"layout": {"en": {}, "uk": {}}}, "layout"),
+                 ({"layout": {"C1": {"x": "1", "y": 0}}}, "layout"), ({"layout": {"C1": {"x": 1e9, "y": 0}}}, "layout"),
+                 ({"authors": {"x": {"color": "red"}}}, "top level: unexpected field"), ({"sources": {}}, "top level"),
+                 ({"blocks": [e1(refs=[["E1", "<b>label</b>"]])]}, "blocks[0].refs"),
+                 ({"blocks": [e1(refs=["E1:0"])]}, "blocks[0].refs"), ({"blocks": [e1(html="<p>x</p>")]}, "unexpected field"),
+                 ({"blocks": [{"id": "T1", "kind": "text", "file": "x.md"}]}, "blocks[0]: unexpected field"),
+                 ({"blocks": [{"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 1]], "content": "x"}]},
+                  "blocks[0]: unexpected field"),
+                 ({"blocks": [e1(id="P1")]}, "blocks[0].id"), ({"blocks": [e1(), e1()]}, "used twice"),
+                 ({"blocks": [e1(id="E١")]}, "blocks[0].id"), ({"blocks": [e1(refs=["E1:1٢"])]}, "blocks[0].refs"),
+                 ({"blocks": [e1(width=50)]}, "blocks[0].width"), ({"blocks": [{**e1(), "kind": "html"}]}, ".kind"),
+                 ({"blocks": [{**e1(), "kind": []}]}, "blocks[0].kind"),
+                 ({"blocks": [e1(text="english only")]}, "blocks[0].text: must be"),
+                 ({"blocks": [e1(text={"en": "a", "uk": "\ud800"})]}, "blocks[0].text.uk: must be valid Unicode"),
+                 ({"blocks": [e1(text={"en": "a"})]}, "blocks[0].text"), ({"blocks": [e1(title=["x"])]}, ".title"),
+                 ({"blocks": [e1(text={"en": "a", "uk": "x" * 8001})]}, "blocks[0].text.uk"),
+                 ({"blocks": [e1(id=f"E{i}") for i in range(61)]}, "blocks: 1 to 60"), ({"blocks": []}, "blocks"),
+                 ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a"}, "focus": ["E1"]}]}]},
+                  "tours[0].steps[0].caption"),
+                 ({"tours": [{"id": "t", "steps": [{"caption": "a", "focus": ["E1"]}]}]}, "tours[0].steps[0].caption"),
+                 ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a", "uk": "б"}, "focus": ["E1:x"]}]}]}, "focus"),
+                 ({"tours": [{"id": "T", "steps": []}]}, "tours[0].id"),
+                 ({"arrange": {"rows": [["E1"]], "x": 1}}, "arrange"), ({"arrange": {"near": {"E1": "<b>"}}}, "near")]
+        for over, field in cases:
+            with self.subTest(field=field, over=str(over)[:60]):
+                src = {"blocks": [e1()], **over}
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, src)
+                self.assertIn(field, str(cm.exception))
+
+    def test_code_excerpts_come_only_from_regular_text_files_at_the_recorded_head(self):
+        cfg, rec, g = self._inputs("in3")
+        repo = Path(cfg["repo"])
+        (repo / "big.py").write_text("".join(f"x{i} = {i}\n" for i in range(1, 1301)))
+        (repo / "bin.dat").write_bytes(b"\x00\x01")
+        (repo / "latin.txt").write_bytes(b"caf\xe9\n")
+        (repo / "link").symlink_to("calc.py")
+        g("add", "."); g("update-index", "--add", "--cacheinfo", f"160000,{rec['base']},mod")
+        g("commit", "-qm", "more")
+        rec["head"] = g("rev-parse", "HEAD")
+        code = lambda path, lines, i=1: {"id": f"C{i}", "kind": "code", "path": path, "lines": lines}
+        runs = [[a, a + 24] for a in range(1, 201, 25)]
+        cases = [(code("../calc.py", [[1, 1]]), "blocks[0].path"), (code("/etc/passwd", [[1, 1]]), "blocks[0].path"),
+                 (code("missing.py", [[1, 1]]), "regular UTF-8"), (code("link", [[1, 1]]), "regular UTF-8"),
+                 (code("mod", [[1, 1]]), "regular UTF-8"), (code("bin.dat", [[1, 1]]), "regular UTF-8"),
+                 (code("latin.txt", [[1, 1]]), "regular UTF-8"), (code("calc.py", [[1, 3]]), "past the end"),
+                 (code("big.py", [[1, 201]]), "blocks[0].lines"), (code("big.py", [[5, 6], [1, 2]]), "blocks[0].lines"),
+                 (code("big.py", [[1, 150], [151, 201]]), "at most 200 lines across"),
+                 (code("big.py", [[i, i] for i in range(1, 10)]), "blocks[0].lines"),
+                 (code("big.py", [[0, 1]]), "blocks[0].lines")]
+        for block, field in cases:
+            with self.subTest(path=block["path"], lines=block["lines"][:2]):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, {"blocks": [block]})
+                self.assertIn(field, str(cm.exception))
+        with self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 12)]})
+        self.assertIn("2000 code lines", str(cm.exception))
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs)]})["en"]["blocks"][0]["segments"]), 8)
+        self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
+        g("checkout", "-q", "--orphan", "other"); g("commit", "-qm", "unrelated")
+        other = g("rev-parse", "HEAD")
+        for base, head, why in [(rec["head"], rec["base"], "not an ancestor"), (other, rec["head"], "not an ancestor"),
+                                ("0" * 40, rec["head"], "not a commit"), (rec["base"], "HEAD", "not a commit"),
+                                (rec["base"], g("rev-parse", "HEAD^{tree}"), "not a commit")]:
+            with self.subTest(why=why, base=base[:8]):
+                self.assertIn(why, report.check_revs(repo, base, head))
+        (repo / "sub").mkdir()  # inside the repository, but no .git of its own: git never reads the parent's
+        self.assertIn("cannot be read safely", report.check_revs(repo / "sub", rec["base"], rec["head"]))
+        g("config", "remote.origin.promisor", "true")
+        self.assertIn("cannot be read safely", report.check_revs(repo, rec["base"], rec["head"]))
+
+    def test_every_string_is_scrubbed_and_private_names_are_refused(self):
+        cfg, rec, g = self._inputs("in4")
+        repo, home = Path(cfg["repo"]), str(Path.home())
+        (repo / "paths.py").write_text(f'ROOT = "{repo}/data"\n')
+        g("add", "."); g("commit", "-qm", "paths")
+        rec["head"] = g("rev-parse", "HEAD")
+        f = self._finding(outcome="fixed", commits=[{"sha": "abc1234", "subject": f"fix {repo}/calc.py"}],
+                          commits_exact=True)
+        src = self._src({"id": "C2", "kind": "code", "path": "paths.py", "lines": [[1, 1]], "note": f"{config.HOME}/logs"},
+                        {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1",
+                         "text": {"en": "see the log", "uk": f"див. {home}/x"}})
+        docs = self._docs(cfg, rec, src, [f])
+        text = json.dumps(docs, ensure_ascii=False)
+        for p in {str(repo), os.path.realpath(repo), str(config.HOME), home}:
+            self.assertNotIn(p, text)
+        en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
+        self.assertEqual((en[2]["segments"][0]["lines"][0]["text"], en[2]["note"]), ('ROOT = "<repo>/data"', "<hub>/logs"))
+        self.assertIn("fixed in abc1234 fix &lt;repo&gt;/calc.py", en[3]["html"])  # escaped inside html
+        self.assertIn("<p>див. ~/x</p>", uk[3]["html"])
+        self._project("secretproj", self.d)
+        try:
+            config.LOCAL_FILE.write_text(json.dumps({"work": {"github_orgs": ["acme-corp"],
+                                                              "paths": [str(self.d / "clientwork"), str(self.d / "R&D")]}}))
+            for word, field in [("SecretProj", "en.blocks[0].html"), ("acme-corp", "en.blocks[0].html"),
+                                ("clientwork", "en.blocks[0].html"), (str(self.d / "clientwork"), "en.blocks[0].html"),
+                                ("R&D", "en.blocks[0].html")]:
+                with self.subTest(word=word):
+                    src["blocks"][0]["text"]["en"] = f"about {word} today"
+                    with self.assertRaises(report.Refused) as cm:
+                        self._docs(cfg, rec, src, [f])
+                    self.assertIn(field, str(cm.exception))
+                    self.assertNotIn(word.lower(), str(cm.exception).lower())
+            with self.assertRaises(report.Refused) as cm:
+                self._docs(cfg, rec, {**src, "SecretProj": "hidden"}, [f])
+            self.assertNotIn("SecretProj", str(cm.exception))
+            src["blocks"][0]["text"]["en"] = "secretprojects and acme-corporate are other words"
+            self.assertIn("secretprojects", self._docs(cfg, rec, src, [f])["en"]["blocks"][0]["html"])
+            src["blocks"][0]["text"]["en"] = "about acme-corp today"
+            config.LOCAL_FILE.write_text("{broken")  # the policy cannot be read now: nothing passes, retry once fixed
+            with self.assertRaisesRegex(report.Refused, "local.json: cannot be read"):
+                self._docs(cfg, rec, src, [f])
+        finally:
+            config.LOCAL_FILE.write_text("{}")
+            (config.PROJECTS / "secretproj.json").unlink()
+
+    def test_finding_cards_follow_the_ledger(self):
+        cfg, rec, g = self._inputs("in5")
+        self._job_dir("in5", self.IMP, {"id": self.IMP, "project": "in5", "role": "implementer", "harness": "agy",
+                                        "model": "gemini-4-neon-high"}, "done")
+        other = "20261224-030000-reviewer-0003#F1"
+        f1 = self._finding(text="`calc.py:2` subtracts <script>alert(1)</script>", outcome="fixed", by=self.IMP,
+                           commits=[{"sha": "abc1234", "subject": "fix: sum"}], commits_exact=True)
+        f2 = self._finding("F2", severity="minor", outcome="duplicate", same_as=other,
+                           commits=[{"sha": "def5678", "subject": "x"}])
+        f3 = self._finding("F3", severity="nit", text="`gone.py:1` unused")  # open: a card is optional
+        card = lambda i, ref, refs=(), **kw: {"id": f"K{i}", "kind": "comment", "finding": f"{self.RV}#{ref}",
+                                              "refs": list(refs), **{"text": {"en": "<img src=x onerror=alert(1)>",
+                                                                              "uk": "так"}, **kw}}
+        docs = self._docs(cfg, rec, self._src(card(1, "F1", ["C1:2"]), card(2, "F2", label='"quoted"')), [f1, f2, f3])
+        k1, k2 = docs["en"]["blocks"][2:]
+        self.assertEqual(k1, {"id": "K1", "kind": "comment", "refs": ["C1:2"], "author": "a1", "badge": "major · fixed",
+                              "label": "F1 · major", "html":
+                              "<p><b>F1</b> `calc.py:2` subtracts &lt;script&gt;alert(1)&lt;/script&gt;</p>"
+                              "<p>&lt;img src=x onerror=alert(1)&gt;</p><p><i>ledger: fixed · fixed by implementer "
+                              "agy/gemini-4-neon-high · fixed in abc1234 fix: sum</i></p>"})
+        self.assertEqual(docs["en"]["authors"], {"reporter": {"name": "reporter"},
+                                                 "a1": {"name": "reviewer · codex/gpt-6.2-sol"}})
+        self.assertEqual((k2["badge"], k2["label"], k2["author"]), ("minor · duplicate", '"quoted"', "a1"))
+        self.assertIn(f"<i>ledger: duplicate · duplicate of {other} · commits of the fixing job: def5678</i>", k2["html"])
+        self.assertIn(f"<i>реєстр: duplicate · дублікат {other} · коміти виправлення: def5678</i>",
+                      docs["uk"]["blocks"][3]["html"])
+        with self.assertRaisesRegex(report.Refused, r"en\.blocks\[3\]\.html: must be valid Unicode"):
+            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")), [f1, {**f2, "same_as": "\ud800"}])
+        f2["outcome"] = "accepted"
+        self.assertIn(f"also raised as {other}", self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")),
+                                                            [f1, f2])["en"]["blocks"][3]["html"])
+        k3 = self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["C1"])),
+                        [f1, f2, f3])["en"]["blocks"][4]  # gone.py is not at head: any shown code or text block
+        self.assertEqual(k3["badge"], "nit · open")
+        t1 = {"id": "T1", "kind": "text", "content": "2 passed"}
+        f3["text"] = "`gone.py:1` unused, `calc.py:9` too"  # every location counts; by path (calc.py has no line 9)
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1", "C1:2"])),
+                   [f1, f2, f3])
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 2 in its text"):
+            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+                       [f1, f2, f3])  # gone.py falls back to a shown text block; calc.py needs its code block
+        f3["text"] = "`gone.py:1` unused"
+        cases = [((card(1, "F1", ["C1"]),), "missing: " + f"{self.RV}#F2"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F9")), "blocks[4].finding"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F1", ["C1"])), "more than one card"),
+                 ((card(1, "F1", ["E1"]), card(2, "F2")), "blocks[2].refs"),
+                 ((card(1, "F1"), card(2, "F2")), "blocks[2].refs"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3")), "blocks[4].refs"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["E1"])), "blocks[4].refs"),
+                 ((card(1, "F1", ["C1"], text={"en": "x"}), card(2, "F2")), "blocks[2].text")]
+        for more, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, self._src(*more), [f1, f2, f3])
+                self.assertIn(field, str(cm.exception))
+        (Path(cfg["repo"]) / "binary.dat").write_bytes(b"\x00\x01")
+        g("add", "binary.dat"); g("commit", "-qm", "add binary fixture")
+        rec["head"] = g("rev-parse", "HEAD")
+        f3["text"] = "`binary.dat:1` exists at head but no code block can show it"  # as for an absent file:
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+                   [f1, f2, f3])  # a displayed code or text block, else the card could never pass
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 in its text"):
+            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["E1"])),
+                       [f1, f2, f3])
+        (Path(cfg["repo"]) / "__init__.py").write_text("")
+        g("add", "__init__.py"); g("commit", "-qm", "empty file")
+        rec["head"] = g("rev-parse", "HEAD")
+        f3["text"] = "`__init__.py:1` was emptied by the fix"  # an empty file has no line to show: the same fallback
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+                   [f1, f2, f3])
+
+    def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
+        cfg, rec, g = self._inputs("in6")
+        orch, rv, other = "20261224-000000-orchestrator-0004", "20261224-000100-reviewer-0005", \
+            "20261224-000200-reviewer-0006"
+        common = {"project": "in6", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        self._job_dir("in6", orch, {"id": orch, "role": "orchestrator", **common}, "done")
+        d = self._job_dir("in6", rv, {"id": rv, "role": "reviewer", "parent": orch, **common}, "done")
+        (d / "result.md").write_text("Summary: x\n- [F1] major `calc.py:2` wrong sign\n- [F2] nit spacing\nSTATUS: done\n")
+        d = self._job_dir("in6", other, {"id": other, "role": "reviewer", "branch": "feat/other", **common}, "done")
+        (d / "result.md").write_text("Summary: x\n- [F1] major elsewhere\nSTATUS: done\n")
+        (config.JOBS / "in6" / orch / "outcomes.jsonl").write_text(json.dumps(
+            {"ref": f"{rv}#F1", "outcome": "fixed", "commits": [rec["head"][:7]]}) + "\n")
+        self.assertEqual(report.branch_findings("in6", rec), [])  # a job of the task that ran elsewhere does not count
+        jobs.save_job(config.JOBS / "in6" / rv, {**jobs.load_job(config.JOBS / "in6" / rv), "branch": "feat/sum"})
+        fs = report.branch_findings("in6", rec)
+        self.assertEqual([(f["job"], f["ref"], f["outcome"], f["commits_exact"]) for f in fs],
+                         [(rv, "F1", "fixed", True), (rv, "F2", None, False)])
+        self.assertEqual(fs[0]["commits"], [{"sha": rec["head"][:7], "subject": "fix: sum"}])
+        jobs.save_job(config.JOBS / "in6" / other, {**jobs.load_job(config.JOBS / "in6" / other), "branch": "feat/sum"})
+        self.assertEqual(len(report.branch_findings("in6", rec)), 3)
+
+    # ------------------------------------------------------------ restricted builds and publication
+
+    def _renderer(self, script=b"// renderer\n"):
+        data, _ = self._pin(script)
+        self.assertTrue(report.install_renderer(fetch=lambda url: data)[0])
+
+    def _doubles(self, net=None, node=None):
+        """Patch report.SANDBOX_EXEC and report.node_path with the test doubles (helpers.py): their state folder."""
+        sbx, fake, st = helpers.write_doubles(self.d, net)
+        for p in (patch.object(report, "SANDBOX_EXEC", str(sbx)), patch.object(report, "node_path", lambda: node or str(fake))):
+            p.start()
+            self.addCleanup(p.stop)
+        return st
+
+    @staticmethod
+    def _calls(st, name="calls.jsonl"):
+        f = st / name
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def _reporter(self, cfg, rec, rid, block):
+        """A finished reporter job of rec's branch with its provenance record: (dir, job)."""
+        req = config.REPORTS / cfg["name"] / "requests"
+        req.mkdir(parents=True, exist_ok=True)
+        (req / f"{rid}.json").write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00"}))
+        job = {"id": rid, "project": cfg["name"], "role": "reporter", "branch": rec["branch"], "repo": cfg["repo"]}
+        d = self._job_dir(cfg["name"], rid, job, "running")
+        text = block if isinstance(block, str) else f"```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```"
+        (d / "result.md").write_text(f"Summary: report\n\n{text}\n\nSTATUS: done\n")
+        return d, job
+
+    def _publish(self, d, job):
+        b = report.ReportBuild(d, job)
+        b.run()
+        return b.result
+
+    def test_a_report_is_built_in_the_sandbox_and_published_once(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb1")
+        rid = "20261224-000000-reporter-00a1"
+        d, job = self._reporter(cfg, rec, rid, self._src())
+        status, msg = self._publish(d, job)
+        self.assertEqual(status, "done", msg)
+        self.assertIn(f"/canvas/pb1/{rid}/en/index.html", msg)
+        pub = config.REPORTS / "pb1" / rid
+        self.assertEqual(sorted(str(p.relative_to(pub)) for p in pub.rglob("*") if p.is_file()),
+                         ["en/index.html", "en/review.json", "meta.json", "uk/index.html", "uk/review.json"])
+        meta = json.loads((pub / "meta.json").read_text())
+        self.assertEqual({k: meta[k] for k in ("branch", "base", "head")}, {k: rec[k] for k in ("branch", "base", "head")})
+        self.assertEqual(meta["renderer"]["tag"], "v0.0.1-test.1")
+        self.assertIn(report.NET_DENY, meta["net"])
+        self.assertEqual(meta["sha256"], {n: hashlib.sha256((pub / n).read_bytes()).hexdigest() for n in meta["sha256"]})
+        self.assertEqual(json.loads((pub / "uk" / "review.json").read_text())["title"], "Виправлення суми")
+        calls, renderer = self._calls(st), os.path.realpath(config.VENDOR / "v0.0.1-test.1" / report.RENDERER)
+        self.assertEqual([c["argv"][5:] if c["argv"][4] == "-e" else c["argv"][4:] for c in calls],
+                         [[report.PROBE, renderer, calls[0]["cwd"]],
+                          [renderer, ".", "--check", "--lang", "en"], [renderer, ".", "--check", "--lang", "uk"],
+                          [renderer, ".", "--lang", "en", "--out", "out/en"], [renderer, ".", "--lang", "uk", "--out", "out/uk"]])
+        for c, lang in zip(calls, ["en", "en", "uk", "en", "uk"], strict=True):
+            cwd = c["cwd"]
+            self.assertEqual(Path(cwd).name, lang)
+            self.assertEqual(c["argv"][:4], ["--permission", f"--allow-fs-read={renderer}", f"--allow-fs-read={cwd}",
+                                             f"--allow-fs-write={cwd}"])
+            for k in ("__CF_USER_TEXT_ENCODING", "LC_CTYPE"):  # added inside the Python double (macOS, PEP 538)
+                c["env"].pop(k, None)
+            self.assertEqual(c["env"], {"PATH": "/usr/bin:/bin", "HOME": cwd, "TMPDIR": cwd, "LANG": "C"})
+        self.assertEqual(self._calls(st, "sbx.jsonl"), [["-p", report.NET_DENY]] * 5)
+        self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
+        self.assertEqual(self._publish(d, job), ("done", f"already published: {report.report_url('pb1', rid)}"))
+        self.assertEqual(len(self._calls(st)), 5)
+
+    def test_a_failed_build_publishes_nothing_and_keeps_the_earlier_version(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb2")
+        first = config.REPORTS / "pb2" / "20261224-000000-reporter-00b1"
+        self.assertEqual(self._publish(*self._reporter(cfg, rec, first.name, self._src()))[0], "done")
+        before = {p: p.read_bytes() for p in first.rglob("*") if p.is_file()}
+        for i, (flag, want, calls) in enumerate([("check-fail", "renderer check (en) failed", 2),
+                                                 ("probe-bad", "sandbox probe (no build without", 1),
+                                                 ("old-node", "node lacks the stable --permission flag", 1),
+                                                 ("leak", "a built page contains a local path", 5),
+                                                 ("leak-url", "a built page contains a local path", 5),
+                                                 ("flood", "[killed: timeout, output over 64 KiB", 2)]):
+            with self.subTest(flag=flag):
+                (st / flag).write_text("x")
+                (st / "calls.jsonl").unlink()
+                rid = f"20261224-00000{i}-reporter-00c{i}"
+                status, msg = self._publish(*self._reporter(cfg, rec, rid, self._src()))
+                (st / flag).unlink()
+                self.assertEqual(status, "blocked")
+                self.assertIn(want, msg)
+                self.assertEqual(len(self._calls(st)), calls)  # a failed probe: no renderer process at all
+                self.assertFalse((config.REPORTS / "pb2" / rid).exists())
+                self.assertNotIn(str(config.HOME), msg)
+                self.assertEqual({p: p.read_bytes() for p in first.rglob("*") if p.is_file()}, before)
+                self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
+                if not flag.startswith("leak"):
+                    log = config.REPORTS / "pb2" / "diagnostics" / f"{rid}.log"
+                    self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+                    self.assertLess(log.stat().st_size, 70 << 10)
+                    self.assertNotIn(str(config.HOME), log.read_text())
+        (st / "check-fail").write_text("x")  # the renderer's own paths are scrubbed too
+        msg = self._publish(*self._reporter(cfg, rec, "20261224-000009-reporter-00c9", self._src()))[1]
+        self.assertIn("block C1 is broken in <stage>/en", msg)
+        (st / "check-fail").unlink()
+        with patch.object(report, "RUN_SECS", 1):
+            (st / "sleep").write_text("30")
+            status, msg = self._publish(*self._reporter(cfg, rec, "20261224-000010-reporter-00d0", self._src()))
+            self.assertEqual(status, "blocked")
+            self.assertIn("[killed", msg)
+
+    def test_nothing_runs_without_a_matching_record_good_input_or_the_sandbox(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb3")
+        cases = [("no record", "no provenance record"), ("other branch", "no provenance record"),
+                 ("not a reporter", "no provenance record"), ("bad head", "no provenance record"),
+                 ("bad input", "canvas-report refused: blocks[0].kind"), ("two blocks", "exactly one"),
+                 ("no block", "exactly one"), ("not json", "canvas-report refused"), ("no node", "node is not"),
+                 ("bad revs", "not an ancestor")]
+        for i, (case, want) in enumerate(cases):
+            with self.subTest(case=case):
+                rid = f"20261224-00000{i}-reporter-00e{i}"
+                block = {"bad input": {"blocks": [{"id": "E1", "kind": "html"}]}, "two blocks": "```json canvas-report\n"
+                         "{}\n```\n```json canvas-report\n{}\n```", "no block": "no report",
+                         "not json": "```json canvas-report\n{nope\n```"}.get(case, self._src())
+                r = {**rec, "head": "nope"} if case == "bad head" else \
+                    {**rec, "base": rec["head"], "head": rec["base"]} if case == "bad revs" else rec
+                d, job = self._reporter(cfg, r, rid, block)
+                if case == "no record":
+                    (config.REPORTS / "pb3" / "requests" / f"{rid}.json").unlink()
+                job = {**job, "branch": "feat/x"} if case == "other branch" else \
+                    {**job, "role": "explorer"} if case == "not a reporter" else job
+                with patch.object(report, "node_path", lambda: None) if case == "no node" else contextlib.nullcontext():
+                    status, msg = self._publish(d, job)
+                self.assertEqual(status, "blocked")
+                self.assertIn(want, msg)
+                self.assertEqual(self._calls(st), [])
+        with patch.object(report, "SANDBOX_EXEC", str(self.d / "missing-sandbox-exec")):
+            status, msg = self._publish(*self._reporter(cfg, rec, "20261224-000100-reporter-00f1", self._src()))
+        self.assertEqual(status, "blocked")
+        self.assertIn("sandbox probe", msg)
+        self.assertIn("cannot run", msg)
+
+    def test_agent_report_needs_a_renderer_and_routing_and_takes_an_orchestrator_id(self):
+        cfg, rec, _ = self._inputs("ar1")
+        orch, imp = "20261224-000000-orchestrator-00b7", "20261224-000100-implementer-00b7"
+        common = {"project": "ar1", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        self._job_dir("ar1", orch, {"id": orch, "role": "orchestrator", **common}, "done")
+        self._job_dir("ar1", imp, {"id": imp, "role": "implementer", "parent": orch, "branch": "feat/sum", **common}, "done")
+        rv = "20261224-000200-reviewer-00b7"
+        self._job_dir("ar1", rv, {"id": rv, "role": "reviewer", "parent": orch, "branch": "feat/other", **common}, "done")
+        a = argparse.Namespace(target=orch)
+        self._pin()
+        with self.assertRaises(SystemExit) as cm:
+            cli.cmd_report(a)
+        self.assertIn("renderer not installed", str(cm.exception))
+        self._renderer()
+        shared = (Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text()
+        local = json.loads(shared)
+        del local["roles"]["reporter"]
+        config.ROUTING_LOCAL_FILE.write_text(json.dumps(local))  # a machine's routing.local.json without the role
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        with self.assertRaises(SystemExit) as cm:
+            cli.cmd_report(a)
+        self.assertIn("no candidates for reporter.main", str(cm.exception))
+        config.ROUTING_LOCAL_FILE.write_text(shared)
+        (config.JOBS / "ar1" / rv / "result.md").write_text("Summary: x\n- [F1] major elsewhere\nSTATUS: done\n")
+        (config.JOBS / "ar1" / imp / "result.md").write_text("Summary: x\n- [C1] major wrong sign\nSTATUS: done\n")
+        (config.JOBS / "ar1" / orch / "outcomes.jsonl").write_text(json.dumps(  # a lone surrogate in a ledger field
+            {"ref": f"{imp}#C1", "outcome": "duplicate", "same_as": "\ud800"}) + "\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(a)
+        rid = out.getvalue().strip()
+        req = json.loads((config.REPORTS / "ar1" / "requests" / f"{rid}.json").read_text())
+        self.assertEqual(req, {**rec, "created": req["created"]})
+        facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
+        self.assertEqual((facts["branch"], facts["head"]), ("feat/sum", rec["head"]))  # the branch's jobs only
+        self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
+        self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
+            cli.cmd_report(argparse.Namespace(target="feat/sum"))  # the same head, still queued: the same job
+        self.assertEqual(out.getvalue().strip(), rid)
+        root = jobs.load_job(config.JOBS / "ar1" / orch)
+        jobs.save_job(config.JOBS / "ar1" / orch, {**root, "branch": "feat/sum"})
+        child = jobs.load_job(config.JOBS / "ar1" / imp)
+        jobs.save_job(config.JOBS / "ar1" / imp, {**child, "branch": "feat/other"})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
+        self.assertEqual(out.getvalue().strip(), rid)
+
+    def test_concurrent_agent_reports_queue_one_job_and_rejected_or_incomplete_requests_retry(self):
+        """Every `agent report` of a project holds the request lock from the duplicate check to `queued`: two processes
+        started while it is held both wait, then print the same job. A rejected reporter and a request that stopped
+        before `queued` are requested anew; without the lock nothing is queued."""
+        cfg, *_ = self._inputs("ar2")
+        self._renderer()
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        reqs = config.REPORTS / "ar2" / "requests"
+        reqs.mkdir(parents=True)
+        probe = """\
+import fcntl
+import runpy
+import sys
+
+flock = fcntl.flock
+
+def report_contention(fd, operation):
+    try:
+        flock(fd, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waits", flush=True)
+        flock(fd, operation)
+
+fcntl.flock = report_contention
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        agent, procs = Path(__file__).resolve().parents[1] / "bin" / "agent", []
+        env = {k: v for k, v in os.environ.items() if k != "AGENT_JOB_ID"}
+        try:
+            with open(reqs / ".lock", "a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                for _ in range(2):
+                    procs.append(subprocess.Popen([sys.executable, "-c", probe, str(agent), "report", "feat/sum"],
+                                                  cwd=cfg["repo"], env=env, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.PIPE, text=True))
+                for p in procs:  # both reached the lock before their duplicate check
+                    self.assertTrue(select.select([p.stdout], [], [], 15)[0], "agent report did not wait for the lock")
+                    self.assertEqual(p.stdout.readline().strip(), "waits")
+                self.assertEqual(list(reqs.glob("*.json")), [])
+            outs = [p.communicate(timeout=30) for p in procs]
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                p.communicate()
+        self.assertEqual([p.returncode for p in procs], [0, 0], outs)
+        rid = outs[0][0].strip()
+        self.assertEqual((outs[1][0].strip(), [f.stem for f in reqs.glob("*.json")]), (rid, [rid]))
+
+        def again():
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
+                cli.cmd_report(argparse.Namespace(target="feat/sum"))
+            return out.getvalue().strip()
+
+        (config.JOBS / "ar2" / rid / "status").write_text("rejected")
+        rejected, retried = rid, again()
+        self.assertNotIn(retried, ("", rejected))
+        (config.JOBS / "ar2" / retried / "status").unlink()  # stopped after its record, before `queued`
+        incomplete, rid = retried, again()
+        self.assertNotIn(rid, ("", rejected, incomplete))
+        self.assertEqual((again(), len(list(reqs.glob("*.json")))), (rid, 3))
+        status = config.JOBS / "ar2" / rid / "status"
+        status.write_text("")  # the server can truncate an existing status file while updating it
+        self.assertEqual((again(), len(list(reqs.glob("*.json")))), (rid, 3))
+        status.write_text("timeout")  # timed out with a saved session: `agent report` queues a replacement
+        jobs.save_job(status.parent, {**jobs.load_job(status.parent), "session": "s"})
+        new, reply = again(), argparse.Namespace(id=rid, message="again", inputs=[])
+        with self.assertRaisesRegex(SystemExit, f"{new} holds this head"):
+            cli.cmd_reply(reply)  # the superseded request is not resumed: one version per head
+        (config.JOBS / "ar2" / new / "status").write_text("failed")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_reply(reply)  # the replacement failed: the original may build again
+        self.assertEqual(status.read_text(), "queued")
+        status.write_text("failed")
+        (reqs / ".lock").unlink()
+        (reqs / ".lock").mkdir()  # the lock cannot be opened
+        with self.assertRaises(SystemExit) as cm:
+            again()
+        self.assertIn("the request lock failed", str(cm.exception))
+        self.assertEqual(len(list(reqs.glob("*.json"))), 4)
+        (reqs / ".lock").rmdir()
+        outside = self.d / "outside-requests"
+        outside.mkdir()
+        saved = reqs.rename(reqs.with_name("saved-requests"))
+        reqs.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(SystemExit, "reached through a symlink"):
+            again()
+        self.assertEqual(list(outside.iterdir()), [])
+        reqs.unlink()
+        saved.rename(reqs)
+        (reqs / ".lock").symlink_to(outside / "lock")
+        with self.assertRaisesRegex(SystemExit, "request lock failed"):
+            again()
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_cancel_kills_the_build_and_publishes_nothing(self):
+        self._renderer()
+        st = self._doubles()
+        cfg, rec, _ = self._inputs("pb4")
+        (st / "sleep").write_text("30")
+        b = report.ReportBuild(*self._reporter(cfg, rec, "20261224-000000-reporter-00a4", self._src()))
+        b.start()
+        for _ in range(100):
+            if len(self._calls(st)) == 2:  # in the (sleeping) check
+                break
+            time.sleep(0.05)
+        t0 = time.monotonic()
+        b.cancel()
+        b.join(10)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(b.result, ("cancelled", "build cancelled"))
+        self.assertFalse((config.REPORTS / "pb4" / "20261224-000000-reporter-00a4").exists())
+        self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
+
+    def test_a_cancel_after_node_exits_still_prevents_publication(self):
+        self._renderer()
+        self._doubles()
+        cfg, rec, _ = self._inputs("pbcancel")
+        rid = "20261224-000001-reporter-00a4"
+        d, job = self._reporter(cfg, rec, rid, self._src())
+        leaks = report.page_leaks
+
+        def cancel_after_build(text, forms):
+            (d / "cancel").touch()
+            return leaks(text, forms)
+
+        with patch.object(report, "page_leaks", cancel_after_build):
+            self.assertEqual(self._publish(d, job)[0], "cancelled")
+        self.assertFalse((config.REPORTS / cfg["name"] / rid).exists())
+
+    # ------------------------------------------------------------ the Canvas route and /api guard
+
+    @staticmethod
+    def _get(path, *headers):
+        """(status, [(header, value)] as sent, body) of one GET through the UI handler on port 8765."""
+        raw = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n" + "".join(h + "\r\n" for h in headers)
+               + "Connection: close\r\n\r\n").encode()
+        out = io.BytesIO()
+
+        class Sock:
+            def makefile(self, mode, *a, **kw):
+                return io.BytesIO(raw) if "r" in mode else out
+
+            def sendall(self, data):
+                out.write(data)
+
+        web.make_ui_handler(8765)(Sock(), ("127.0.0.1", 0), None)
+        head, _, body = out.getvalue().partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").splitlines()
+        return int(lines[0].split()[1]), [tuple(x.strip() for x in l.split(":", 1)) for l in lines[1:]], body
+
+    def test_the_canvas_route_serves_only_published_pages_with_the_sandbox_headers(self):
+        self._renderer()
+        self._doubles()
+        cfg, rec, _ = self._inputs("cv1")
+        rid = "20261224-000000-reporter-00c1"
+        self.assertEqual(self._publish(*self._reporter(cfg, rec, rid, self._src()))[0], "done")
+        pub = config.REPORTS / "cv1" / rid
+        csp = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
+               "font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; "
+               "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts")
+        for lang in ("en", "uk"):
+            code, headers, body = self._get(f"/canvas/cv1/{rid}/{lang}/index.html", "Origin: https://elsewhere.example")
+            self.assertEqual((code, body), (200, (pub / lang / "index.html").read_bytes()))
+            want = {"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(body)),
+                    "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
+            self.assertEqual([(k, v) for k, v in headers if k in want], list(want.items()))  # each exactly once
+        other = config.REPORTS / "cv1" / "20261224-000001-reporter-00c2"
+        other.symlink_to(pub)  # a symlinked version with a matching record
+        (config.REPORTS / "cv1" / "requests" / f"{other.name}.json").write_text(json.dumps(rec))
+        forged = config.JOBS / "cv1" / "20261224-000002-reporter-00c3"
+        shutil.copytree(pub, forged)
+        for path in [f"/canvas/cv1/{rid}/de/index.html", f"/canvas/cv1/{rid}/en/model.json",
+                     f"/canvas/cv1/{rid}/en/index.html/x", f"/canvas/cv1/{rid}/meta.json", f"/canvas/CV1/{rid}/en/index.html",
+                     "/canvas/cv1/%2e%2e/en/index.html", f"/canvas/cv1/../{rid}/en/index.html", "/canvas/../etc/passwd",
+                     f"/canvas/cv1/{other.name}/en/index.html", f"/canvas/cv1/{forged.name}/en/index.html",
+                     f"/canvas/cv1/{forged.name}/../{rid}/en/index.html", "/canvas/cv1/requests/x/index.html"]:
+            with self.subTest(path=path):
+                self.assertEqual(self._get(path)[0], 404)
+        reports = lambda q, *h: (lambda r: (r[0], json.loads(r[2]) if r[0] == 200 else None))(self._get(f"/api/reports?{q}", *h))
+        self.assertEqual(reports("project=cv1&branch=feat/sum"), (200, {"renderer": True, "versions": [
+            {"id": rid, "branch": "feat/sum", "head": rec["head"], "built": json.loads((pub / "meta.json").read_text())["built"]}]}))
+        for q in ("project=cv1&branch=main", "project=../cv1&branch=feat/sum", "project=cv1&branch=-x", "project=cv1"):
+            self.assertEqual(reports(q), (200, {"renderer": True, "versions": []}))
+        request = config.REPORTS / "cv1" / "requests" / f"{rid}.json"
+        request.write_text(json.dumps({**rec, "base": "0" * 40}))
+        self.assertEqual(self._get(f"/canvas/cv1/{rid}/en/index.html")[0], 404)
+        self.assertEqual(reports("project=cv1&branch=feat/sum")[1]["versions"], [])
+        request.unlink()
+        self.assertEqual(self._get(f"/canvas/cv1/{rid}/en/index.html")[0], 404)
+        self.assertEqual(reports("project=cv1&branch=feat/sum")[1]["versions"], [])
+        # every /api/ path refuses another origin or cross-site fetch metadata; no such headers (local clients) is fine
+        for headers, code in [((), 200), (("Origin: http://127.0.0.1:8765", "Sec-Fetch-Site: same-origin"), 200),
+                              (("Origin: http://localhost:8765",), 200), (("Sec-Fetch-Site: none",), 200),
+                              (("Origin: http://evil.example",), 403), (("Origin: null",), 403),
+                              (("Origin: http://127.0.0.1:9999",), 403), (("Sec-Fetch-Site: cross-site",), 403),
+                              (("Sec-Fetch-Site: same-site",), 403)]:
+            with self.subTest(headers=headers):
+                self.assertEqual(reports("project=cv1&branch=feat/sum", *headers)[0], code)
+        for path in ("/api/jobs", "/api/stream?project=cv1&id=x"):
+            self.assertEqual(self._get(path, "Origin: http://evil.example")[0], 403, path)
+        self.assertEqual(self._get("/", "Origin: http://evil.example", "Sec-Fetch-Site: cross-site")[0], 200)
+
+    # ------------------------------------------------------------ the real node and renderer
+
+    def _node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        return node
+
+    def test_real_node_denies_reads_outside_and_processes_under_the_grants(self):
+        node, box = self._node(), self.d / "box"
+        box.mkdir()
+        js = ("const r=[];for(const f of [()=>require('fs').readFileSync('/etc/hosts'),"
+              "()=>require('child_process').spawnSync('/usr/bin/true')]){try{f();r.push('allowed')}"
+              "catch(e){r.push(e.code)}}require('fs').writeFileSync('ok','1');console.log(r.join(' '))")
+        out = subprocess.run([node, "--permission", f"--allow-fs-read={box}", f"--allow-fs-write={box}", "-e", js],
+                             cwd=box, capture_output=True, text=True, timeout=60)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "ERR_ACCESS_DENIED ERR_ACCESS_DENIED"), out.stderr)
+        self.assertEqual((box / "ok").read_text(), "1")
+        self._renderer(b"process.exit(3)\n")  # the real probe under the real node: grants spelled right, no network
+        cfg, rec, _ = self._inputs("pb5")
+        for net, want in (("deny", "done"), ("allow", "network allowed")):
+            with self.subTest(net=net):
+                self._doubles(net, node)
+                rid = f"20261224-00000{len(net)}-reporter-00a5"
+                status, msg = self._publish(*self._reporter(cfg, rec, rid, self._src()))
+                self.assertEqual(status, "blocked")
+                if net == "deny":  # the probe passed; this renderer exits 3
+                    self.assertIn("renderer check (en) failed; nothing published:\n== renderer check (en) (exit 3)", msg)
+                else:
+                    self.assertEqual(status, "blocked")
+                    self.assertIn(want, msg)
+
+    def test_the_real_renderer_escapes_hostile_text_in_every_field(self):
+        node = self._node()
+        self._install_real()
+        self._doubles("deny", node)
+        cfg, rec, _ = self._inputs("pb6")
+        rv = "20261224-000000-reviewer-00a6"
+        d = self._job_dir("pb6", rv, {"id": rv, "project": "pb6", "role": "reviewer", "branch": "feat/sum", "harness": "codex",
+                                      "model": "m", "started": "2026-12-24T00:00:00"}, "done")
+        x = "<x-hostile>"
+        (d / "result.md").write_text(f"Summary: x\n- [F1] major {x} `calc.py:2`\nSTATUS: done\n")
+        both = {"en": f"{x} en.", "uk": f"{x} uk."}
+        src = {"title": x, "blocks": [
+            {"id": "E1", "kind": "explain", "title": x, "meta": x, "text": both, "refs": ["C1"]},
+            {"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 2]], "title": x, "note": x},
+            {"id": "T1", "kind": "text", "title": x, "content": x, "note": x},
+            {"id": "K1", "kind": "comment", "finding": f"{rv}#F1", "label": x, "text": both, "refs": ["C1:2"]}],
+            "tours": [{"id": "walk", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": ["C1"]}]}]}
+        rid = "20261224-000000-reporter-00a6"
+        status, msg = self._publish(*self._reporter(cfg, rec, rid, src))
+        self.assertEqual(status, "done", msg)
+        for lang in ("en", "uk"):
+            page = (config.REPORTS / "pb6" / rid / lang / "index.html").read_text()
+            self.assertNotIn("<x-hostile", page)
+            self.assertTrue("\\u003cx-hostile" in page or "&lt;x-hostile" in page)
+            self.assertFalse(report.page_leaks(page, report.path_forms(cfg)))
+
+    def test_host_sandbox_exec_denies_the_network(self):
+        """Host selftest of the owner's decision: the real sandbox-exec profile and the real probe. Inside an agent
+        sandbox, sandbox_apply is not permitted for nested profiles: skipped there, verified on the host."""
+        node = self._node()
+        if not Path(report.SANDBOX_EXEC).exists():
+            self.skipTest("no sandbox-exec (not macOS)")
+        r = subprocess.run([report.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode and "sandbox_apply" in r.stderr:
+            self.skipTest("sandbox_apply is not permitted here (nested sandbox): run bin/selftest on the host")
+        box, ren = Path(os.path.realpath(self.d)) / "box", Path(os.path.realpath(self.d)) / "r.mjs"
+        box.mkdir()  # disjoint grants, as in production (vendor/<tag>/canvas-build.mjs and .staging/<tmp>/<lang>)
+        ren.write_text("")
+        b = report.ReportBuild(self.d, {})
+        code, out = report.run_node([node, "--permission", f"--allow-fs-read={ren}", f"--allow-fs-read={box}",
+                                     f"--allow-fs-write={box}", "-e", report.PROBE, str(ren), str(box)], box, b)
+        self.assertEqual((code, out.strip()), (0, "probe-ok"))
 
 
 if __name__ == "__main__":

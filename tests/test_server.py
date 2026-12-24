@@ -1,13 +1,18 @@
 """Offline tests of bin/agent with fake harnesses. Free and fast: python3 -m unittest discover ~/agent-hub/tests"""
+import hashlib
 import json
+import os
+import shutil
+import signal
 import subprocess
 import sys
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 import memory_challenge as mc
-from helpers import AGENT, Hub
+from helpers import AGENT, Hub, write_doubles
 
 HARNESSES = ["codex", "agy", "opencode"]
 
@@ -1841,6 +1846,145 @@ class ServerTest(unittest.TestCase):
         log = (self.h.hub / "logs" / "repo" / "global_log.md").read_text()
         self.assertIn(i, log)
         self.assertTrue(list((self.h.hub / "logs" / "repo").glob("*/explorer-codex-m.md")))
+
+    # ------------------------------------------------------------ Canvas reports
+
+    def _report_setup(self, real=False):
+        """A branch feat/sum, an installed renderer and a server whose sandbox-exec and node are the test doubles
+        (helpers.write_doubles); `real`: the real pinned renderer and node, network denial by the preload."""
+        g = lambda *a: subprocess.run(["git", "-C", str(self.h.repo), *a], check=True, capture_output=True, text=True,
+                                      env=self.h.git_env).stdout.strip()
+        g("checkout", "-qb", "feat/sum")
+        (self.h.repo / "calc.py").write_text("def add(a, b):\n    return b + a\n")
+        g("commit", "-qam", "fix: sum")
+        g("checkout", "-q", "-")
+        pin = json.loads((self.h.hub / "config" / "canvas.json").read_text())
+        vendor = self.h.hub / "vendor" / "context-canvas" / pin["tag"]
+        vendor.mkdir(parents=True)
+        if real:
+            with zipfile.ZipFile(os.environ["AGENT_CANVAS_ZIP"]) as z:
+                (vendor / "canvas-build.mjs").write_bytes(z.read("canvas-build.mjs"))
+        else:
+            (vendor / "canvas-build.mjs").write_bytes(b"// renderer\n")
+            (self.h.hub / "config" / "canvas.json").write_text(json.dumps(
+                {**pin, "renderer_sha256": hashlib.sha256(b"// renderer\n").hexdigest()}))
+        sbx, node, st = write_doubles(self.h.tmp, "deny" if real else None)
+        node = shutil.which("node") if real else node
+        self.pre = f"import agenthub.report as r; r.SANDBOX_EXEC = {str(sbx)!r}; r.node_path = lambda: {str(node)!r}"
+        self.h.start(pre=self.pre)
+        return g, st
+
+    def _report(self):
+        return self.h.agent("report", "feat/sum", cwd=self.h.repo).stdout.strip()
+
+    def test_agent_report_publishes_once_per_head_and_a_broken_block_keeps_the_version(self):
+        g, st = self._report_setup()
+        rid = self._report()
+        self.assertTrue(self.h.wait_status(rid, "done", 30), self.h.result(rid))
+        job, reports = self.h.job(rid), self.h.hub / "state" / "reports" / "repo"
+        self.assertEqual((job["role"], job["branch"], job["route"]["slot"], [Path(i).name for i in job["inputs"]]),
+                         ("reporter", "feat/sum", "main", ["facts.json"]))
+        self.assertIn("published the Canvas report of feat/sum: http://127.0.0.1:", self.h.result(rid))
+        pub = reports / rid
+        self.assertEqual(sorted(str(p.relative_to(pub)) for p in pub.rglob("*") if p.is_file()),
+                         ["en/index.html", "en/review.json", "meta.json", "uk/index.html", "uk/review.json"])
+        self.assertNotIn("<script>alert(1)", (pub / "en" / "index.html").read_text())
+        self.assertEqual(json.loads((reports / "requests" / f"{rid}.json").read_text())["head"], g("rev-parse", "feat/sum"))
+        self.assertIn("already published for", self._report())
+        g("checkout", "-q", "feat/sum")
+        (self.h.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        g("commit", "-qam", "fix: order")
+        g("checkout", "-q", "-")
+        before = {p: p.read_bytes() for p in pub.rglob("*") if p.is_file()}
+        (self.h.fake_state / "report-bad").write_text("x")
+        rid2 = self._report()
+        self.assertTrue(self.h.wait_status(rid2, "blocked", 30), self.h.result(rid2))
+        self.assertIn("canvas-report refused: blocks[1].path", self.h.result(rid2))
+        self.assertRegex(self.h.result(rid2), r"\nSTATUS: blocked — canvas-report refused")
+        self.assertFalse((reports / rid2).exists())
+        self.assertEqual({p: p.read_bytes() for p in pub.rglob("*") if p.is_file()}, before)
+        self.assertEqual(self._report(), rid2)  # the blocked one is fixed with agent reply, under the same id
+        (self.h.fake_state / "report-bad").unlink()
+        self.h.agent("reply", rid2, "REPORTAGAIN with a path of the repository")
+        self.assertTrue(self.h.wait_status(rid2, "done", 30), self.h.result(rid2))
+        self.assertTrue((reports / rid2 / "uk" / "index.html").exists())
+        r = self.h.agent("reply", rid2, "again", check=False)
+        self.assertIn("already published (versions are immutable)", r.stderr)
+        r = self.h.agent("report", "feat/sum", cwd=self.h.repo, env={"AGENT_JOB_ID": rid}, check=False)
+        self.assertIn("project-owner", r.stderr)
+        self.assertIn("give an orchestrator id", self.h.agent("report", rid, check=False).stderr)
+        self.assertIn("no local branch", self.h.agent("report", "feat/none", cwd=self.h.repo, check=False).stderr)
+
+    def test_a_report_build_runs_beside_other_jobs_survives_a_restart_and_cancels(self):
+        g, st = self._report_setup()
+        (st / "sleep").write_text("3")
+        rid = self._report()
+        calls = lambda: len((st / "calls.jsonl").read_text().splitlines()) if (st / "calls.jsonl").exists() else 0
+        end = time.time() + 30
+        while calls() < 2 and time.time() < end:  # the probe ran, the check sleeps: the build is under way
+            time.sleep(0.1)
+        other = self.h.delegate()
+        self.assertTrue(self.h.wait_status(other, "done", 15))
+        self.assertEqual(self.h.status(rid), "running")
+        self.h.stop()  # the build is cancelled; status stays running; the next server builds again
+        self.assertEqual(self.h.status(rid), "running")
+        (st / "sleep").unlink()
+        self.h.start(pre=self.pre)
+        self.assertTrue(self.h.wait_status(rid, "done", 30), self.h.result(rid))
+        self.assertEqual(self.h.job(rid)["turn"], 1)  # the agent turn did not run again
+        self.assertEqual(list((self.h.hub / "state" / "reports" / ".staging").iterdir()), [])
+        g("checkout", "-q", "feat/sum")
+        (self.h.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        g("commit", "-qam", "fix: order")
+        g("checkout", "-q", "-")
+        (st / "sleep").write_text("30")
+        n, rid2 = calls(), self._report()
+        while calls() < n + 2 and time.time() < end + 30:
+            time.sleep(0.1)
+        self.h.agent("cancel", rid2)
+        self.assertTrue(self.h.wait_status(rid2, "cancelled", 15), self.h.status(rid2))
+        self.assertFalse((self.h.hub / "state" / "reports" / "repo" / rid2).exists())
+
+    def test_a_reload_waits_for_the_cancelled_build_so_no_node_outlives_the_server(self):
+        """`agent server reload` while a build has started node but not yet recorded it (held open here by a slow
+        Timer, test only): the server joins the build, which then kills node, before it exits."""
+        _, st = self._report_setup()
+        self.h.stop()
+        mark = self.h.tmp / "window"
+        hold = ("; import threading as T, types, time, pathlib; n = [0]; r.threading = types.SimpleNamespace(Timer="
+                f"lambda *a: (n.append(1), len(n) == 3 and (pathlib.Path({str(mark)!r}).touch(), time.sleep(3)), "
+                "T.Timer(*a))[-1])")  # the second node run (the check, after the probe)
+        (st / "sleep").write_text("30")
+        self.h.start(pre=self.pre + hold)
+        self._report()
+        calls = lambda: [json.loads(l) for l in (st / "calls.jsonl").read_text().splitlines()] \
+            if (st / "calls.jsonl").exists() else []
+        end = time.time() + 30
+        while not (mark.exists() and len(calls()) >= 2) and time.time() < end:
+            time.sleep(0.05)
+        pid = calls()[-1]["pid"]
+        try:
+            self.h.server.send_signal(signal.SIGHUP)
+            self.assertEqual(self.h.server.wait(timeout=30), 3)
+            self.h.server = None
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        finally:
+            try:
+                os.killpg(pid, signal.SIGKILL)  # a node that outlived the server
+            except OSError:
+                pass
+
+    def test_agent_report_with_the_real_renderer(self):
+        if not os.environ.get("AGENT_CANVAS_ZIP") or not shutil.which("node"):
+            self.skipTest("needs AGENT_CANVAS_ZIP (the real renderer ZIP) and node")
+        self._report_setup(real=True)
+        rid = self._report()
+        self.assertTrue(self.h.wait_status(rid, "done", 60), self.h.result(rid))
+        for lang in ("en", "uk"):
+            page = (self.h.hub / "state" / "reports" / "repo" / rid / lang / "index.html").read_text()
+            self.assertNotIn("<script>alert(1)", page)
+            self.assertIn("\\u003cscript>alert(1)", page)
 
 
 if __name__ == "__main__":

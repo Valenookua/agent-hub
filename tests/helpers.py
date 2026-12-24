@@ -22,6 +22,7 @@ class Hub:
             shutil.copytree(HUB_SRC / "config" / sub, self.hub / "config" / sub)
         shutil.copy(HUB_SRC / "config" / "models.md", self.hub / "config" / "models.md")
         shutil.copy(HUB_SRC / "config" / "routing.json", self.hub / "config" / "routing.json")
+        shutil.copy(HUB_SRC / "config" / "canvas.json", self.hub / "config" / "canvas.json")
         # work organisations live in the machine's local.json; tests use made-up ones
         (self.hub / "local.json").write_text(json.dumps({"work": {"github_orgs": ["example-corp", "example-labs"], "paths": [],
                                                                   "forbidden_harnesses": ["claude-code"]},
@@ -55,15 +56,18 @@ class Hub:
             g("remote", "add", "origin", remote)
         return repo
 
-    def agent(self, *args, check=True, env=None):
+    def agent(self, *args, check=True, env=None, cwd=None):
         r = subprocess.run([sys.executable, str(AGENT), *map(str, args)], capture_output=True, text=True,
-                           env={**self.env, **(env or {})})
+                           env={**self.env, **(env or {})}, cwd=cwd)
         if check and r.returncode != 0:
             raise AssertionError(f"agent {' '.join(map(str, args))} failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
         return r
 
-    def start(self):
-        self.server = subprocess.Popen([sys.executable, str(AGENT), "server", "run"], env=self.env,
+    def start(self, pre=None):
+        """Start the server; `pre`: Python run in the server process before it starts (test doubles only)."""
+        cmd = [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(HUB_SRC / 'lib')!r}); {pre}; "
+               "from agenthub.cli import main; main()"] if pre else [sys.executable, str(AGENT)]
+        self.server = subprocess.Popen([*cmd, "server", "run"], env=self.env,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             if (self.hub / "state" / "run" / "server.pid").exists():
@@ -126,3 +130,68 @@ class Hub:
         f = self.fake_state / "calls.jsonl"
         rows = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
         return [r for r in rows if harness is None or r["harness"] == harness]
+
+
+# Canvas report doubles, written at test time and patched in by tests only (production has no bypass):
+# sandbox-exec records its profile and runs node, optionally with a preload that stands in for the kernel's network
+# denial; node records its calls and acts like the renderer (flags in its state folder change what it does).
+SBX = """#!{PY} -I
+import json, os, sys
+with open({CALLS!r}, "a") as f:
+    f.write(json.dumps(sys.argv[1:3]) + "\\n")
+node, *rest = sys.argv[3:]
+pre = {PRE!r}
+os.execv(node, [node, *(["--allow-fs-read=" + pre, "--require", pre] if pre else []), *rest])
+"""
+NET = {"deny": "require('net').Server.prototype.listen=function(){process.nextTick(()=>this.emit('error',"
+               "Object.assign(new Error('listen EPERM'),{code:'EPERM'})));return this}",
+       "allow": "require('net').Server.prototype.listen=function(...a){const cb=a.find(x=>typeof x==='function');"
+                "process.nextTick(()=>cb&&cb());return this}"}
+NODE = """#!{PY} -I
+import json, os, sys, time
+from pathlib import Path
+from urllib.parse import quote
+state = Path({STATE!r})
+with open(state / "calls.jsonl", "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ), "pid": os.getpid()}) + "\\n")
+flag = lambda n: (state / n).exists()
+if flag("old-node"):  # a node without the stable --permission flag
+    print(sys.argv[0] + ": bad option: --permission")
+    sys.exit(9)
+a = sys.argv[5:]
+if a[0] == "-e":
+    print("network allowed" if flag("probe-bad") else "probe-ok")
+    sys.exit(1 if flag("probe-bad") else 0)
+if flag("sleep"):
+    time.sleep(float((state / "sleep").read_text() or "30"))
+if flag("flood"):
+    sys.stdout.write("x" * (10 << 20))
+    sys.exit(0)
+doc = json.loads(Path("review.json").read_text())
+if "--check" in a:
+    print(f"review.json: block C1 is broken in {os.getcwd()}" if flag("check-fail") else "ok")
+    sys.exit(1 if flag("check-fail") else 0)
+out = Path(a[a.index("--out") + 1])
+out.mkdir(parents=True)
+page = "<title>" + doc["title"].replace("<", "&lt;") + "</title><script>" + json.dumps(doc).replace("<", "\\\\u003c")
+enc = quote(os.getcwd(), safe="").replace("%2F", "%2f", 1)  # slashes encoded too, mixed hex case
+(out / "index.html").write_text(page + "</script>" + (os.getcwd() if flag("leak") else enc if flag("leak-url") else ""))
+(out / "model.json").write_text(json.dumps({"root": os.getcwd()}))
+(out / "split.html").write_text("x")
+print(out.resolve() / "index.html")
+"""
+
+
+def write_doubles(folder, net=None):
+    """The sandbox-exec and node doubles in `folder`, their state in folder/fake: (sandbox-exec, node, state)."""
+    st = folder / "fake"
+    st.mkdir(parents=True, exist_ok=True)
+    pre = None
+    if net:
+        (folder / "net.js").write_text(NET[net])
+        pre = str(folder / "net.js")
+    for name, text in (("sandbox-exec", SBX), ("node", NODE)):
+        (folder / name).write_text(text.replace("{PY}", sys.executable).replace("{CALLS!r}", repr(str(st / "sbx.jsonl")))
+                                   .replace("{PRE!r}", repr(pre)).replace("{STATE!r}", repr(str(st))))
+        (folder / name).chmod(0o755)
+    return folder / "sandbox-exec", folder / "node", st

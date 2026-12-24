@@ -3,6 +3,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from .jobs import *  # noqa: F401,F403
 from .live import *  # noqa: F401,F403
 from .projects import *  # noqa: F401,F403
 from .prompts import *  # noqa: F401,F403
+from .report import *  # noqa: F401,F403
 from .routing import *  # noqa: F401,F403
 from .stats import *  # noqa: F401,F403
 from .usage import *  # noqa: F401,F403
@@ -177,9 +179,7 @@ def line_kind(path):
 def branch_lines(repo, branch):
     """Added + deleted lines of a whole branch since it left the base branch (local main, else master, else the
     remote's default; diff from their merge-base), per kind (code, tests, docs), or None if unknown."""
-    ref = next((b for b in ("refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD")
-                if git(repo, "rev-parse", "--verify", "--quiet", b).returncode == 0), None)
-    base = ref and git(repo, "merge-base", ref, branch).stdout.strip()
+    base = branch_base(repo, branch)
     if not base:
         return None
     r = git(repo, "diff", "--numstat", base, branch)
@@ -322,6 +322,10 @@ def reap(r, forced=None, failure=None):
         status = "failed"
     else:
         status = "done"
+    if job.get("role") == "reporter" and status == "done":  # its build runs in a thread; the job stays running
+        r["build"] = ReportBuild(d, job)
+        r["build"].start()
+        return True
     job.setdefault("runs", []).append(run_record(d, job, status))
     save_job(d, job)
     if job.get("role") == "orchestrator" and status in FINAL:
@@ -329,6 +333,19 @@ def reap(r, forced=None, failure=None):
         for p in pipeline_problems(job["project"], job["id"]):
             append(d / "result.md", f"\n\nSERVER: pipeline rule: {p}\n")
         append(d / "result.md", "\n\nSERVER: usage of this task (orchestrator and all its jobs)\n\n" + usage_text(s) + "\n")
+    finish(d, job, status)
+
+
+def finish_build(r):
+    """A reporter's build ended: its outcome goes into the result, then the run record and finish() as in reap()."""
+    d, job = r["d"], r["job"]
+    status, msg = r["build"].result
+    if r["build"].cancelled and status != "done":
+        status, msg = "cancelled", "build cancelled"
+    append(d / "result.md", f"\n\nSERVER: {msg}\n" + (f"\nSTATUS: blocked — {msg.splitlines()[0]}\n"
+                                                      if status == "blocked" else ""))
+    job.setdefault("runs", []).append(run_record(d, job, status))
+    save_job(d, job)
     finish(d, job, status)
 
 
@@ -537,9 +554,11 @@ def recover(running):
             continue
         if status == "running" and cfg and finished_output(d, job.get("harness")):
             # the harness finished while no server was watching: collect its result normally
-            reap({"p": Adopted(pid or 0), "d": d, "job": job, "files": (), "adopted": True,
-                  "workdir": Path(job.get("workdir") or cfg["repo"]),
-                  "before": tuple(job["git_before"]) if job.get("git_before") else None})
+            r = {"p": Adopted(pid or 0), "d": d, "job": job, "files": (), "adopted": True,
+                 "workdir": Path(job.get("workdir") or cfg["repo"]),
+                 "before": tuple(job["git_before"]) if job.get("git_before") else None}
+            if reap(r):
+                running.append(r)  # a reporter's build starts again
             log(f"collected {d.name} after restart")
             continue
         why = "server stopped" if status == "interrupted" else "server crashed or the Mac restarted"
@@ -681,14 +700,22 @@ def serve():
     DRAIN.unlink(missing_ok=True)
     running, rr = [], [None]
     agy_next = [0.0]
+    shutil.rmtree(REPORTS / ".staging", ignore_errors=True)  # builds a stopped server left behind
     recover(running)
     log(f"server up pid={os.getpid()}")
     if UI_PORT:
         start_ui(UI_PORT)
     while not stop:
         for r in running[:]:
-            if r["p"].poll() is not None:
-                reap(r)
+            if b := r.get("build"):
+                if (r["d"] / "cancel").exists():
+                    b.cancel()
+                if b.is_alive():
+                    continue
+                finish_build(r)
+            elif r["p"].poll() is not None:
+                if reap(r):
+                    continue
             elif (r["d"] / "cancel").exists():
                 kill(r); reap(r, "cancelled")
             elif hf := local_startup_failure(r):
@@ -718,10 +745,15 @@ def serve():
         for r in running:
             for f in r["files"]:
                 f.close()
+            if r.get("build"):  # status stays running: the next server builds again; join: no node outlives it
+                r["build"].cancel(); r["build"].join(5)
         PIDFILE.unlink(missing_ok=True)
         log(f"reload: exiting, {len(running)} running job(s) left for the next server to adopt")
         sys.exit(3)  # non-zero: launchd (KeepAlive SuccessfulExit=false) starts the new code at once
     for r in running:
+        if r.get("build"):  # the harness has ended: cancel the build, status stays running for recovery
+            r["build"].cancel(); r["build"].join(5)
+            continue
         kill(r); interrupt(r, "server stopped")
     PIDFILE.unlink(missing_ok=True)
     log("server down")

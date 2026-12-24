@@ -1,0 +1,7 @@
+{
+  "_doc": "The context-canvas renderer for Canvas reports, pinned: bin/install.sh downloads this ZIP, checks sha256 (the ZIP) and renderer_sha256 (canvas-build.mjs) and unpacks it into ~/agent-hub/vendor/context-canvas/<tag>/. Never vendored, no npm. Upgrade only by changing tag, url and both digests together.",
+  "tag": "v0.1.0-beta.3",
+  "url": "https://github.com/progerzua/context-canvas/releases/download/v0.1.0-beta.3/context-canvas-renderer-0.1.0-beta.3.zip",
+  "sha256": "5eeae8981845e85d5856872bde29351b3cce07942843f71ffa0927664ecf56a8",
+  "renderer_sha256": "ab8ec50ad09e40a5b3763fefa5499e7dac2959462532bb0a9d51a18b76dd915f"
+}

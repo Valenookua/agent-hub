@@ -59,7 +59,13 @@ ROLES = {  # role -> (skill, writes code?)
     "researcher": ("research", True),
     "reviewer": ("review", False),
     "tracker": ("tracker", False),  # Jira via the Atlassian MCP; work projects only, started by the project-owner
+    "reporter": ("canvas-report", False),  # Canvas report of a branch; started by `agent report` only
 }
+
+
+REPORTS = STATE / "reports"  # canvas reports: requests/ (provenance), published versions, .staging (server only)
+VENDOR = HOME / "vendor" / "context-canvas"  # <tag>/canvas-build.mjs, unpacked by bin/install.sh
+CANVAS_FILE = CONFIG / "canvas.json"  # the renderer's pinned tag, url and digests
 
 
 FINAL = {"done", "blocked", "failed", "timeout", "cancelled", "rejected"}
@@ -84,7 +90,7 @@ CLAUDE = os.environ.get("CLAUDE_BIN", "claude")
 
 # Roles claude-code may play. Not orchestrator: harness_cmd runs claude-code without the job-file sandbox an
 # orchestrator needs. Not tracker: it is for work projects. Work repositories may forbid it entirely (local.json).
-CLAUDE_ROLES = {"analyst", "explorer", "architect", "implementer", "reviewer", "researcher"}
+CLAUDE_ROLES = {"analyst", "explorer", "architect", "implementer", "reviewer", "researcher", "reporter"}
 
 
 CLAUDE_READ_TOOLS = ["Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",

@@ -31,6 +31,7 @@ A machine can replace it with **`~/agent-hub/routing.local.json`** (not in the r
 | reviewer | second | agy `gemini-4-neon-xhigh` → opencode `gemini-4-neon` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high → opencode `mai-code-2` high |
 | reviewer | third | opencode `mai-code-2` high → opencode `kimi-k3.1-pro` high → claude-code `claude-opus-5-5` high → codex `gpt-6.2-sol` high |
 | tracker | main | codex `gpt-6-luna` medium → agy `gemini-4-hydrogen-high` → opencode `mai-code-2` medium |
+| reporter | main | claude-code `claude-opus-5-5` xhigh → agy `gemini-4-neon-high` → codex `gpt-6.2-sol` high → opencode `gemini-4-neon` high |
 
 Constraints: `reviewer.main` other_family_than ['implementer.main', 'researcher.main']; `reviewer.second` other_family_than ['implementer.main', 'researcher.main'], not_same_model_as reviewer.main; `reviewer.third` not_same_model_as ['reviewer.main', 'reviewer.second']; `architect.helper` other_family_than architect.main; `implementer.helper` other_family_than implementer.main; `researcher.helper` other_family_than researcher.main
 <!-- routing:end -->

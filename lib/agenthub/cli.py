@@ -19,16 +19,20 @@ Commands:
   agent reply <id> "message"       continue a finished/blocked job in the same agent session (keeps its context)
   agent jobs [--project P]         list jobs
   agent cancel <id>                cancel a queued or running job
+  agent report <orch-id|branch>    Canvas report of an accepted branch (project-owner); prints the job id
   agent check <orchestrator-id>    pipeline rules the server checks on the result (reviews, size budget)
 Only the Python standard library is used.
 """
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import plistlib
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -40,6 +44,7 @@ from .jobs import *  # noqa: F401,F403
 from .live import *  # noqa: F401,F403
 from .projects import *  # noqa: F401,F403
 from .prompts import *  # noqa: F401,F403
+from .report import _real
 from .routing import *  # noqa: F401,F403
 from .server import *  # noqa: F401,F403
 from .stats import *  # noqa: F401,F403
@@ -178,6 +183,8 @@ def cmd_project(a):
 def cmd_delegate(a):
     if a.role not in ROLES:
         sys.exit(f"unknown role {a.role}; one of {', '.join(ROLES)}")
+    if a.role == "reporter":
+        sys.exit("reporters are started with `agent report <orchestrator-id|branch>` (project-owner)")
     cfg = project_for_path(a.repo)
     if not cfg:
         sys.exit(f"{Path(a.repo).resolve()} is not a registered project; the project-owner runs `agent project add`")
@@ -280,11 +287,47 @@ def cmd_wait(a):
         sys.exit(2)
 
 
+@contextlib.contextmanager
+def request_lock(p):
+    """The project's report request lock (`with request_lock(p):`), held from a head check to the job's `queued` by
+    every `agent report` and reporter reply; no lock, no request."""
+    reqs = REPORTS / p / "requests"
+    with contextlib.ExitStack() as cleanup:
+        try:
+            if not PROJ.fullmatch(p) or not _real(reqs):
+                raise OSError("invalid project or requests folder reached through a symlink")
+            reqs.mkdir(parents=True, exist_ok=True)
+            lock = os.open(reqs / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            cleanup.callback(os.close, lock)
+            if not stat.S_ISREG(os.fstat(lock).st_mode):
+                raise OSError("the request lock is not a regular file")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as e:
+            sys.exit(f"refused: the request lock failed ({e})")
+        yield
+
+
+def head_owner(p, branch, head, skip=None):
+    """The request that holds a branch head: published, or its job not failed, cancelled, timed out or rejected (only
+    a missing status file means a request that stopped before `queued`); None if none does."""
+    for f in sorted((REPORTS / p / "requests").glob("*.json")):
+        rec = report_record(p, f.stem)
+        if f.stem != skip and rec and (rec["branch"], rec["head"]) == (branch, head):
+            status = read(JOBS / p / f.stem / "status", None)
+            if os.path.lexists(REPORTS / p / f.stem) or (
+                    status is not None and status.strip() not in ("failed", "cancelled", "timeout", "rejected")):
+                return f.stem
+    return None
+
+
 def cmd_reply(a):
     d = find_job(a.id)
     if not d:
         sys.exit(f"no such job: {a.id}")
     with job_lock(d):  # two replies at once: the second sees `queued` and stops
+        if (load_job(d) or {}).get("role") == "reporter":
+            with request_lock(d.parent.name):  # against `agent report` for the same head
+                return reply_locked(a, d)
         reply_locked(a, d)
 
 
@@ -295,9 +338,16 @@ def reply_locked(a, d):
         sys.exit(f"job is {st}; reply works on done, blocked, failed or timeout jobs")
     if not job.get("session") and not job.get("not_started"):
         sys.exit("this job has no saved agent session; delegate a new job instead")
+    if job.get("role") == "reporter" and os.environ.get("AGENT_JOB_ID"):
+        sys.exit("refused: a reporter is continued by the project-owner only")
+    if job.get("role") == "reporter" and os.path.lexists(REPORTS / d.parent.name / d.name):
+        sys.exit("refused: already published (versions are immutable); `agent report` makes a new one for a new head")
     why = validate(job, d)[1]  # the server checks again before it starts the turn
     if why:
         sys.exit(f"refused: {why}")
+    rec = job.get("role") == "reporter" and report_record(d.parent.name, d.name)
+    if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name)):
+        sys.exit(f"refused: {other} holds this head now; a reply would build a second version")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
     if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
         sys.exit(f"the previous turn's process {job['pid']} is still running (it holds the agent session); "
@@ -314,6 +364,57 @@ def reply_locked(a, d):
     write_atomic(d / "pending_reply.json", json.dumps(msg, indent=2))
     (d / "status").write_text("queued")
     print(f"{a.id} queued for turn {job.get('turn', 1) + 1}; wait on the same id")
+
+
+def cmd_report(a):
+    """Queue a reporter for a branch's head (one version per head) with its provenance record and facts.json."""
+    if os.environ.get("AGENT_JOB_ID"):
+        sys.exit("refused: `agent report` is run by the project-owner, not by a job")
+    d = find_job(a.target) if JOB_ID.fullmatch(a.target) else None
+    root = load_job(d) if d else None
+    if JOB_ID.fullmatch(a.target) and (root or {}).get("role") != "orchestrator":
+        sys.exit("give an orchestrator id, or a branch of the project in the current folder")
+    if d and not PROJ.fullmatch(d.parent.name):
+        sys.exit("reports need a project name of a-z, 0-9, '.' and '-'")
+    cfg = load_project(d.parent.name) if d else project_for_path(Path.cwd())
+    if not cfg:
+        sys.exit("the current folder is not a registered project")
+    p, repo = cfg["name"], cfg["repo"]
+    branch = a.target if not root else root.get("branch")
+    if root and not branch:
+        branches = {j["branch"] for _, j in task_jobs(p, root=root["id"])
+                    if j.get("role") in ("implementer", "researcher") and j.get("branch")}
+        branch = branches.pop() if len(branches) == 1 else None
+    head = valid_branch(branch) and git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}").stdout.strip()
+    base = head and branch_base(repo, head)
+    why = (not PROJ.fullmatch(p) and "reports need a project name of a-z, 0-9, '.' and '-'") or \
+        (not base and f"no local branch of {a.target} with a base branch") or \
+        verified_renderer()[1] or (not candidates("reporter", "main", p) and "routing has no candidates for reporter.main")
+    if why:
+        sys.exit(f"cannot report: {why}")
+    reqs = REPORTS / p / "requests"
+    with request_lock(p):
+        if other := head_owner(p, branch, head):
+            return print(f"already published for {head[:12]}: {report_url(p, other)}"
+                         if os.path.lexists(REPORTS / p / other) else other)
+        rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
+        rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
+        pairs = branch_jobs(p, rec)
+        d.mkdir(parents=True)
+        (d / "facts.json").write_text(json.dumps({**rec, "findings": [
+            {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
+                                                                  "commits", "commits_exact")}} for f in task_findings(p, pairs)],
+            "tasks": sorted({str(LOGS / p / "tasks" / t) for _, j in pairs for t in job_task_files(p, j)}),
+            "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
+            indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
+        write_atomic(reqs / f"{rid}.json", json.dumps(rec))
+        (d / "job.json").write_text(json.dumps({
+            "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
+            "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch, "inputs": [str(d / "facts.json")],
+            "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); your only input is facts.json.",
+            "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
+        write_atomic(d / "status", "queued")
+        print(rid)
 
 
 def cmd_jobs(a):
@@ -765,6 +866,8 @@ def main():
     s = sub.add_parser("jobs"); s.add_argument("--project"); s.add_argument("--last", type=int, default=20)
     s.set_defaults(fn=cmd_jobs)
     s = sub.add_parser("cancel"); s.add_argument("id"); s.set_defaults(fn=cmd_cancel)
+    s = sub.add_parser("report", help="Canvas report of an accepted branch (project-owner): orchestrator id or branch")
+    s.add_argument("target"); s.set_defaults(fn=cmd_report)
     s = sub.add_parser("resign", help="re-sign the unpushed commits of a branch (signing: later projects); run by the user")
     s.add_argument("project"); s.add_argument("--branch"); s.add_argument("--onto", help="base, default origin/HEAD")
     s.add_argument("--yes", action="store_true"); s.set_defaults(fn=cmd_resign)
@@ -793,7 +896,7 @@ def main():
     a = ap.parse_args()
     problem = work_policy()["problem"]
     if problem:  # nothing that starts work or classifies a project; reading, stopping and cancelling still work
-        if a.fn in (cmd_delegate, cmd_reply) or (a.fn is cmd_project and (
+        if a.fn in (cmd_delegate, cmd_reply, cmd_report) or (a.fn is cmd_project and (
                 a.action == "add" or (a.action == "set" and (a.tags is not None or a.add_tag or a.remove_tag)))):
             sys.exit(f"refused: {problem}")
         print(f"warning: {problem}; jobs are blocked until it is fixed", file=sys.stderr)

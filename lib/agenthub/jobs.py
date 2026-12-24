@@ -201,6 +201,10 @@ def validate(job, d):
     """The job folder is writable by orchestrators, so re-check everything before running it: (cfg, None) to run;
     (None, why) when it is forged or broken (rejected); (cfg, why) when the harness or role rules (tag policies,
     local.json) forbid it now (blocked: `agent reply` starts it once allowed)."""
+    if job.get("role") == "reporter":
+        from .report import report_job_record
+        if not report_job_record(d, job):
+            return None, "no provenance record matches this reporter job"
     cfg = load_project(d.parent.name)
     if not cfg:
         return None, "project is not registered"

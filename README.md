@@ -16,8 +16,9 @@ config/                     ← you edit, agents only read (the built copy in ~/
   routing.json              harness/model priority per role and slot (the server's source of truth)
   models.md                 explanations, rules, a table generated from routing.json
   limits.json               parallel jobs per harness, applied without a restart
-  roles/<role>.md           project-owner, orchestrator, analyst, explorer, architect, researcher, implementer, reviewer, tracker
-  skills/<name>.md          flat skills: project-owner, spec, explore, design, research, implement, review, feature-dev, tracker
+  canvas.json               the pinned Canvas renderer: context-canvas release tag, ZIP URL, sha256 of the ZIP and the renderer
+  roles/<role>.md           project-owner, orchestrator, analyst, explorer, architect, researcher, implementer, reviewer, tracker, reporter
+  skills/<name>.md          flat skills: project-owner, spec, explore, design, research, implement, review, feature-dev, tracker, canvas-report
 bin/
   agent                     entry point of the delegation server (login service); code in lib/agenthub/
   ui.html                   the web panel page
@@ -37,6 +38,7 @@ lib/agenthub/               server code, modules in dependency order (each impor
   stats.py                  role statistics: findings that held up, success rate, rework (agent stats)
   live.py                   readable live output (agent tail, the Live tab)
   web.py                    web panel (read-only, localhost)
+  report.py                 Canvas reports: the pinned renderer, the reporter's checked input, sandboxed builds, versions
   server.py                 server: start, finish, fallback, recovery, scheduler, main loop
   cli.py                    commands and argparse
 tests/                      offline tests with fake harnesses, CLI contract, live memory test
@@ -48,9 +50,11 @@ local.example.json          template for ~/agent-hub/local.json
   local.json                private: work repositories and harnesses forbidden there, the OpenCode provider
   routing.local.json        optional, private: this machine's routing; replaces config/routing.json as a whole
   bin -> <repo>/bin         so ~/agent-hub/bin/agent keeps working
+  vendor/context-canvas/<tag>/  the Canvas renderer, unpacked by install.sh after both digests matched
   state/                    ← written by the server
     jobs/<project>/<id>/    job queue
     worktrees/<project>/    agent branches
+    reports/<project>/      Canvas reports: <reporter-id>/ (published once), requests/ (provenance), diagnostics/
     run/                    service pid and log
   logs/<project>/           ← journals, the agents' shared memory
     project.md              goals, architecture, priorities (kept by the project-owner)
@@ -132,13 +136,46 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 
 - `agent ui` — web panel at http://127.0.0.1:8765/ (read-only, local only): the job tree per project with status, model, duration and cost; per job the result, turns, prompt and a live activity log; a Branches view lists the branches jobs ran on with their tasks, time, cost and local git state (open · ahead N · signed / unsigned / mixed — signed = signature present, not verified; gone; rejected). Port: `AGENT_UI_PORT`, `0` turns it off.
   Hierarchy: project → task (brief from `logs/<project>/tasks/`, a click shows the file) → orchestrator → steps by role. Several attempts of one role (other harnesses, retries) fold into one row like `implementer ×4` with a chip per attempt. A job continued with `agent reply` appears once per turn, where that turn ran. Jobs without a brief go to "Other jobs".
-  Task view: pipeline progress, flow graph, findings, resources; needs-attention panel, search and filters, browser notifications, role statistics, quota bar. Per project a branch filter shows only the tasks and jobs on a branch (a job records one branch when it first starts: `--branch`, else the checkout; its later turns and fallbacks stay on it; older jobs fall back to their worktree or task file, else "unknown"), and a click on the project's name opens its overview: totals over its tasks for a period as `agent usage` counts them, per model and per role, with the findings table of `agent stats --project`, optionally for one branch. Markdown in results, turns and prompts ("raw text" shows the plain text). The page is `bin/ui.html`, read on every request: panel edits need no restart.
+  Task view: pipeline progress, flow graph, findings, resources; needs-attention panel, search and filters, browser notifications, role statistics, quota bar. Per project a branch filter shows only the tasks and jobs on a branch (a job records one branch when it first starts: `--branch`, else the checkout; its later turns and fallbacks stay on it; older jobs fall back to their worktree or task file, else "unknown"), and a click on the project's name opens its overview: totals over its tasks for a period as `agent usage` counts them, per model and per role, with the findings table of `agent stats --project`, optionally for one branch. With a branch picked, the overview's **Canvas** tab shows the branch's report (see Canvas reports). Markdown in results, turns and prompts ("raw text" shows the plain text). The page is `bin/ui.html`, read on every request: panel edits need no restart.
 - The **Live** tab — the harness's live stream (SSE): commands, their output, model messages, edits, errors; "follow" keeps the scroll at the bottom.
 - `agent tail <id>` — the same in the terminal, in colour (`--new` only new lines, `--no-color`); exits when the job ends.
 - `agent wait <id>` for an orchestrator shows its `progress.md` and child jobs.
 - `agent quota [--probe]`, `agent usage <orchestrator-id | task file>`, `agent stats [--project <p>] [--days N]`.
 - `agent check <orchestrator-id>` — the pipeline rules the server flags when the orchestrator finishes (reviews, size budget).
 - Logs: every job writes a `Summary:` line (the first line of its result); the server adds status, duration, cost and the failure reason (`PROBLEM:`).
+
+## Canvas reports
+
+`agent report <orchestrator-id|branch>` (the project-owner, after accepting a branch; the branch form uses the project of the current folder) queues a **reporter** for the branch's current head and prints its id. There is one version per head: asking again prints the published URL, or the id of the reporter already queued, running or blocked for it. A reporter that failed, was cancelled, timed out or was rejected, or a request that stopped before it was queued, is requested anew. Requests of a project run one at a time (a lock in `state/reports/<project>/requests/`); without that lock nothing is queued. `agent reply` to a reporter takes the same lock and is refused while another request holds that head (published or still active).
+
+- The reporter is read-only. Its only input is `facts.json` (branch, base, head, findings with their ledger outcomes, task and result files), and it returns one ```` ```json canvas-report ```` block (format: `config/skills/canvas-report.md`). It writes no files.
+- The server rebuilds each language's page input from that block through an allowlist, before any renderer process starts:
+  - code excerpts are read from git at the recorded head (regular UTF-8 files only), with the lines the branch added marked;
+  - finding cards get their badge, author and ledger line from the ledger, and every settled finding needs exactly one card;
+  - model text is escaped, and local paths become `<repo>`, `<hub>` or `~`;
+  - names of other projects and of work organisations or folders are refused, naming only the field; if `local.json` cannot be read, the build is refused (the policy is unknown) until it is fixed and the reporter gets `agent reply`.
+- Build:
+  - the renderer pinned in `config/canvas.json` is checked against its digest before every run;
+  - it runs under `/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)'` and Node's permission model (the stable `--permission` flag: Node ≥ 22.13 or ≥ 23.5, tested with 24.10; an older node refuses the build, there is no `--experimental-permission` fallback): it may read the renderer and its staging folder and write only that folder; no child processes or workers;
+  - a probe under the same sandbox checks both before every build. If `sandbox-exec` is missing or cannot apply its profile, or the probe fails, the build is refused; there is no unsandboxed fallback;
+  - the environment is minimal; each run has 60 s and 64 KiB of output, the whole build 150 s;
+  - the build runs in a server thread, so other jobs go on meanwhile.
+- Publication:
+  - the server requires a matching owner request in `state/reports/<project>/requests/` before it starts the reporter job or builds its pages;
+  - a page that holds a local path (plain, JSON-escaped or percent-encoded in any form) is not published;
+  - one rename into `state/reports/<project>/<reporter-id>/` (`meta.json`, `en|uk/review.json`, `en|uk/index.html`), never replaced;
+  - a failed build keeps earlier versions; the job ends `blocked` with a short, scrubbed excerpt, and the full capped output goes to `diagnostics/<id>.log`;
+  - `agent reply <id> "…"` lets the reporter fix its block, and the server rebuilds under the same id.
+- Reading:
+  - in the web panel, a branch's overview has a **Canvas** tab next to Overview. It shows the newest version in an iframe with `sandbox="allow-scripts"`, `referrerpolicy="no-referrer"` and no messages in or out;
+  - the tab keeps the version you are reading: a newer one only adds an "open newest" button. The language (en / uk) is remembered;
+  - without a report it says how to make one, or that the renderer is not installed.
+- Serving:
+  - `/canvas/<project>/<reporter-id>/<en|uk>/index.html` serves only published versions with a matching provenance record, through real folders and regular files; anything else is 404;
+  - those pages get their own headers: a `Content-Security-Policy` that allows only inline script and style, no connections or frames, `frame-ancestors 'self'` and `sandbox allow-scripts`, plus `nosniff`, `no-referrer` and `no-store`;
+  - `/api/reports?project=&branch=` lists a branch's versions;
+  - every `/api/` request with a foreign `Origin` (also `null`) or cross-site `Sec-Fetch-Site` is refused; local clients without these headers still work.
+- The renderer is installed by `bin/install.sh`: download, ZIP and renderer digests, plain members only. Offline or with a mismatching ZIP it only warns, and an installed good version is kept.
 
 ## Restarts and recovery
 
@@ -154,5 +191,9 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 bin/selftest          # offline (fake harnesses) + CLI contract: free, about 2 minutes
 bin/selftest --live   # + live test: each harness on its cheapest model, a memory task through agent reply
 ```
+
+Canvas reports:
+- `AGENT_CANVAS_ZIP=<path of the pinned renderer ZIP> bin/selftest` adds the tests with the real renderer and node.
+- `test_host_sandbox_exec_denies_the_network` checks the real `sandbox-exec` profile with the real probe. It is skipped inside agent sandboxes, where nested profiles are not permitted (`sandbox_apply`), so run `bin/selftest` on the host after changing it.
 
 **After updating any harness**, run `bin/selftest`. The contract tests check that each CLI still has every flag `bin/agent` relies on and that the models named in `models.md` are still offered.

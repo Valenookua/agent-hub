@@ -7,6 +7,7 @@ Invoked through symlinks named after the harness. Prints output in the same form
   EMPTYME  empty response                         SLOWME   sleep $FAKE_SLOW (30) s first
   WRITEME  create touched.txt in the work dir     (default) a short result with STATUS: done
   NOSESSION  exit 1 before printing a session id  LATESESSION  sleep $FAKE_SLOW before printing it
+  "Canvas report of" (an `agent report` task) or REPORTAGAIN  a reporter's canvas-report block from its facts.json
 $FAKE_STATE/down-<harness> fails every run of a harness, down-provider-<p> the opencode runs on provider p.
 Memory: the first prompt of every session is stored, and a CIPHERTEXT message in a resumed session is decoded
 from it (see tests/memory_challenge.py), the way a real agent would answer from its context.
@@ -29,6 +30,22 @@ STATE.mkdir(parents=True, exist_ok=True)
 
 def after(argv, flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def reporter(prompt):
+    """A reporter's result from its facts.json: one canvas-report block with a card per settled finding and hostile
+    text in its strings; $FAKE_STATE/report-bad names a file that is not in the repository."""
+    import re
+    facts = json.loads(Path(re.search(r"(/\S+/facts\.json)", prompt).group(1)).read_text())
+    x = "<script>alert(1)</script>"
+    cards = [{"id": f"K{i}", "kind": "comment", "finding": f["id"], "refs": ["C1"], "label": x,
+              "text": {"en": f"card {x}", "uk": "картка"}} for i, f in enumerate(facts["findings"]) if f.get("outcome")]
+    block = {"title": {"en": f"Report of {facts['branch']} {x}", "uk": "Звіт"}, "blocks": [
+        {"id": "E1", "kind": "explain", "title": x, "text": {"en": f"`add` {x}", "uk": "`add` виправлено"}, "refs": ["C1"]},
+        {"id": "C1", "kind": "code", "path": "missing.py" if (STATE / "report-bad").exists() else "calc.py",
+         "lines": [[1, 2]], "note": x}, *cards],
+        "tours": [{"id": "walk", "steps": [{"caption": {"en": "The fix.", "uk": "Виправлення."}, "focus": ["C1"]}]}]}
+    return f"Summary: report of {facts['branch']}\n```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```\nSTATUS: done"
 
 
 def answer(harness, prompt, session, resumed):
@@ -67,6 +84,8 @@ def answer(harness, prompt, session, resumed):
             msg += ["-m", "Body.\n\nCo-Authored-By: Some Model <noreply@anthropic.com>"]
         c = subprocess.run(["git", "commit", "-q", *msg], capture_output=True, text=True)
         return f"Summary: commit exit {c.returncode} {c.stderr.strip()[:200]}\nSTATUS: {'done' if c.returncode == 0 else 'blocked — commit failed'}"
+    if "Canvas report of" in prompt or "REPORTAGAIN" in prompt:
+        return reporter(prompt if "facts.json" in prompt else store.read_text())
     if "FINDINGS" in prompt:  # a reviewer / helper result with numbered items
         return ("Summary: 3 findings\n### Findings\n- [F1] major `calc.py:2` — wrong sum\n- [F2] minor `calc.py:1` — name\n"
                 "- **[F3]** nit — spacing\n- [C1] major — plan misses a test\nSTATUS: done")

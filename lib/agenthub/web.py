@@ -153,6 +153,10 @@ _PREVIEW_CSP = (
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
 )
+# Published Canvas reports: scripts and styles inline only, nothing loaded or sent anywhere, a sandboxed opaque origin
+_CANVAS_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
+               "font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; "
+               "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts")
 _GIT_RO_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
                "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
 _GIT_RO_FLAGS = ("--no-optional-locks", "--no-replace-objects", "-c", "protocol.allow=never",
@@ -449,6 +453,16 @@ def make_ui_handler(port, repo=None):
             self.end_headers()
             self.wfile.write(data)
 
+        def send_report(self, body):
+            """A published Canvas page with its own headers, each once (not send()'s CSP)."""
+            self.send_response(200)
+            for k, v in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(body))),
+                         ("Content-Security-Policy", _CANVAS_CSP), ("X-Content-Type-Options", "nosniff"),
+                         ("Referrer-Policy", "no-referrer"), ("Cache-Control", "no-store")):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
         def stream(self, project, job_id):
             if not JOB_ID.match(job_id or "") or "/" in project or project.startswith("."):
                 return self.send(404, "{}", "application/json")
@@ -482,7 +496,20 @@ def make_ui_handler(port, repo=None):
             raw_path = self.path.split("?", 1)[0]
             u = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(u.query))
+            origin, site = self.headers.get("Origin"), self.headers.get("Sec-Fetch-Site")
+            if u.path.startswith("/api/") and (origin not in (None, *(f"http://{h}" for h in hosts))
+                                               or site not in (None, "same-origin", "none")):
+                return self.send(403, "forbidden", "text/plain")  # another site's page (or a sandboxed one: null)
             try:
+                if raw_path.startswith("/canvas/"):
+                    from .report import report_page
+                    parts = raw_path.split("/")  # "", "canvas", project, reporter id, lang, "index.html"
+                    page = len(parts) == 6 and parts[5] == "index.html" and report_page(*parts[2:5])
+                    return self.send_report(page) if page else self.send(404, "not found", "text/plain")
+                if u.path == "/api/reports":
+                    from .report import report_versions
+                    return self.send(200, json.dumps(report_versions(q.get("project", ""), q.get("branch", ""))),
+                                     "application/json")
                 if u.path == "/":
                     return self.send(200, read(UI_FILE) or "ui.html missing", "text/html; charset=utf-8")
                 if raw_path.startswith("/preview/"):
