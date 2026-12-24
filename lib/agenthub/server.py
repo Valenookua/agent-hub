@@ -14,6 +14,7 @@ from .config import *  # noqa: F401,F403
 from .harness import *  # noqa: F401,F403
 from .jobs import *  # noqa: F401,F403
 from .live import *  # noqa: F401,F403
+from .pair import *  # noqa: F401,F403
 from .projects import *  # noqa: F401,F403
 from .prompts import *  # noqa: F401,F403
 from .report import *  # noqa: F401,F403
@@ -750,6 +751,18 @@ def schedule(running, rr, drain=False):
                         elif still:  # forged or broken
                             (d / "result.md").write_text(f"Rejected by the server: {why}\n\nSTATUS: blocked — {why}")
                             finish(d, job, "rejected")
+                    continue
+                gate = report_gate(d, job)  # report requests: stages in order, then the reporter
+                if gate == "wait":
+                    queued[name].remove(d)
+                    continue
+                if gate and gate != "go":
+                    queued[name].remove(d)
+                    with job_lock(d):  # skipped like `agent cancel`: never started, nothing to finish
+                        if read(d / "status").strip() == "queued":
+                            (d / "result.md").write_text(f"Summary: not started — {gate[1]}\n\nSERVER: {gate[1]}\n")
+                            (d / "status").write_text("cancelled")
+                            log(f"skipped {d.name}: {gate[1]}")
                     continue
                 if ((d / "pending_reply.json").exists() and job.get("pid") and job.get("pid_start")
                         and proc_start(job["pid"]) == job["pid_start"]):

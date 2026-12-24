@@ -224,3 +224,44 @@ def stage_input(k, st, rec):
     if k == 4:
         data.update(suggestions=plain(sugg), answer=answer_ids(st))
     return data
+
+
+def report_gate(d, job):
+    """schedule()'s rule for queued jobs of report requests: None (not one), "wait", "go" or ("skip", why). A stage
+    waits until every earlier stage is final, then runs (input.json written) or is skipped when not needed or when
+    its request was cancelled or rejected; the reporter waits for all five, then gets review and suggestions in
+    facts.json. A job claiming a stage that its request does not list is skipped. No state of its own: a final
+    stage never runs again, a fallback or recovery of an earlier one makes the later ones wait again."""
+    p, rid = d.parent.name, job.get("parent")
+    if job.get("role") == "reporter":
+        rec = report_record(p, d.name)
+        if not rec or rec["format"] != REPORT_FORMAT:
+            return ("skip", f"requested for report format {rec['format']}; run `agent report` again") if rec else None
+        if any(_child(p, d.name, rec, k)[2] not in FINAL for k in range(len(STEPS))):
+            return "wait"
+        try:
+            facts = json.loads(read(d / "facts.json"))
+        except ValueError:
+            facts = None
+        if isinstance(facts, dict):  # as cmd_report wrote it: a ledger's lone surrogate stays a JSON escape
+            (d / "facts.json").write_text(json.dumps({**facts, **pair_facts(p, d.name, rec, load_project(p))}, indent=1,
+                                                     ensure_ascii=False), encoding="utf-8", errors="backslashreplace")
+        return "go"
+    if "report_step" not in job and not (isinstance(rid, str) and RID.fullmatch(rid)):
+        return None
+    rec = report_record(p, rid) if isinstance(rid, str) else None
+    k = rec["pair"].index(d.name) if rec and d.name in rec.get("pair", []) else None
+    if k is None or _child(p, rid, rec, k)[2] != "queued":
+        return "skip", "it is not a stage of a report request"
+    if read(JOBS / p / rid / "status").strip() in ("cancelled", "rejected"):
+        return "skip", "its report request was cancelled"
+    if any(_child(p, rid, rec, j)[2] not in FINAL for j in range(k)):
+        return "wait"
+    st = stages(p, rid, rec, load_project(p))
+    why = (k == 1 and not st[0]["data"] and f"the review is not available ({st[0]['why']})") or \
+        (k == 3 and not st[2]["data"] and f"the suggestions are not available ({st[2]['why']})") or \
+        (k == 4 and not answer_ids(st) and "nothing to answer: no suggestion and no problem added by the recheck")
+    if why:
+        return "skip", why
+    write_atomic(d / "input.json", json.dumps(stage_input(k, st, rec), indent=1, ensure_ascii=False))
+    return "go"

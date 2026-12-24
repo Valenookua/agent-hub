@@ -298,6 +298,7 @@ def cmd_wait(a):
             prog = [l for l in read(d / "progress.md").splitlines() if l.strip()]
             if prog:
                 print("progress:\n" + "\n".join("  " + l for l in prog[-8:]))
+        if sm["role"] in ("orchestrator", "reporter"):  # a reporter's children: its review and suggestion stages
             print("jobs:\n" + jobs_table(d))
         if st[i] in FINAL:
             res = read(d / "result.md").strip() or f"(no result; see {d / 'run.log'})"
@@ -364,10 +365,14 @@ def reply_locked(a, d):
         sys.exit("refused: a reporter is continued by the project-owner only")
     if job.get("role") == "reporter" and os.path.lexists(REPORTS / d.parent.name / d.name):
         sys.exit("refused: already published (versions are immutable); `agent report` makes a new one for a new head")
+    if job.get("report_step") or RID.fullmatch(str(job.get("parent"))):
+        sys.exit("refused: a report stage runs once per report request; cancel the reporter and run `agent report`")
     why = validate(job, d)[1]  # the server checks again before it starts the turn
     if why:
         sys.exit(f"refused: {why}")
     rec = job.get("role") == "reporter" and report_record(d.parent.name, d.name)
+    if rec and rec["format"] != REPORT_FORMAT:
+        sys.exit(f"refused: requested for report format {rec['format']}; run `agent report` again")
     if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name, rec["format"])):
         sys.exit(f"refused: {other} holds this head now; a reply would build a second version")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
@@ -432,21 +437,29 @@ def cmd_report(a):
         d = JOBS / p / rid
         pairs = branch_jobs(p, rec)
         tasks = report_tasks(p, pairs, a.target if root else None)
+        stages = pair_jobs(p, rid, rec, repo, created)  # the review and suggestion pairs, run before the reporter
+        rec["pair"] = [i for i, _ in stages]
         d.mkdir(parents=True)
+        for i, job in stages:  # job.json first, statuses last: a stage without a status counts as failed
+            (JOBS / p / i).mkdir(parents=True)
+            (JOBS / p / i / "job.json").write_text(json.dumps(job, indent=2))
         (d / "facts.json").write_text(json.dumps({**rec, "files": files, "findings": [
             {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
                                                                   "commits", "commits_exact")}} for f in task_findings(p, pairs)],
             "tasks": sorted(set(tasks).union(f for _, j in pairs for f in project_job_tasks(p, j))),
             "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
             indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
-        write_atomic(reqs / f"{rid}.json", json.dumps(rec))
         (d / "job.json").write_text(json.dumps({
             "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
             "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch,
             "inputs": [str(d / "facts.json"), *tasks],
             "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); read facts.json first: it lists the "
-                    "changed files (files), the findings, the task files and results.",
+                    "changed files (files), the findings, the PR review (review), the suggestions, the task files "
+                    "and results.",
             "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
+        write_atomic(reqs / f"{rid}.json", json.dumps(rec))
+        for i, _ in stages:  # queued in order; the server starts each once the earlier ones are final
+            write_atomic(JOBS / p / i / "status", "queued")
         write_atomic(d / "status", "queued")
         print(rid)
 

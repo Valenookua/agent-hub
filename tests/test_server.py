@@ -2087,12 +2087,79 @@ class ServerTest(unittest.TestCase):
         self.assertIn("give an orchestrator id", self.h.agent("report", rid, check=False).stderr)
         self.assertIn("no local branch", self.h.agent("report", "feat/none", cwd=self.h.repo, check=False).stderr)
 
+    def _stages(self, rid):
+        rec = json.loads((self.h.hub / "state" / "reports" / "repo" / "requests" / f"{rid}.json").read_text())
+        return rec["pair"]
+
+    def test_report_stages_run_in_order_before_the_reporter_as_its_children(self):
+        self._report_setup()
+        rid = self._report()
+        self.assertTrue(self.h.wait_status(rid, "done", 90), self.h.result(rid))
+        ids = self._stages(rid)
+        kids = [self.h.job(i) for i in ids]
+        self.assertEqual([(k["role"], k["route"]["slot"], k["parent"], self.h.status(k["id"])) for k in kids], [
+            ("reviewer", "main", rid, "done"), ("reviewer", "second", rid, "done"), ("architect", "main", rid, "done"),
+            ("architect", "helper", rid, "done"), ("reviewer", "third", rid, "done")])
+        # helper and job 5 of other families than the architect, job 5 apart from the recheck and the helper
+        self.assertEqual([f"{k['harness']}/{k['model']}" for k in kids], [
+            "codex/gpt-6.2-sol", "agy/gemini-4-neon-xhigh", "claude-code/claude-opus-5-5", "codex/gpt-6.3-astra",
+            "opencode/mai-code-2"])
+        runs = [(k["started"], k["finished"]) for k in kids] + [(self.h.job(rid)["started"], None)]
+        for (_, end), (start, _) in zip(runs, runs[1:], strict=False):  # each starts after the one before it ended
+            self.assertLessEqual(end, start)
+        self.assertEqual({k["workdir"] for k in kids}, {str(self.h.repo)})  # the checkout, no worktree
+        facts = json.loads((self.h.job_dir(rid) / "facts.json").read_text())
+        self.assertEqual([(p["id"], p["proposed_by"], p["verdict"], p["verdict_by"]) for p in facts["review"]["problems"]],
+                         [("P1", "reviewer.main · codex/gpt-6.2-sol", "dispute", "reviewer.second · agy/gemini-4-neon"),
+                          ("P2", "reviewer.second · agy/gemini-4-neon", "agree",
+                           "reviewer.third · opencode/mai-code-2")])
+        self.assertEqual([(s["id"], s.get("corrected_by"), s["verdict"]) for s in facts["suggestions"]["items"]],
+                         [("S1", "architect.helper · codex/gpt-6.3-astra", "dispute"), ("S2", None, "agree")])
+        usage = self.h.agent("usage", rid).stdout  # the request's cost includes its stages
+        for model in ("gpt-6.2-sol", "gemini-4-neon", "claude-opus-5.5", "gpt-6.3-astra", "mai-code-2"):
+            self.assertIn(model, usage)
+        self.assertIn(ids[4], self.h.wait(rid).stdout)
+        self.h.agent("reply", rid, "REPORTAGAIN once more", check=False)  # published: refused, no stage runs again
+        self.assertEqual([self.h.job(i)["turn"] for i in ids], [1] * 5)
+        r = self.h.agent("reply", ids[0], "again", check=False)
+        self.assertIn("a report stage runs once per report request", r.stderr)
+
+    def test_a_failed_report_stage_leaves_a_published_report_and_a_cancel_skips_the_queued_stages(self):
+        self.h.env["FAKE_SLOW"] = "3"
+        g, _ = self._report_setup()
+        self.h.fake_state.mkdir(parents=True, exist_ok=True)
+        (self.h.fake_state / "stage-review").write_text("block")
+        rid = self._report()
+        self.assertTrue(self.h.wait_status(rid, "done", 90), self.h.result(rid))
+        ids = self._stages(rid)
+        self.assertEqual([self.h.status(i) for i in ids], ["blocked", "cancelled", "done", "done", "done"])
+        self.assertIn("not started — the review is not available (reviewer.main blocked)", self.h.result(ids[1]))
+        facts = json.loads((self.h.job_dir(rid) / "facts.json").read_text())
+        self.assertEqual((facts["review"], facts["suggestions"]["available"]),
+                         ({"available": False, "why": "reviewer.main blocked"}, True))
+        self.assertIn("published the Canvas report", self.h.result(rid))
+        g("checkout", "-q", "feat/sum")
+        (self.h.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        g("commit", "-qam", "fix: order")
+        g("checkout", "-q", "-")
+        (self.h.fake_state / "stage-review").write_text("slow")
+        rid2 = self._report()
+        ids = self._stages(rid2)
+        self.assertTrue(self.h.wait_status(ids[0], "running", 30))
+        self.h.agent("cancel", rid2)
+        self.assertTrue(self.h.wait_status(ids[4], "cancelled", 30), self.h.status(ids[4]))
+        self.assertTrue(self.h.wait_status(ids[0], "done", 30))  # the running stage finishes, the queued are skipped
+        self.assertEqual([self.h.status(i) for i in ids], ["done", "cancelled", "cancelled", "cancelled", "cancelled"])
+        self.assertIn("its report request was cancelled", self.h.result(ids[2]))
+        self.assertEqual(self.h.status(rid2), "cancelled")
+
     def test_a_report_build_runs_beside_other_jobs_survives_a_restart_and_cancels(self):
         g, st = self._report_setup()
         (st / "sleep").write_text("3")
         rid = self._report()
-        calls = lambda: len((st / "calls.jsonl").read_text().splitlines()) if (st / "calls.jsonl").exists() else 0
-        end = time.time() + 30
+        calls = lambda: sum("harness" not in json.loads(x) for x in (st / "calls.jsonl").read_text().splitlines()) \
+            if (st / "calls.jsonl").exists() else 0  # node's calls (the fake harnesses log there too)
+        end = time.time() + 60
         while calls() < 2 and time.time() < end:  # the probe ran, the check sleeps: the build is under way
             time.sleep(0.1)
         other = self.h.delegate()

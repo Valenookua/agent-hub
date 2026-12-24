@@ -32,7 +32,7 @@ from .web import *  # noqa: F401,F403
 from .web import _git_capped, _is_partial_clone
 
 RENDERER, LANGS = "canvas-build.mjs", ("en", "uk")
-REPORT_FORMAT = 2  # 2: a PR review (description, diagrams, coverage); a head may be reported once more per new format
+REPORT_FORMAT = 3  # 3: sections, removed lines, review and suggestion pairs; a head is reported once more per new format
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 ID = re.compile(r"[A-OQ-Z]\d{1,4}", re.ASCII)  # renderer block ids; P is the reader's pins
 TARGET = re.compile(r"([A-OQ-Z]\d{1,4})(?::[1-9]\d{0,6}(?:-[1-9]\d{0,6})?)?", re.ASCII)
@@ -347,9 +347,11 @@ def _ledger(f, lang, project):
 
 
 def branch_jobs(project, rec):
-    """The jobs a report presents: every job that ran on the branch."""
+    """The jobs a report presents: every job that ran on the branch, except the stages of report requests (their
+    results are problems and suggestions, never findings or task results)."""
     jobs = _load(project)
-    return [(JOBS / project / i, jobs[i]) for i in sorted(jobs) if job_branch(project, jobs[i]) == rec["branch"]]
+    return [(JOBS / project / i, jobs[i]) for i in sorted(jobs) if job_branch(project, jobs[i]) == rec["branch"]
+            and not (isinstance(jobs[i].get("parent"), str) and RID.fullmatch(jobs[i]["parent"]))]
 
 
 def report_tasks(project, pairs, root=None):
@@ -846,9 +848,9 @@ def report_url(project, rid, lang="en"):
 
 
 def report_record(project, rid):
-    """The provenance record `agent report` wrote ({branch, base, head, created, format}), or None: the names are
-    checked before any path is built; a regular file reached without symlinks. A record without format is format 1
-    (written before formats); one head has one version per format."""
+    """The provenance record `agent report` wrote ({branch, base, head, created, format}, from format 3 also pair: the
+    five stage job ids), or None: the names are checked before any path is built; a regular file reached without
+    symlinks. A record without format is format 1 (written before formats); one head has one version per format."""
     if not (isinstance(project, str) and PROJ.fullmatch(project) and isinstance(rid, str) and RID.fullmatch(rid)):
         return None
     try:
@@ -857,8 +859,10 @@ def report_record(project, rid):
         return None
     ok = isinstance(rec, dict) and valid_branch(rec.get("branch")) and all(
         isinstance(rec.get(k), str) and OID.fullmatch(rec[k]) for k in ("base", "head"))
-    fmt = rec.get("format", 1) if ok else None
-    return {**rec, "format": fmt} if type(fmt) is int and 1 <= fmt <= REPORT_FORMAT else None
+    fmt, pair = rec.get("format", 1) if ok else None, rec.get("pair") if ok else None
+    ok = type(fmt) is int and 1 <= fmt <= REPORT_FORMAT and (fmt < 3 or isinstance(pair, list) and len(pair) == 5 and all(
+        isinstance(i, str) and JOB_ID.fullmatch(i) for i in pair) and len(set(pair)) == 5)
+    return {**rec, "format": fmt} if ok else None
 
 
 def report_job_record(d, job):
@@ -889,6 +893,8 @@ def publish_report(d, job, build):
     if os.path.lexists(REPORTS / project / rid):
         return ("done", f"already published: {report_url(project, rid)}") if _version(project, rid) else (
             "blocked", "the existing version does not match its provenance record")
+    if rec["format"] != REPORT_FORMAT:
+        return "blocked", f"requested for report format {rec['format']}; run `agent report` again"
     renderer, why = verified_renderer()
     why = why or ("" if node_path() else "node is not on the server's PATH") or \
         check_revs(cfg["repo"], rec["base"], rec["head"])

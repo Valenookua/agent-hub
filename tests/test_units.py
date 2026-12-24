@@ -4962,16 +4962,119 @@ class Reports(unittest.TestCase):
         pair list. blocks[k] is a dict, a raw result text, or None for a result without a block."""
         children = pair.pair_jobs(cfg["name"], rid, rec, cfg["repo"], "2026-12-24T00:00:00")
         rec["pair"] = [i for i, _ in children]
-        for k, ((i, job), (h, m)) in enumerate(zip(children, runs, strict=True)):
-            started = "2026-12-24T00:00:00"
-            job.update(harness=h, model=m, turn=1, started=started, runs=[
-                {"turn": 1, "harness": h, "model": m, "effort": None, "status": "done", "started": started,
-                 "provider": usage.model_key(h, m)[1]}])
-            d = self._job_dir(cfg["name"], i, job, status[k])
-            b = (blocks or self._pair_blocks())[k]
-            text = b if isinstance(b, str) or b is None else f"```json canvas-pair\n{json.dumps(b)}\n```"
-            (d / "result.md").write_text(f"Summary: stage\n{text or ''}\nSTATUS: done\n")
+        for k, (i, job) in enumerate(children):
+            self._end_stage(self._job_dir(cfg["name"], i, job), (blocks or self._pair_blocks())[k], status[k], runs[k])
         return [i for i, _ in children]
+
+    @staticmethod
+    def _end_stage(d, b, status="done", run=PAIR_RUNS[0]):
+        """A stage job that ran on run (harness, model) and ended with status and the result of block b."""
+        (h, m), started = run, "2026-12-24T00:00:00"
+        jobs.save_job(d, {**jobs.load_job(d), "harness": h, "model": m, "turn": 1, "started": started, "runs": [
+            {"turn": 1, "harness": h, "model": m, "effort": None, "status": "done", "started": started,
+             "provider": usage.model_key(h, m)[1]}]})
+        text = b if isinstance(b, str) or b is None else f"```json canvas-pair\n{json.dumps(b)}\n```"
+        (d / "result.md").write_text(f"Summary: stage\n{text or ''}\nSTATUS: done\n")
+        (d / "status").write_text(status)
+
+    def _request(self, cfg, rec, rid):
+        """A format-3 request as `agent report` writes it (stage jobs and reporter queued) → (stage dirs, reporter
+        dir, record)."""
+        kids = pair.pair_jobs(cfg["name"], rid, rec, cfg["repo"], "2026-12-24T00:00:00")
+        rec = {**rec, "format": 3, "pair": [i for i, _ in kids]}
+        (config.REPORTS / cfg["name"] / "requests").mkdir(parents=True, exist_ok=True)
+        (config.REPORTS / cfg["name"] / "requests" / f"{rid}.json").write_text(json.dumps(rec))
+        rd = self._job_dir(cfg["name"], rid, {"id": rid, "project": cfg["name"], "role": "reporter", "harness": "codex",
+                                              "model": "m", "branch": rec["branch"], "repo": cfg["repo"]})
+        (rd / "facts.json").write_text(json.dumps({"branch": rec["branch"], "findings": []}))
+        dirs = [self._job_dir(cfg["name"], i, job) for i, job in kids]
+        self.addCleanup(lambda: [(d / "status").write_text("cancelled") for d in [*dirs, rd]  # never left for schedule()
+                                 if jobs.read(d / "status") in ("queued", "")])
+        return dirs, rd, rec
+
+    def test_the_gate_runs_the_stages_in_order_and_each_failure_alone(self):
+        cfg, rec, _ = self._inputs("gt1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0a01")
+        gate = lambda d: pair.report_gate(d, jobs.load_job(d))
+        blocks = self._pair_blocks()
+        self.assertEqual([gate(d) for d in dirs + [rd]], ["go"] + ["wait"] * 5)
+        self.assertEqual(json.loads((dirs[0] / "input.json").read_text()), {
+            "stage": "review", "branch": "feat/sum", "base": rec["base"], "head": rec["head"]})
+        self._end_stage(dirs[0], blocks[0])
+        self.assertEqual((gate(dirs[1]), gate(dirs[2])), ("go", "wait"))
+        self.assertEqual(json.loads((dirs[1] / "input.json").read_text())["answer"], ["P1", "P2"])
+        for st in ("running", "interrupted", "queued"):  # a fallback or recovery of an earlier stage: later ones wait
+            (dirs[1] / "status").write_text(st)
+            self.assertEqual(gate(dirs[2]), "wait")
+        self._end_stage(dirs[1], blocks[1], run=self.PAIR_RUNS[1])
+        self.assertEqual(gate(dirs[2]), "go")
+        self.assertEqual(json.loads((dirs[2] / "input.json").read_text())["review"], "checked")
+        for k in (2, 3):
+            self._end_stage(dirs[k], blocks[k], run=self.PAIR_RUNS[k])
+            self.assertEqual(gate(dirs[k + 1]), "go")
+        self.assertEqual(json.loads((dirs[4] / "input.json").read_text())["answer"], ["S1", "S2", "S3", "P3"])
+        self.assertEqual(gate(rd), "wait")
+        self._end_stage(dirs[4], blocks[4], run=self.PAIR_RUNS[4])
+        self.assertEqual(gate(rd), "go")
+        facts = json.loads((rd / "facts.json").read_text())
+        self.assertEqual((facts["findings"], len(facts["review"]["problems"]), len(facts["suggestions"]["items"])),
+                         ([], 3, 3))
+        # failures stay in their section: no review → no recheck; bad suggestions → no helper; nothing left → no job 5
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000001-reporter-0a01")
+        self._end_stage(dirs[0], blocks[0], "blocked")
+        self.assertEqual(gate(dirs[1]), ("skip", "the review is not available (reviewer.main blocked)"))
+        (dirs[1] / "status").write_text("cancelled")
+        self.assertEqual(gate(dirs[2]), "go")
+        self.assertEqual(json.loads((dirs[2] / "input.json").read_text())["review"], "not available")
+        self._end_stage(dirs[2], None, run=self.PAIR_RUNS[2])
+        self.assertEqual(gate(dirs[3])[0], "skip")
+        self.assertIn("the suggestions are not available (architect.main: result: needs exactly one", gate(dirs[3])[1])
+        (dirs[3] / "status").write_text("cancelled")
+        self.assertEqual(gate(dirs[4]), ("skip", "nothing to answer: no suggestion and no problem added by the recheck"))
+        (dirs[4] / "status").write_text("cancelled")
+        self.assertEqual(gate(rd), "go")
+        facts = json.loads((rd / "facts.json").read_text())
+        self.assertEqual((facts["review"], facts["suggestions"]["available"]),
+                         ({"available": False, "why": "reviewer.main blocked"}, False))
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000002-reporter-0a01")  # a cancelled request
+        (rd / "status").write_text("cancelled")
+        self.assertEqual(gate(dirs[0]), ("skip", "its report request was cancelled"))
+        (rd / "status").write_text("queued")
+        (dirs[0] / "status").unlink()  # a stage without a status counts as failed, a final status
+        self.assertEqual(gate(dirs[1]), ("skip", "the review is not available (reviewer.main failed)"))
+        forged = self._job_dir("gt1", "20261224-000003-reviewer-0a01", {
+            **jobs.load_job(dirs[2]), "id": "20261224-000003-reviewer-0a01"})
+        self.assertEqual(gate(forged), ("skip", "it is not a stage of a report request"))
+        jobs.save_job(dirs[2], {**jobs.load_job(dirs[2]), "route": {"slot": "helper"}})  # does not match STEPS
+        self.assertEqual(gate(dirs[2]), ("skip", "it is not a stage of a report request"))
+        self.assertIsNone(pair.report_gate(dirs[3], {"role": "reviewer", "parent": "20261224-000000-orchestrator-0a01"}))
+
+    def test_stage_jobs_get_a_fixed_prompt_run_in_the_checkout_and_never_become_findings(self):
+        cfg, rec, _ = self._inputs("gt2")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0a02")
+        job = jobs.load_job(dirs[3])  # the architect helper
+        (config.CONFIG / "skills").mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path(__file__).resolve().parents[1] / "config" / "skills" / "canvas-pair.md", config.CONFIG / "skills")
+        self.addCleanup((config.CONFIG / "skills" / "canvas-pair.md").unlink)
+        prompt = server.build_prompt(job, dirs[3], Path(cfg["repo"]))
+        self.assertIn("# Skill\n---\nname: canvas-pair", prompt)
+        self.assertIn("A read-only stage of a Canvas report request", prompt)
+        self.assertIn("Report stage correct of feat/sum", prompt)
+        self.assertNotIn("# Pair helper", prompt)
+        self.assertNotIn((Path(__file__).resolve().parents[1] / "config" / "roles" / "architect.md").read_text()[:40],
+                         prompt)
+        self.assertEqual(server.workdir_for(job), Path(cfg["repo"]))  # no worktree: the recorded commits via git
+        self.assertFalse((config.WORKTREES / "gt2").exists())
+        (dirs[0] / "result.md").write_text("Summary: x\n- [F1] major `calc.py:2` sign\n[C1] major again\nSTATUS: done\n")
+        jobs.save_job(dirs[0], {**jobs.load_job(dirs[0]), "started": "2026-12-24T00:00:00", "session": "s"})
+        (dirs[0] / "status").write_text("done")
+        self.assertEqual(report.branch_findings("gt2", rec), [])  # no card needed for a stage's stray [F1]
+        self.assertNotIn(dirs[0].name, [d.name for d, _ in report.branch_jobs("gt2", rec)])
+        with self.assertRaisesRegex(SystemExit, "a report stage runs once per report request"):
+            cli.reply_locked(argparse.Namespace(id=dirs[0].name, message="again", inputs=[]), dirs[0])
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):  # 2: still running
+            cli.cmd_wait(argparse.Namespace(ids=[rd.name], timeout=0, max_chars=100))
+        self.assertIn(dirs[4].name, out.getvalue())  # a reporter's wait lists its stages
 
     def test_stage_jobs_are_named_from_their_runs_and_their_results_merge(self):
         cfg, rec, _ = self._inputs("pr1")
@@ -5075,10 +5178,13 @@ class Reports(unittest.TestCase):
         self.assertEqual(pair.stages("pr2", rid, rec, cfg)[0]["status"], "failed")
 
     def _reporter(self, cfg, rec, rid, block):
-        """A finished reporter job of rec's branch with its provenance record: (dir, job)."""
+        """A finished reporter job of rec's branch with its format-3 provenance record: (dir, job). Without stage jobs
+        in rec["pair"] its stages count as failed: the review and the suggestions are not available."""
         req = config.REPORTS / cfg["name"] / "requests"
         req.mkdir(parents=True, exist_ok=True)
-        (req / f"{rid}.json").write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00"}))
+        pair_ids = rec.get("pair") or [f"{rid[:15]}-reviewer-ee0{k}" for k in range(5)]
+        (req / f"{rid}.json").write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00", "format": 3,
+                                                     "pair": pair_ids}))
         job = {"id": rid, "project": cfg["name"], "role": "reporter", "branch": rec["branch"], "repo": cfg["repo"]}
         d = self._job_dir(cfg["name"], rid, job, "running")
         text = block if isinstance(block, str) else f"```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```"
@@ -5239,9 +5345,14 @@ class Reports(unittest.TestCase):
             cli.cmd_report(a)
         rid = out.getvalue().strip()
         req = json.loads((config.REPORTS / "ar1" / "requests" / f"{rid}.json").read_text())
-        self.assertEqual(req, {**rec, "created": req["created"], "format": report.REPORT_FORMAT})
+        self.assertEqual(req, {**rec, "created": req["created"], "format": report.REPORT_FORMAT, "pair": req["pair"]})
+        kids = [jobs.load_job(config.JOBS / "ar1" / i) for i in req["pair"]]  # the stages, queued with the reporter
+        self.assertEqual([(k["role"], k["route"]["slot"], k["report_step"], k["parent"], k["branch"], k["harness"])
+                          for k in kids], [(r, s, step, rid, "feat/sum", "auto") for step, r, s in pair.STEPS])
+        self.assertEqual([(config.JOBS / "ar1" / i / "status").read_text() for i in req["pair"]], ["queued"] * 5)
+        self.assertEqual([k["inputs"] for k in kids], [[str(config.JOBS / "ar1" / i / "input.json")] for i in req["pair"]])
         facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
-        self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 2))  # branch jobs
+        self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 3))  # branch jobs
         self.assertEqual(facts["files"], [{"path": "calc.py", "added": 1, "removed": 1, "test": False}])
         self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
         self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
@@ -5535,15 +5646,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_a_head_gets_one_version_per_report_format(self):
         """A version published before formats (no format in its record: format 1) does not hold the head for format
-        2: `agent report` queues one more, which then holds it for requests and replies like any; retries keep the
-        per-format rule, and both versions stay published and listed."""
+        3: `agent report` queues one more, which then holds it for requests and replies like any; retries keep the
+        per-format rule, requests of an older format are neither continued nor built, and both versions stay
+        published and listed."""
         self._renderer()
         self._doubles()
         cfg, rec, _ = self._inputs("fm1")
         config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
         self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
         old = "20261224-000000-reporter-0f01"
-        self.assertEqual(self._publish(*self._reporter(cfg, rec, old, self._src()))[0], "done")  # a format-1 record
+        self.assertEqual(self._publish(*self._reporter(cfg, rec, old, self._src()))[0], "done")
+        req = config.REPORTS / "fm1" / "requests" / f"{old}.json"
+        req.write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00"}))  # published before formats: format 1
         self.assertEqual(report.report_record("fm1", old)["format"], 1)
         old_pub = config.REPORTS / "fm1" / old
         old_files = {p: p.read_bytes() for p in old_pub.rglob("*") if p.is_file()}
@@ -5555,18 +5669,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         rid = again()
         self.assertTrue(report.RID.fullmatch(rid), rid)  # queued, not "already published"
         self.assertEqual((report.report_record("fm1", rid)["format"], cli.head_owner("fm1", "feat/sum", rec["head"]),
-                          cli.head_owner("fm1", "feat/sum", rec["head"], fmt=1)), (2, rid, old))
-        self.assertEqual(again(), rid)  # held by the format-2 request
+                          cli.head_owner("fm1", "feat/sum", rec["head"], fmt=1)), (3, rid, old))
+        self.assertEqual(again(), rid)  # held by the format-3 request
         legacy_retry = "20261224-000001-reporter-0f01"
         legacy_dir, legacy_job = self._reporter(cfg, rec, legacy_retry, self._src())
+        (config.REPORTS / "fm1" / "requests" / f"{legacy_retry}.json").write_text(json.dumps({**rec, "format": 2}))
         jobs.save_job(legacy_dir, {**legacy_job, "session": "legacy"})
         (legacy_dir / "status").write_text("failed")
-        with self.assertRaisesRegex(SystemExit, f"{old} holds this head"):
+        with self.assertRaisesRegex(SystemExit, "requested for report format 2; run `agent report` again"):
             cli.cmd_reply(argparse.Namespace(id=legacy_retry, message="again", inputs=[]))
+        self.assertEqual(self._publish(legacy_dir, legacy_job), (
+            "blocked", "requested for report format 2; run `agent report` again"))
+        self.assertEqual(pair.report_gate(legacy_dir, legacy_job), (
+            "skip", "requested for report format 2; run `agent report` again"))
         d = config.JOBS / "fm1" / rid
         facts = json.loads((d / "facts.json").read_text())
         self.assertEqual((facts["format"], facts["files"]),
-                         (2, [{"path": "calc.py", "added": 1, "removed": 1, "test": False}]))
+                         (3, [{"path": "calc.py", "added": 1, "removed": 1, "test": False}]))
         jobs.save_job(d, {**jobs.load_job(d), "session": "s"})
         (d / "status").write_text("failed")
         rid2 = again()  # a failed request does not hold the head
@@ -5581,11 +5700,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(again(), f"already published for {rec['head'][:12]}: {report.report_url('fm1', rid)}")
         self.assertEqual([v["id"] for v in report.report_versions("fm1", "feat/sum")["versions"]], [rid, old])
         self.assertEqual({p: p.read_bytes() for p in old_pub.rglob("*") if p.is_file()}, old_files)
-        req = config.REPORTS / "fm1" / "requests" / f"{old}.json"
-        for bad in ("2", 0, 3, True, 2.0, None):
-            with self.subTest(format=bad):
-                req.write_text(json.dumps({**rec, "format": bad}))
+        ids = [f"20261224-000000-reviewer-000{k}" for k in range(5)]
+        for bad in ({"format": "2"}, {"format": 0}, {"format": 4}, {"format": True}, {"format": 2.0}, {"format": None},
+                    {"format": 3}, {"format": 3, "pair": ids[:4]}, {"format": 3, "pair": ids[:4] + ids[:1]},
+                    {"format": 3, "pair": ids[:4] + ["../x"]}):  # format 3 needs five distinct stage ids
+            with self.subTest(record=bad):
+                req.write_text(json.dumps({**rec, **bad}))
                 self.assertIsNone(report.report_record("fm1", old))
+        req.write_text(json.dumps({**rec, "format": 3, "pair": ids}))
+        self.assertEqual(report.report_record("fm1", old)["pair"], ids)
         req.write_text(json.dumps({**rec, "format": 2}))
         self.assertEqual(report.report_record("fm1", old)["format"], 2)
 

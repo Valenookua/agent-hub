@@ -8,6 +8,7 @@ Invoked through symlinks named after the harness. Prints output in the same form
   WRITEME  create touched.txt in the work dir     (default) a short result with STATUS: done
   NOSESSION  exit 1 before printing a session id  LATESESSION  sleep $FAKE_SLOW before printing it
   "Canvas report of" (an `agent report` task) or REPORTAGAIN  a reporter's canvas-report block from its facts.json
+  "Report stage <step> of"  a report stage's canvas-pair block from its input.json ($FAKE_STATE/stage-<step>)
 $FAKE_STATE/down-<harness> fails every run of a harness, down-provider-<p> the opencode runs on provider p.
 Memory: the first prompt of every session is stored, and a CIPHERTEXT message in a resumed session is decoded
 from it (see tests/memory_challenge.py), the way a real agent would answer from its context.
@@ -56,6 +57,33 @@ def reporter(prompt):
     return f"Summary: report of {facts['branch']}\n```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```\nSTATUS: done"
 
 
+def stage(prompt):
+    """A report stage's canvas-pair block from its input.json, answering every listed id (hostile text in it);
+    $FAKE_STATE/stage-<step> holds "block" (STATUS: blocked), "bad" (no block) or "slow" (sleep $FAKE_SLOW first)."""
+    import re
+    step = re.search(r"Report stage (\w+) of", prompt).group(1)
+    data = json.loads(Path(re.search(r"(/\S+/input\.json)", prompt).group(1)).read_text())
+    mode = (STATE / f"stage-{step}").read_text().strip() if (STATE / f"stage-{step}").exists() else ""
+    if mode == "slow":
+        time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
+    x = "<script>alert(1)</script> [[C1|x]]"
+    problem = {"path": "calc.py", "lines": [2, 2], "severity": "major", "what": f"sign {x}", "why": "sums differ"}
+    idea = {"area": "calc", "what": f"type hints {x}", "why": "clarity", "effort": "small"}
+    answers = [{"id": i, "verdict": "dispute" if n == 0 else "agree", "reason": f"reason {x}"}
+               for n, i in enumerate(data.get("answer", []))]
+    block = {"review": {"problems": [problem], "notes": [f"look at add {x}"]},
+             "recheck": {"verdicts": answers, "problems": [{**problem, "severity": "nit", "lines": None}],
+                         "notes": ["also the docs"]},
+             "suggest": {"suggestions": [idea]},
+             "correct": {"corrections": [{"id": "S1", "effort": "medium", "note": "bigger than it looks"}],
+                         "suggestions": [{**idea, "area": "tests"}]},
+             "verdicts": {"verdicts": answers}}[step]
+    if mode == "block":
+        return f"Summary: stage {step} blocked\nSTATUS: blocked — fake"
+    text = "no block" if mode == "bad" else f"```json canvas-pair\n{json.dumps(block)}\n```"
+    return f"Summary: stage {step}\n{text}\nSTATUS: done"
+
+
 def answer(harness, prompt, session, resumed):
     store = STATE / "sessions" / session
     if not resumed:
@@ -92,6 +120,8 @@ def answer(harness, prompt, session, resumed):
             msg += ["-m", "Body.\n\nCo-Authored-By: Some Model <noreply@anthropic.com>"]
         c = subprocess.run(["git", "commit", "-q", *msg], capture_output=True, text=True)
         return f"Summary: commit exit {c.returncode} {c.stderr.strip()[:200]}\nSTATUS: {'done' if c.returncode == 0 else 'blocked — commit failed'}"
+    if "Report stage " in prompt and not resumed:
+        return stage(prompt)
     if "Canvas report of" in prompt or "REPORTAGAIN" in prompt:
         return reporter(prompt if "facts.json" in prompt else store.read_text())
     if "FINDINGS" in prompt:  # a reviewer / helper result with numbered items
