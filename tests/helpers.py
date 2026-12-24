@@ -133,8 +133,8 @@ class Hub:
 
 
 # A long branch for Canvas reports (unit, server and real-renderer tests): an orchestrator's ledger and two started
-# reviewer jobs on feat/sum. 100 settled findings — 60 blocker/major, 15 duplicates linked to them, 15 minor/nit with
-# two outcomes, 5 duplicates of those, 5 unlinked duplicates — and 3 open ones: 64 blocks by canvas_cards.
+# reviewer jobs on feat/sum. 100 settled findings — 60 blocker/major, 15 duplicates linked to them, 15 minor/nit (7
+# fixed, 8 deferred), 5 duplicates of those, 5 unlinked duplicates — and 3 open ones: 72 cards by canvas_cards.
 LONG_ORCH, LONG_RV = "20261224-005900-orchestrator-0a00", ("20261224-010000-reviewer-0a01", "20261224-010100-reviewer-0a02")
 
 
@@ -165,13 +165,14 @@ def seed_long_branch(jobs, project):
 
 def canvas_cards(findings):
     """Cards by the canvas-report rules for facts.json findings ({id, severity, outcome, same_as}) → [[ids]], primary
-    first: a card per settled blocker/major, one per outcome for minor/nit; a duplicate naming a finding of the branch
-    joins that finding's card (an open one gets a card then), other duplicates join the first card."""
+    first: a card per blocker/major and per open or deferred finding, one per outcome for the other minor/nit ones; a
+    duplicate naming a finding of the branch joins that finding's card, other duplicates join the first card."""
     by, cards, home, groups = {f["id"]: f for f in findings}, {}, {}, {}
     linked = lambda f: f.get("outcome") == "duplicate" and f.get("same_as") in by and f["same_as"] != f["id"]
     for f in findings:
-        if f.get("outcome") not in (None, "duplicate"):
-            key = f["id"] if f["severity"] in ("blocker", "major") else groups.setdefault(f["outcome"], f["id"])
+        if f.get("outcome") != "duplicate":
+            shared = f["severity"] in ("minor", "nit") and f.get("outcome") in ("fixed", "accepted", "rejected")
+            key = groups.setdefault(f["outcome"], f["id"]) if shared else f["id"]
             cards.setdefault(key, []).append(f["id"])
             home[f["id"]] = key
     first = next(iter(cards), None)

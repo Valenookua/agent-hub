@@ -3990,12 +3990,14 @@ class Reports(unittest.TestCase):
                            commits=[{"sha": "abc1234", "subject": "fix: sum"}], commits_exact=True)
         f2 = self._finding("F2", severity="minor", outcome="duplicate", same_as=other,
                            commits=[{"sha": "def5678", "subject": "x"}])
-        f3 = self._finding("F3", severity="nit", text="`gone.py:1` unused")  # open: a card is optional
+        f3 = self._finding("F3", severity="nit", text="`gone.py:1` unused")  # open: a card of its own
         card = lambda i, ref, refs=(), **kw: {"id": f"K{i}", "kind": "comment", "finding": f"{self.RV}#{ref}",
                                               "refs": list(refs), **{"text": {"en": "<img src=x onerror=alert(1)>",
                                                                               "uk": "так"}, **kw}}
-        docs = self._docs(cfg, rec, self._src(card(1, "F1", ["C1:2"]), card(2, "F2", label='"quoted"')), [f1, f2, f3])
-        k1, k2 = docs["en"]["blocks"][2:]
+        c3 = card(3, "F3", ["C1"])
+        docs = self._docs(cfg, rec, self._src(card(1, "F1", ["C1:2"]), card(2, "F2", label='"quoted"'), c3),
+                          [f1, f2, f3])
+        k1, k2 = docs["en"]["blocks"][2:4]
         self.assertEqual(k1, {"id": "K1", "kind": "comment", "refs": ["C1:2"], "author": "a1", "badge": "major · fixed",
                               "label": "F1 · major", "html":
                               "<p><b>F1</b> `calc.py:2` subtracts &lt;script&gt;alert(1)&lt;/script&gt;</p>"
@@ -4023,14 +4025,15 @@ class Reports(unittest.TestCase):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
                        [f1, f2, f3])  # gone.py falls back to a shown text block; calc.py needs its code block
         f3["text"] = "`gone.py:1` unused"
-        cases = [((card(1, "F1", ["C1"]),), "missing: " + f"{self.RV}#F2"),
+        cases = [((card(1, "F1", ["C1"]),), "missing: " + f"{self.RV}#F2, {self.RV}#F3"),
+                 ((card(1, "F1", ["C1"]), card(2, "F2")), "missing: " + f"{self.RV}#F3"),  # open: needs its card
                  ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F9")), "blocks[4].finding"),
                  ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F1", ["C1"])), "more than one card"),
-                 ((card(1, "F1", ["E1"]), card(2, "F2")), "blocks[2].refs"),
-                 ((card(1, "F1"), card(2, "F2")), "blocks[2].refs"),
+                 ((card(1, "F1", ["E1"]), card(2, "F2"), c3), "blocks[2].refs"),
+                 ((card(1, "F1"), card(2, "F2"), c3), "blocks[2].refs"),
                  ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3")), "blocks[4].refs"),
                  ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["E1"])), "blocks[4].refs"),
-                 ((card(1, "F1", ["C1"], text={"en": "x"}), card(2, "F2")), "blocks[2].text")]
+                 ((card(1, "F1", ["C1"], text={"en": "x"}), card(2, "F2"), c3), "blocks[2].text")]
         for more, field in cases:
             with self.subTest(field=field):
                 with self.assertRaises(report.Refused) as cm:
@@ -4063,15 +4066,16 @@ class Reports(unittest.TestCase):
         cards = helpers.canvas_cards([{"id": f"{f['job']}#{f['ref']}", **f} for f in fs])
         r1, r2 = (lambda n: f"{helpers.LONG_RV[0]}#F{n}"), (lambda n: f"{helpers.LONG_RV[1]}#F{n}")
         fixed, deferred = next(c for c in cards if c[0] == r2(16)), next(c for c in cards if c[0] == r2(23))
-        self.assertEqual((len(cards), cards[0], cards[1], fixed, deferred),
-                         (62, [r1(1), *map(r2, (36, 37, 38, 39, 40, 1))], [r1(2), r2(2)],
-                          [*map(r2, (16, 17, 18, 19, 20, 21, 22, 31, 32, 33))], [*map(r2, range(23, 31)), r2(34), r2(35)]))
+        self.assertEqual((len(cards), cards[0], cards[1], fixed, cards[-11:]),  # open and deferred: a card each
+                         (72, [r1(1), *map(r2, (36, 37, 38, 39, 40, 1))], [r1(2), r2(2)],
+                          [*map(r2, (16, 17, 18, 19, 20, 21, 22, 31, 32, 33))],
+                          [[r2(23), r2(34)], [r2(24), r2(35)], *([r2(n)] for n in (*range(25, 31), 41, 42, 43))]))
         card = lambda i, ids: {"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0],
                                "refs": ["C1"], "text": {"en": "why", "uk": "чому"}}
         src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)))
         docs = self._docs(cfg, rec, src(cards), fs)
         en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
-        self.assertEqual(len(en), 64)  # more than the old 60
+        self.assertEqual(len(en), 74)  # more than the old 60
         k0, kf = en[2], en[2 + cards.index(fixed)]
         self.assertEqual((k0["author"], k0["badge"], k0["label"]), ("a1", "major · fixed", "F1 · major +6"))
         self.assertEqual(docs["en"]["authors"]["a1"], {"name": "reviewer · codex/m"})
@@ -4097,8 +4101,10 @@ class Reports(unittest.TestCase):
         loose = [r2(n) for n in range(36, 41)]
         cases = [([[cards[0][-1], *cards[0][:-1]], *cards[1:]], "blocks[2].finding: a card with several findings starts"),
                  ([[r1(1), r2(1)], loose, *cards[1:]], "blocks[3].finding: a card with several findings starts"),
-                 ([c + cards[1] if c is fixed else c for c in cards if c is not cards[1]], "blocker and major findings"),
-                 ([c + deferred if c is fixed else c for c in cards if c is not deferred], "with one outcome"),
+                 ([c + deferred if c is fixed else c for c in cards if c is not deferred], "open and deferred findings"),
+                 ([c + [r2(41)] if c is fixed else c for c in cards if c != [r2(41)]], "open and deferred findings"),
+                 ([[r2(41), *cards[0]], *cards[1:-3], *cards[-2:]], "blocks[2].finding: open and deferred findings"),
+                 ([c for c in cards if c != [r2(42)]], f"missing: {r2(42)}"),
                  (move(r2(2), cards[2]), f"blocks[4].finding: {r2(2)} is a duplicate of {r1(2)}: list it"),
                  ([*move(r2(31), None), [r2(31)]], f"{r2(31)} is a duplicate of {r2(16)}"),
                  (move(r2(33), deferred), f"{r2(33)} is a duplicate of {r2(18)}"),
@@ -4112,11 +4118,17 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, src(cs), fs)
                 self.assertIn(field, str(cm.exception))
-        for k in (r2(36), r2(41)):  # duplicates of an open finding: that finding needs a card, the duplicate on it
-            fs2 = [{**f, "same_as": r2(41)} if f"{f['job']}#{f['ref']}" == r2(36) else f for f in fs]
-            with self.subTest(open=k), self.assertRaisesRegex(report.Refused, f"{r2(36)} is a duplicate of {r2(41)}"):
-                self._docs(cfg, rec, src(cards if k == r2(36) else [*cards, [r2(41)]]), fs2)
-        self._docs(cfg, rec, src([[x for x in c if x != r2(36)] for c in cards] + [[r2(41), r2(36)]]), fs2)  # on its card
+        for grouped, badge in (([cards[0] + cards[1], *cards[2:]], "fixed · 9 findings"),  # fixed major and blocker
+                               ([cards[0] + cards[2], cards[1], *cards[3:]], "9 findings")):  # fixed and accepted
+            with self.subTest(badge=badge):
+                k = self._docs(cfg, rec, src(grouped), fs)["en"]["blocks"][2]
+                self.assertEqual((k["author"], k["badge"], k["label"]), ("reporter", badge, "9 findings"))
+        fs2 = [{**f, "same_as": r2(41)} if f"{f['job']}#{f['ref']}" == r2(36) else f for f in fs]  # dup of open F41
+        with self.assertRaisesRegex(report.Refused, f"{r2(36)} is a duplicate of {r2(41)}"):
+            self._docs(cfg, rec, src(cards), fs2)  # left on the first card
+        on_open = helpers.canvas_cards([{"id": f"{f['job']}#{f['ref']}", **f} for f in fs2])
+        k = self._docs(cfg, rec, src(on_open), fs2)["en"]["blocks"][2 + on_open.index([r2(41), r2(36)])]
+        self.assertEqual((k["badge"], k["label"]), ("minor · open", "F41 · minor +1"))  # on the open finding's card
         for k, i in ((r2(17), cards.index(fixed)), (r2(1), 0), (r2(37), 0)):  # every listed finding's files need refs
             fs2 = [{**f, "text": "`calc.py:2` and `extra.py:1`"} if f"{f['job']}#{f['ref']}" == k else f for f in fs]
             with self.subTest(second_file=k):

@@ -373,16 +373,15 @@ def _check_blocks(blocks, known):
         for k in _ids(b):
             _need(k not in card, "blocks", "a finding has more than one card")
             card[k] = i
-    missing = [k for k, f in known.items() if f.get("outcome") in OUTCOMES and k not in card]
-    _need(not missing, "blocks", f"every settled finding needs exactly one card; missing: {', '.join(missing[:5])}")
-    for i, b in enumerate(blocks):  # a primary first; duplicates join it, minor and nit findings may share a card
+    missing = [k for k in known if k not in card]
+    _need(not missing, "blocks", f"every finding needs exactly one card; missing: {', '.join(missing[:5])}")
+    for i, b in enumerate(blocks):  # a primary first; duplicates join it, settled findings may share a card
         ids, at = _ids(b), f"blocks[{i}].finding"
         heads = [known[k] for k in ids if _out(known[k]) != "duplicate"]
         _need(len(ids) < 2 or _out(known[ids[0]]) != "duplicate", at,
               "a card with several findings starts with one that is not a duplicate")
-        _need(len(heads) < 2 or all(f["severity"] in ("minor", "nit") for f in heads) and len(
-            {_out(f) for f in heads}) == 1, at, "several findings share a card only as duplicates joining its first "
-              "finding, or as minor and nit findings with one outcome; blocker and major findings keep their own card")
+        _need(len(heads) < 2 or not {_out(f) for f in heads} & {"open", "deferred"}, at, "open and deferred findings "
+              "keep a card of their own (with their duplicates); fixed, accepted and rejected findings may share one")
         for k in ids:
             s = _linked(k, known)
             _need(s is None or card.get(s) == i, at, f"{k} is a duplicate of {s}: list it on that finding's card")
@@ -476,9 +475,10 @@ def _block(b, i, lang, code, known, akeys, project, head):
         o["html"] = _html(_text(b.get("text"), f"{at}.text", lang, both=True, limit=8000))
     if b["kind"] == "comment":  # author and badge come from the server; names sanitised, no colours
         o["author"] = akeys.setdefault(_who(f), f"a{len(akeys) + 1}") if f and not group else "reporter"
-    if len(fs) > 1:  # a group (minor and nit findings, one outcome, the first one's) or a primary and its duplicates
-        n = len(fs)
-        o.update(badge=f"{_out(f)} · {n} findings" if group else f"{f['severity']} · {_out(f)}",
+    if len(fs) > 1:  # a group of settled findings (badge: their one outcome, if shared) or a primary and duplicates
+        n, outs = len(fs), {_out(x) for x in fs} - {"duplicate"}
+        o.update(badge=(f"{min(outs)} · " if len(outs) == 1 else "") + f"{n} findings" if group
+                 else f"{f['severity']} · {_out(f)}",
                  label=o.get("label") or (f"{n} findings" if group else f"{f['ref']} · {f['severity']} +{n - 1}"),
                  html=_rows(ids, known, lang, project) + o["html"])
     elif f:
