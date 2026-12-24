@@ -3848,12 +3848,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                            capture_output=True, text=True, timeout=30)
         if r.returncode and "sandbox_apply" in r.stderr:
             self.skipTest("sandbox_apply is not permitted here (nested sandbox): run bin/selftest on the host")
-        box = Path(os.path.realpath(self.d)) / "box"
-        box.mkdir()
-        (box / "r.mjs").write_text("")
+        box, ren = Path(os.path.realpath(self.d)) / "box", Path(os.path.realpath(self.d)) / "r.mjs"
+        box.mkdir()  # disjoint grants, as in production (vendor/<tag>/canvas-build.mjs and .staging/<tmp>/<lang>)
+        ren.write_text("")
         b = report.ReportBuild(self.d, {})
-        code, out = report.run_node([node, "--permission", f"--allow-fs-read={box / 'r.mjs'}", f"--allow-fs-read={box}",
-                                     f"--allow-fs-write={box}", "-e", report.PROBE, str(box / "r.mjs"), str(box)], box, b)
+        code, out = report.run_node([node, "--permission", f"--allow-fs-read={ren}", f"--allow-fs-read={box}",
+                                     f"--allow-fs-write={box}", "-e", report.PROBE, str(ren), str(box)], box, b)
         self.assertEqual((code, out.strip()), (0, "probe-ok"))
 
 
