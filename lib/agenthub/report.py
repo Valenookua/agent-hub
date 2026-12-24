@@ -204,13 +204,33 @@ def scrub(s, forms):
     return s
 
 
+# a raw GitHub fetch URL, exact host: git@github.com:ORG/REPO, ssh://git@github.com[:port]/ORG/REPO, https://[user@]…
+GH_ORIGIN = re.compile(r"(?:git@github\.com:|ssh://git@github\.com(?::\d+)?/|https://(?:[^@/\s]+@)?github\.com/)"
+                       r"([A-Za-z0-9-]+)/[\w.-]+/?", re.ASCII)
+
+
+def _own_work(cfg, pol):
+    """A work project's own (organisations, work folders), which its report may name: the work organisation of its one
+    raw `origin` fetch URL (anything else: none, fail closed) and the work folders that contain it."""
+    if "work" not in project_tags(cfg, pol):
+        return set(), []
+    out = _git(cfg["repo"], ["config", "--local", "--get-all", "remote.origin.url"], 4096)
+    urls = out.decode("utf-8", "replace").splitlines() if out is not None else []
+    m = len(urls) == 1 and GH_ORIGIN.fullmatch(urls[0])
+    return {m[1].lower()} & {o.lower() for o in pol["orgs"]} if m else set(), [
+        p for p in pol["paths"] if inside(cfg["repo"], p)]
+
+
 def private_names(cfg):
     """Whole-token patterns no report may contain: the other registered projects, local.json's work organisations and
-    work folders (also their names). An unreadable local.json refuses: the policy is unknown (fail closed)."""
+    work folders (also their names), except a work project's own (_own_work). An unreadable local.json refuses: the
+    policy is unknown (fail closed)."""
     pol = work_policy()
     _need(not pol["problem"], "local.json", "cannot be read, so private names are unknown; fix it, then `agent reply`")
-    names = [c["name"] for c in all_projects() if c and c.get("name") != cfg["name"]] + pol["orgs"] + \
-        [x for p in pol["paths"] for x in (str(p), p.name)]
+    orgs, paths = _own_work(cfg, pol)
+    names = [c["name"] for c in all_projects() if c and c.get("name") != cfg["name"]] + \
+        [o for o in pol["orgs"] if o.lower() not in orgs] + \
+        [x for p in pol["paths"] if p not in paths for x in (str(p), p.name)]
     return [re.compile(r"(?<![\w-])" + re.escape(n) + r"(?![\w-])", re.I) for n in dict.fromkeys(names) if n]
 
 

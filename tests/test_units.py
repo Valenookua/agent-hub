@@ -3333,6 +3333,69 @@ class Reports(unittest.TestCase):
             config.LOCAL_FILE.write_text("{}")
             (config.PROJECTS / "secretproj.json").unlink()
 
+    def test_a_work_project_may_name_its_own_organisation_and_folder(self):
+        own = self.d / "clientwork"
+        own.mkdir()
+        repo, base, head, g = self._repo("clientwork/app")
+        (repo / "names.py").write_text('ORG = "acme-corp"  # clientwork\n')
+        g("add", "."); g("commit", "-qm", "names")
+        rec = {"branch": "feat/sum", "base": base, "head": g("rev-parse", "HEAD")}
+        cfg = self._project("pv1", repo, tags=("work",))
+        self._project("secretproj", self.d)
+        self.addCleanup((config.PROJECTS / "secretproj.json").unlink)
+        self.addCleanup(config.LOCAL_FILE.write_text, "{}")
+        policy = lambda *paths: config.LOCAL_FILE.write_text(json.dumps({"work": {
+            "github_orgs": ["ACME-corp", "rival-org"], "paths": [str(own), str(self.d / "rivalwork"), *paths]}}))
+        policy()
+        f = self._finding(outcome="fixed", text="`calc.py:2` acme-corp code in clientwork")
+        src = lambda word: self._src({"id": "C2", "kind": "code", "path": "names.py", "lines": [[1, 1]]},
+                                     {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1", "refs": ["C1"],
+                                      "text": {"en": f"about {word} today", "uk": "так"}})
+
+        def names(word, url=None, *more):  # True if the report may name `word` with this origin
+            for r in ("origin", "upstream"):
+                with contextlib.suppress(subprocess.CalledProcessError):
+                    g("remote", "remove", r)
+            if url:
+                g("remote", "add", "origin", url)
+            for a in more:
+                g(*a)
+            try:
+                return bool(self._docs(cfg, rec, src(word), [f]))
+            except report.Refused as e:
+                self.assertNotIn(word.lower(), str(e).lower())
+                self.assertRegex(str(e), "names another project, a work organisation or a work folder|local.json: cannot")
+                return False
+        ok = "git@github.com:acme-corp/app.git"
+        for word in ("acme-corp", "clientwork", str(own), f"{own}/notes"):  # code, ledger and the reporter's text
+            with self.subTest(word=word):
+                self.assertTrue(names(word, ok))
+        for url in ("git@github.com:acme-corp/app", "ssh://git@github.com:22/acme-corp/app.git",
+                    "ssh://git@github.com/Acme-Corp/app/", "https://github.com/acme-corp/app",
+                    "https://x-token:secret@github.com/acme-corp/app.git/"):
+            with self.subTest(url=url):
+                self.assertTrue(names("acme-corp", url))
+        for word, url, *more in [("rival-org", ok), ("rivalwork", ok), ("SecretProj", ok),
+                                 ("rival-org", ok, ["remote", "add", "upstream", "https://github.com/rival-org/app"]),
+                                 ("rival-org", ok, ["config", "remote.origin.pushurl", "git@github.com:rival-org/app"]),
+                                 ("acme-corp", ok, ["config", "--add", "remote.origin.url", "git@github.com:acme-corp/x"]),
+                                 ("acme-corp", "git@github.com.evil.example:acme-corp/x.git"),
+                                 ("acme-corp", "https://evilgithub.com/acme-corp/x"),
+                                 ("acme-corp", "https://github.com.evil.example/acme-corp/x"),
+                                 ("acme-corp", "https://gitlab.com/acme-corp/x"), ("acme-corp", None),
+                                 ("acme-corp", "gh:acme-corp/x", ["config", "url.git@github.com:.insteadOf", "gh:"])]:
+            with self.subTest(word=word, url=url, more=more):  # the raw URL counts, never a rewritten one
+                self.assertFalse(names(word, url, *more))
+        self.assertTrue(names("acme-corp", ok))
+        self.addCleanup((config.PROJECTS / "acme-corp.json").unlink, missing_ok=True)
+        self._project("acme-corp", self.d / "acme")  # a registered project of that name: refused all the same
+        self.assertFalse(names("acme-corp", ok))
+        (config.PROJECTS / "acme-corp.json").unlink()
+        policy(str(self.d / "elsewhere" / "clientwork"))  # another work folder with the same name
+        self.assertFalse(names("clientwork", ok))
+        config.LOCAL_FILE.write_text("{broken")
+        self.assertFalse(names("acme-corp", ok))
+
     def test_finding_cards_follow_the_ledger(self):
         cfg, rec, g = self._inputs("in5")
         self._job_dir("in5", self.IMP, {"id": self.IMP, "project": "in5", "role": "implementer", "harness": "agy",
