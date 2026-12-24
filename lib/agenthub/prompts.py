@@ -143,7 +143,12 @@ def build_prompt(job, d, workdir):
 
 def build_reply_prompt(job, msg, turn):
     inputs = "\n".join(f"- {p}" for p in msg["inputs"]) or "- (none)"
-    return (f"# Message from {msg['from']} (turn {turn} of job {job['id']})\n{msg['message']}\n\n"
+    scope = "" if job["role"] != "reviewer" else (
+        "This turn is a full re-review: review the whole branch diff against the spec again, as in your first turn.\n\n"
+        if msg.get("scope") == "full" else
+        "This turn is a verification turn (`review`, Verification turn): check the fixes of your earlier findings and "
+        "the lines they touched since the head you reviewed, not the whole branch again.\n\n")
+    return (f"# Message from {msg['from']} (turn {turn} of job {job['id']})\n{msg['message']}\n\n{scope}"
             f"Inputs (read them):\n{inputs}\n\n"
             "Continue the same job with this message. The same output contract applies: your final message becomes the "
             "new result and its last line is `STATUS: done` or `STATUS: blocked — <what is missing>`.")

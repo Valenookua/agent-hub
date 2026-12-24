@@ -2507,6 +2507,24 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertIn("## License\n\nMIT — see [LICENSE](LICENSE).", text("README.md"))
         self.assertTrue(text("LICENSE").startswith("MIT License"))
 
+    def test_reply_flags_travel_and_merge_with_a_held_message(self):
+        jobs.save_job(self.d, {"id": "j", "project": "u", "role": "reviewer", "session": "s"})
+        pending = lambda: json.loads((self.d / "pending_reply.json").read_text())
+        reply = lambda **k: cli.reply_locked(argparse.Namespace(id="j", message="m", inputs=[], **k), self.d)
+        with patch.object(cli, "validate", return_value=(None, None)), contextlib.redirect_stdout(io.StringIO()), \
+                patch.dict(os.environ, {"AGENT_JOB_ID": "o"}):
+            (self.d / "status").write_text("done")
+            reply(full=False, owner=False)
+            self.assertEqual((pending()["scope"], pending()["owner"]), ("verify", False))
+            (self.d / "status").write_text("blocked")  # held by the server: the next reply adds to it
+            reply(full=True, owner=True)
+            self.assertEqual((pending()["scope"], pending()["owner"]), ("full", True))
+            (self.d / "pending_reply.json").unlink()
+            (self.d / "status").write_text("done")
+            os.environ.pop("AGENT_JOB_ID")
+            reply()  # the project-owner itself: owner work
+            self.assertEqual((pending()["scope"], pending()["owner"], pending()["from"]), ("verify", True, "project-owner"))
+
     def test_cancel_ends_blocked_jobs_and_keeps_final_ones(self):
         (self.d / "job.json").write_text(json.dumps({"id": "j", "role": "orchestrator", "session": "s"}))
         (self.d / "pending_reply.json").write_text("{}")  # a held child, never started

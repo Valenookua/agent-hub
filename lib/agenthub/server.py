@@ -36,6 +36,7 @@ def start_job(d, job, cfg):
     pending = d / "pending_reply.json"
     request = None  # (history file, text) of a reply turn: written once the turn really starts
     record_checkout = not job.get("branch") and not has_started(job)
+    flags = {}  # a reply turn's scope (reviewers: full or verify) and owner flag; turn 1 is a full review
     try:
         if pending.exists() and job.get("not_started") and not job.get("session"):
             msg = json.loads(read(pending))  # blocked by the server before any harness ran: start it now
@@ -48,6 +49,7 @@ def start_job(d, job, cfg):
             cmd = harness_cmd(job, prompt, workdir, d)
         elif pending.exists():
             msg = json.loads(read(pending))
+            flags = {"scope": msg.get("scope") or "verify", "owner": msg.get("owner") is True}
             turn = job.get("turn", 1) + 1
             workdir = workdir_for(job)  # recomputed from the validated repo and branch: job.json is editable
             prompt = build_reply_prompt(job, msg, turn)
@@ -79,7 +81,8 @@ def start_job(d, job, cfg):
         return None
     job.update(output_mode=OUTPUT_MODES.get(job["harness"], "unknown"), not_started=False)
     job.update(turn=turn, workdir=str(workdir), started=now().isoformat(timespec="seconds"), finished=None,
-               git_before=list(before) if before else None, head_before=head)
+               git_before=list(before) if before else None, head_before=head,
+               turn_scope=flags.get("scope", "full"), turn_owner=flags.get("owner", False))
     if job.get("head_before") and not job.get("head_first"):
         job["head_first"] = job["head_before"]  # where this job's commits start, over all its turns
     if record_checkout:  # later starts, including legacy replies, preserve the original branch evidence
@@ -320,6 +323,9 @@ def reap(r, forced=None, failure=None):
         r["build"].start()
         return True
     job.setdefault("runs", []).append(run_record(d, job, status))
+    # review evidence: a writer's head after its turn, the head a read-only job started on (git_before), the scope
+    job["runs"][-1].update(scope=job.get("turn_scope"), owner=job.get("turn_owner"), head=None if gone else (
+        job.get("head_after") if job.get("head_before") else (job.get("git_before") or [None])[0]))
     save_job(d, job)
     if job.get("role") == "orchestrator" and status in FINAL:
         s = summarize(task_jobs(job["project"], root=job["id"]))
@@ -496,8 +502,9 @@ def requeue(d, job, why):
         if job["role"] == "orchestrator":
             text += (f"\n\nYour child jobs now:\n{child_report(d)}\n\nWait on the unfinished ones, read the results "
                      f"of the finished ones, and check the task file and {d / 'progress.md'} for what you recorded.")
-        (d / "pending_reply.json").write_text(json.dumps(
-            {"message": text, "inputs": [], "from": "agent-server", "at": now().isoformat(timespec="seconds")}, indent=2))
+        (d / "pending_reply.json").write_text(json.dumps(  # the resumed turn keeps the interrupted one's flags
+            {"message": text, "inputs": [], "from": "agent-server", "at": now().isoformat(timespec="seconds"),
+             "scope": job.get("turn_scope"), "owner": job.get("turn_owner")}, indent=2))
     else:
         job["restarted"] = True
     save_job(d, job)

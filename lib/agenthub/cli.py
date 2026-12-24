@@ -374,15 +374,19 @@ def reply_locked(a, d):
     if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
         sys.exit(f"the previous turn's process {job['pid']} is still running (it holds the agent session); "
                  "wait for it or cancel it first")
-    msg = {"message": a.message, "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs],
-           "from": os.environ.get("AGENT_JOB_ID") or "project-owner", "at": now().isoformat(timespec="seconds")}
+    sender = os.environ.get("AGENT_JOB_ID") or "project-owner"
+    # scope: a reviewer's full re-review or a verification turn; owner: owner work, never a fix round (fix:N)
+    msg = {"message": a.message, "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs], "from": sender,
+           "at": now().isoformat(timespec="seconds"), "scope": "full" if getattr(a, "full", False) else "verify",
+           "owner": bool(getattr(a, "owner", False)) or sender == "project-owner"}
     try:  # a message the server held back (the job was blocked before its turn started) is delivered too
         old = json.loads(read(d / "pending_reply.json", "") or "null")
     except ValueError:
         old = None
     if isinstance(old, dict) and old.get("message"):
         msg.update(message=f"{old['message']}\n\n(then, from {msg['from']}:)\n{msg['message']}",
-                   inputs=list(old.get("inputs") or []) + msg["inputs"])
+                   inputs=list(old.get("inputs") or []) + msg["inputs"], owner=msg["owner"] or old.get("owner") is True,
+                   scope="full" if "full" in (msg["scope"], old.get("scope")) else "verify")
     write_atomic(d / "pending_reply.json", json.dumps(msg, indent=2))
     (d / "status").write_text("queued")
     print(f"{a.id} queued for turn {job.get('turn', 1) + 1}; wait on the same id")
@@ -924,7 +928,10 @@ def main():
     s.add_argument("--task", required=True); s.add_argument("--inputs", nargs="*", default=[])
     s.set_defaults(fn=cmd_delegate)
     s = sub.add_parser("reply"); s.add_argument("id"); s.add_argument("message")
-    s.add_argument("--inputs", nargs="*", default=[]); s.set_defaults(fn=cmd_reply)
+    s.add_argument("--inputs", nargs="*", default=[])
+    s.add_argument("--full", action="store_true", help="a reviewer re-reviews the whole branch (default: verifies fixes)")
+    s.add_argument("--owner", action="store_true", help="forwarded owner work: never counts as a fix round")
+    s.set_defaults(fn=cmd_reply)
     s = sub.add_parser("wait"); s.add_argument("ids", nargs="+")
     s.add_argument("--timeout", type=int, default=540); s.add_argument("--max-chars", type=int, default=8000)
     s.set_defaults(fn=cmd_wait)

@@ -1681,6 +1681,39 @@ class ServerTest(unittest.TestCase):
         self.assertIn(f"researcher {rs} on docs/b was reviewed by 0 model(s) of another family than its own (google); "
                       "at least 2 are required", res)
 
+    def test_runs_record_scope_owner_and_heads(self):
+        """Review evidence per run: scope (turn 1 full, a reply verifies unless --full), owner work (--owner or a reply
+        from the project-owner), and a head (a writer's after its turn, a reviewer's when it started)."""
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver")
+        self.h.wait(o)
+        env = dict(self.h.env, AGENT_JOB_ID=o)
+        run = lambda role, h, m, task: self.h.agent("delegate", role, "--repo", self.h.repo, "--branch", "feat/ev",
+                                                    "--harness", h, "--model", m, "--task", task, env=env).stdout.strip()
+        imp = run("implementer", "agy", "gemini-4-neon-high", "COMMITME-BODY")
+        self.h.wait(imp)
+        rv = run("reviewer", "codex", "gpt-6.2-sol", "x")
+        self.h.wait(rv)
+        for args in (("verify the fix of F1",), ("review it all again", "--full")):
+            self.h.agent("reply", rv, *args, env=env)
+            self.h.wait(rv)
+        self.h.agent("reply", imp, "forwarded owner work", "--owner", env=env)
+        self.h.wait(imp)
+        self.h.agent("reply", imp, "BIGCOMMIT fix F1", env=env)
+        self.h.wait(imp)
+        self.h.agent("reply", imp, "from the owner itself")
+        self.h.wait(imp)
+        w, r = self.h.job(imp), self.h.job(rv)
+        self.assertEqual([(x["turn"], x["scope"], x["owner"]) for x in r["runs"]],
+                         [(1, "full", False), (2, "verify", False), (3, "full", False)])
+        self.assertEqual([x["owner"] for x in w["runs"]], [False, True, False, True])
+        self.assertEqual(len({x["head"] for x in w["runs"]}), 2)  # two turns committed
+        self.assertEqual(w["runs"][-1]["head"], w["head_after"])
+        self.assertEqual({x["head"] for x in r["runs"]}, {w["runs"][0]["head"]})  # every review saw turn 1's head
+        hist = self.h.job_dir(rv) / "history"
+        self.assertIn("This turn is a verification turn", (hist / "turn-2-request.md").read_text())
+        self.assertIn("This turn is a full re-review", (hist / "turn-3-request.md").read_text())
+
     def test_large_change_needs_three_reviewers(self):
         self.h.register()
         self.h.env["FAKE_SLOW"] = "8"  # the orchestrators outlive their children
