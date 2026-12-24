@@ -198,15 +198,42 @@ def size_budget(text):
     return int((n.group(2) or n.group(1)).replace(",", "")) if n else None
 
 
+def task_text(project, root):
+    """(name, text) of the task file the root job was given, or (None, "")."""
+    tf = next(iter(job_task_files(project, load_job(JOBS / project / root) or {})), None)
+    return tf, read(LOGS / project / "tasks" / tf) if tf else ""
+
+
 def task_size_budget(project, root):
     """The size budget of the task file the root job was given, or None."""
-    tf = next(iter(job_task_files(project, load_job(JOBS / project / root) or {})), None)
-    return size_budget(read(LOGS / project / "tasks" / tf)) if tf else None
+    return size_budget(task_text(project, root)[1])
+
+
+def fix_rounds(project, jobs):
+    """Review → writer cycles of a task: a review turn (done or blocked) that raised [F…] findings, then the first
+    writer turn of any job or slot whose result names `[F…] … fixed in`, unless it was owner work (agent reply
+    --owner, or a reply from the project-owner). Never the raw turn count."""
+    events = []
+    for j in (j for j in jobs if j.get("role") in ("reviewer", "implementer", "researcher")):
+        for t in turn_records(j, read(JOBS / project / j["id"] / "status").strip()):
+            text = read(JOBS / project / j["id"] / "history" / f"turn-{t['turn']}-result.md")
+            if j["role"] == "reviewer" and t.get("finished") and t["status"] in ("done", "blocked"):
+                events.append((t["finished"], 0, any(k[0] == "F" for k in raised(text))))
+            elif j["role"] != "reviewer" and t.get("started"):
+                events.append((t["started"], 1, bool(FIXED_F.search(text)) and not t.get("owner")))
+    n = pending = 0
+    for _, writer, hit in sorted(events):
+        if not writer:
+            pending = pending or hit
+        elif pending and hit:
+            n, pending = n + 1, False
+    return n
 
 
 def pipeline_problems(project, root):
-    """Rules every pipeline keeps, checked on the jobs that ran: work on a branch that no reviewer from another
-    model family checked afterwards, and an implementer branch over the task's size budget."""
+    """Rules every pipeline keeps, checked on the jobs that ran: reviews (review_problems), an implementer branch
+    over the task's size budget, more fix rounds than the pipeline's fix:N, and a pipeline heavier than the brief's
+    `Pipeline hint:` without an `upgrade:` line in progress.md."""
     jobs = [j for _, j in task_jobs(project, root=root) if j.get("id") != root]
     out = []
     budget = task_size_budget(project, root)
@@ -227,6 +254,17 @@ def pipeline_problems(project, root):
             continue
         if read(JOBS / project / w["id"] / "status").strip() == "done" and w.get("branch"):
             out += review_problems(project, root, jobs, w)
+    name, text = task_text(project, root)
+    tp = task_pipeline(project, name, text) if name else {}
+    if p := tp.get("pipeline"):
+        if (n := fix_rounds(project, jobs)) > (allowed := strength(p).get("fix", 0)):
+            out.append(f"the task ran {n} fix rounds (review → writer cycles; owner work not counted) but its pipeline "
+                       f"`{p}` allows {allowed}; escalate instead of another round")
+        hint = pipeline_hint(text)
+        more = hint and not tp["how"].startswith("forced") and heavier(p, hint)
+        if more and not re.search(r"\bupgrade:\s*\S", read(JOBS / project / root / "progress.md"), re.I):
+            out.append(f"the pipeline `{p}` is heavier than the brief's `Pipeline hint: {hint}` ({', '.join(more)}) but "
+                       "progress.md has no `upgrade: <reason>` line")
     return out
 
 

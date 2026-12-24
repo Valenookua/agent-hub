@@ -2104,6 +2104,77 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(check("Pipeline: light"), (0, []))  # no Size line
         self.assertEqual(check("Size: small"), (0, []))  # no line count in it
 
+    def _task(self, P, root):
+        """A task file and its orchestrator job (done): (task file, orchestrator folder)."""
+        tf = config.LOGS / P / "tasks" / "2026-12-24-t.md"
+        tf.parent.mkdir(parents=True)
+        return tf, self._job_dir(P, root, {"id": root, "project": P, "role": "orchestrator", "harness": "codex",
+                                           "model": "m", "inputs": [str(tf)], "started": "2026-12-22T10:00:00"}, "done")
+
+    def test_a_heavier_pipeline_than_the_hint_needs_an_upgrade_line(self):
+        """AC1: the orchestrator may run the hint or something smaller; something heavier needs `upgrade: <reason>`."""
+        P = "hinted"
+        tf, o = self._task(P, "ho")
+        brief = "# H\n## Brief (project-owner)\nGoal: x\n- **Pipeline hint:** standard (it changes a server rule)\n"
+        tf.write_text(brief + "### Pipeline\nPipeline: explore:1 > design:pair > implement:single > review:triple > fix:2\n")
+        want = ("the pipeline `explore:1 > design:pair > implement:single > review:triple > fix:2` is heavier than the "
+                "brief's `Pipeline hint: explore:1 > design:single > implement:single > review:pair > fix:2` "
+                "(design:pair, review:triple) but progress.md has no `upgrade: <reason>` line")
+        self.assertEqual(server.pipeline_problems(P, "ho"), [want])
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as ex:
+            cli.cmd_check(argparse.Namespace(id="ho"))
+        self.assertEqual((ex.exception.code, out.getvalue().strip()), (1, f"pipeline rule: {want}"))
+        (o / "progress.md").write_text("10:00 explore — 1 brief\n10:02 upgrade: the server rule needs a design pair\n")
+        self.assertEqual(server.pipeline_problems(P, "ho"), [])
+        (o / "progress.md").write_text("10:02 upgrade:\n")  # no reason
+        self.assertEqual(server.pipeline_problems(P, "ho"), [want])
+        for text in (brief + "### Pipeline\nPipeline: light\n",  # smaller than the hint
+                     "# H\nPipeline: heavy\n" + brief,  # forced in the brief: never compared with the hint
+                     brief.replace("standard", "nonsense") + "### Pipeline\nPipeline: heavy\n"):  # no valid hint
+            tf.write_text(text)
+            self.assertEqual(server.pipeline_problems(P, "ho"), [], text)
+
+    def test_fix_rounds_count_review_to_writer_cycles(self):
+        """AC3 / addendum B: a fix round is a review that raised findings, then a writer turn (main or helper) that
+        names `[F…] fixed in`; owner work and turns without fixes never use up fix:N, nor do raw turn counts."""
+        P = "rounds"
+        tf, _ = self._task(P, "fo")
+        tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: light\n")  # fix:1
+        T = lambda m: f"2026-12-22T10:{m:02d}:00"
+
+        def put(i, role, turns, slot="main"):  # turns: [(minute, result, owner)]
+            d = config.JOBS / P / i
+            (d / "history").mkdir(parents=True, exist_ok=True)
+            runs = [{"turn": n, "harness": "x", "model": "m", "started": T(a), "finished": T(a + 2), "status": "done",
+                     "owner": owner} for n, (a, _, owner) in enumerate(turns, 1)]
+            jobs.save_job(d, {"id": i, "project": P, "role": role, "parent": "fo", "harness": "x", "model": "m",
+                              "route": {"slot": slot}, "turn": len(runs), "runs": runs, **{k: runs[-1][k] for k in
+                                                                                         ("started", "finished")}})
+            (d / "status").write_text("done")
+            for n, (_, text, _) in enumerate(turns, 1):
+                (d / "history" / f"turn-{n}-result.md").write_text(text + "\nSTATUS: done\n")
+
+        fixes = lambda: [p for p in server.pipeline_problems(P, "fo") if "fix rounds" in p]
+        put("r", "reviewer", [(5, "- [F1] major x", False), (15, "- [F2] major y", False), (25, "no findings", False)])
+        put("w", "implementer", [(1, "first turn", False), (10, "[F1] fixed in abc1234", False)])
+        put("h", "implementer", [(12, "[F1] fixed in abc1234 too", False), (20, "[F2] fixed in def5678", False)],
+            slot="helper")  # the helper's first turn follows the same review as main's fix: one round, not two
+        self.assertEqual(server.fix_rounds(P, [jobs.load_job(config.JOBS / P / i) for i in "rwh"]), 2)
+        self.assertEqual(fixes(), ["the task ran 2 fix rounds (review → writer cycles; owner work not counted) but its "
+                                   "pipeline `implement:single > review:pair > fix:1` allows 1; escalate instead of "
+                                   "another round"])
+        put("h", "implementer", [(12, "[F1] fixed in abc1234", False), (20, "[F2] fixed in def5678", True)],
+            slot="helper")  # forwarded owner work (agent reply --owner)
+        self.assertEqual(fixes(), [])
+        put("h", "implementer", [(12, "[F1] fixed in abc1234", False), (20, "answered a question", False)],
+            slot="helper")
+        self.assertEqual(fixes(), [])
+        put("w", "implementer", [(1, "first turn", False), (10, "[F1] fixed in abc1234", False),
+                                 (30, "[F2] fixed in 0123abc", False)])  # the fix of r's second review, after the owner
+        self.assertEqual(len(fixes()), 1)
+        tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: implement:single > review:pair > fix:2\n")
+        self.assertEqual(fixes(), [])
+
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model
         self.assertEqual({c("gemini-4-neon-high"), c("github-copilot/gemini-4-neon"), c("gemini-4-neon#high"),
