@@ -4662,9 +4662,9 @@ class Reports(unittest.TestCase):
             cli.cmd_report(a)
         rid = out.getvalue().strip()
         req = json.loads((config.REPORTS / "ar1" / "requests" / f"{rid}.json").read_text())
-        self.assertEqual(req, {**rec, "created": req["created"]})
+        self.assertEqual(req, {**rec, "created": req["created"], "format": report.REPORT_FORMAT})
         facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
-        self.assertEqual((facts["branch"], facts["head"]), ("feat/sum", rec["head"]))  # the branch's jobs only
+        self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 2))  # branch jobs
         self.assertEqual(facts["files"], [{"path": "calc.py", "added": 1, "removed": 1, "test": False}])
         self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
         self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
@@ -4955,6 +4955,50 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         with self.assertRaisesRegex(SystemExit, "request lock failed"):
             again()
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_head_gets_one_version_per_report_format(self):
+        """A version published before formats (no format in its record: format 1) does not hold the head for format
+        2: `agent report` queues one more, which then holds it for requests and replies like any; retries keep the
+        per-format rule, and both versions stay published and listed."""
+        self._renderer()
+        self._doubles()
+        cfg, rec, _ = self._inputs("fm1")
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        old = "20261224-000000-reporter-0f01"
+        self.assertEqual(self._publish(*self._reporter(cfg, rec, old, self._src()))[0], "done")  # a format-1 record
+        self.assertEqual(report.report_record("fm1", old)["format"], 1)
+
+        def again():
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
+                cli.cmd_report(argparse.Namespace(target="feat/sum"))
+            return out.getvalue().strip()
+        rid = again()
+        self.assertTrue(report.RID.fullmatch(rid), rid)  # queued, not "already published"
+        self.assertEqual((report.report_record("fm1", rid)["format"], cli.head_owner("fm1", "feat/sum", rec["head"]),
+                          cli.head_owner("fm1", "feat/sum", rec["head"], fmt=1)), (2, rid, old))
+        self.assertEqual(again(), rid)  # held by the format-2 request
+        d = config.JOBS / "fm1" / rid
+        jobs.save_job(d, {**jobs.load_job(d), "session": "s"})
+        (d / "status").write_text("failed")
+        rid2 = again()  # a failed request does not hold the head
+        self.assertNotIn(rid2, ("", rid, old))
+        with self.assertRaisesRegex(SystemExit, f"{rid2} holds this head"):
+            cli.cmd_reply(argparse.Namespace(id=rid, message="again", inputs=[]))
+        (config.JOBS / "fm1" / rid2 / "status").write_text("cancelled")
+        with contextlib.redirect_stdout(io.StringIO()):  # the format-1 version does not hold format 2's head
+            cli.cmd_reply(argparse.Namespace(id=rid, message="again", inputs=[]))
+        (d / "result.md").write_text(f"Summary: r\n```json canvas-report\n{json.dumps(self._src())}\n```\nSTATUS: done\n")
+        self.assertEqual(self._publish(d, jobs.load_job(d))[0], "done")
+        self.assertEqual(again(), f"already published for {rec['head'][:12]}: {report.report_url('fm1', rid)}")
+        self.assertEqual([v["id"] for v in report.report_versions("fm1", "feat/sum")["versions"]], [rid, old])
+        req = config.REPORTS / "fm1" / "requests" / f"{old}.json"
+        for bad in ("2", 0, 3, True, 2.0, None):
+            with self.subTest(format=bad):
+                req.write_text(json.dumps({**rec, "format": bad}))
+                self.assertIsNone(report.report_record("fm1", old))
+        req.write_text(json.dumps({**rec, "format": 2}))
+        self.assertEqual(report.report_record("fm1", old)["format"], 2)
 
     def test_a_cancel_kills_the_build_and_publishes_nothing(self):
         self._renderer()

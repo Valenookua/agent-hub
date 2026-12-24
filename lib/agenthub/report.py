@@ -32,6 +32,7 @@ from .web import *  # noqa: F401,F403
 from .web import _git_capped, _is_partial_clone
 
 RENDERER, LANGS = "canvas-build.mjs", ("en", "uk")
+REPORT_FORMAT = 2  # 2: a PR review (description, diagrams, coverage); a head may be reported once more per new format
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 ID = re.compile(r"[A-OQ-Z]\d{1,4}", re.ASCII)  # renderer block ids; P is the reader's pins
 TARGET = re.compile(r"([A-OQ-Z]\d{1,4})(?::[1-9]\d{0,6}(?:-[1-9]\d{0,6})?)?", re.ASCII)
@@ -821,8 +822,9 @@ def report_url(project, rid, lang="en"):
 
 
 def report_record(project, rid):
-    """The provenance record `agent report` wrote ({branch, base, head, created}), or None: the names are checked
-    before any path is built; a regular file reached without symlinks."""
+    """The provenance record `agent report` wrote ({branch, base, head, created, format}), or None: the names are
+    checked before any path is built; a regular file reached without symlinks. A record without format is format 1
+    (written before formats); one head has one version per format."""
     if not (isinstance(project, str) and PROJ.fullmatch(project) and isinstance(rid, str) and RID.fullmatch(rid)):
         return None
     try:
@@ -831,7 +833,8 @@ def report_record(project, rid):
         return None
     ok = isinstance(rec, dict) and valid_branch(rec.get("branch")) and all(
         isinstance(rec.get(k), str) and OID.fullmatch(rec[k]) for k in ("base", "head"))
-    return rec if ok else None
+    fmt = rec.get("format", 1) if ok else None
+    return {**rec, "format": fmt} if type(fmt) is int and 1 <= fmt <= REPORT_FORMAT else None
 
 
 def report_job_record(d, job):

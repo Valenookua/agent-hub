@@ -29,4 +29,4 @@
 - Write HTML or SVG, file references or links to outside resources (the server refuses them); a diagram is a spec that the server draws.
 
 ## Handoff
-Project-owner → reporter → server build → Canvas tab. A refused or failed build blocks the job with the reason; the project-owner answers with `agent reply` and the reporter returns a corrected block. A published version is never replaced: a newer head gets a new report.
+Project-owner → reporter → server build → Canvas tab. A refused or failed build blocks the job with the reason; the project-owner answers with `agent reply` and the reporter returns a corrected block. A published version is never replaced: a newer head, or a newer report format, gets a new report.

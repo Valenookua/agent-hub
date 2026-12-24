@@ -329,12 +329,12 @@ def request_lock(p):
         yield
 
 
-def head_owner(p, branch, head, skip=None):
-    """The request that holds a branch head: published, or its job not failed, cancelled, timed out or rejected (only
-    a missing status file means a request that stopped before `queued`); None if none does."""
+def head_owner(p, branch, head, skip=None, fmt=REPORT_FORMAT):
+    """The request of that report format that holds a branch head: published, or its job not failed, cancelled, timed
+    out or rejected (only a missing status file means a request that stopped before `queued`); None if none does."""
     for f in sorted((REPORTS / p / "requests").glob("*.json")):
         rec = report_record(p, f.stem)
-        if f.stem != skip and rec and (rec["branch"], rec["head"]) == (branch, head):
+        if f.stem != skip and rec and (rec["branch"], rec["head"], rec["format"]) == (branch, head, fmt):
             status = read(JOBS / p / f.stem / "status", None)
             if os.path.lexists(REPORTS / p / f.stem) or (
                     status is not None and status.strip() not in ("failed", "cancelled", "timeout", "rejected")):
@@ -368,7 +368,7 @@ def reply_locked(a, d):
     if why:
         sys.exit(f"refused: {why}")
     rec = job.get("role") == "reporter" and report_record(d.parent.name, d.name)
-    if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name)):
+    if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name, rec["format"])):
         sys.exit(f"refused: {other} holds this head now; a reply would build a second version")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
     if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
@@ -389,7 +389,8 @@ def reply_locked(a, d):
 
 
 def cmd_report(a):
-    """Queue a reporter for a branch's head (one version per head) with its provenance record and facts.json."""
+    """Queue a reporter for a branch's head (one version per head and report format) with its provenance record and
+    facts.json."""
     if os.environ.get("AGENT_JOB_ID"):
         sys.exit("refused: `agent report` is run by the project-owner, not by a job")
     d = find_job(a.target) if JOB_ID.fullmatch(a.target) else None
@@ -424,7 +425,8 @@ def cmd_report(a):
         if files is None:
             sys.exit(f"cannot report: {why or 'cannot list the changed files of the branch'}")
         rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
-        rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
+        rec = {"branch": branch, "base": base, "head": head, "created": created, "format": REPORT_FORMAT}
+        d = JOBS / p / rid
         pairs = branch_jobs(p, rec)
         tasks = report_tasks(p, pairs, a.target if root else None)
         d.mkdir(parents=True)
