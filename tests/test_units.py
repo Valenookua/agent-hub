@@ -4340,7 +4340,7 @@ class Reports(unittest.TestCase):
             self.addCleanup((config.PROJECTS / f"{name}.json").unlink)
         self._docs(cfg, rec, self._src(e2(two("b"))))  # the fixed markup names no project
         refused = [(e2(two("draw a path")), "blocks[2].diagram.nodes[0].label"),  # the text still does
-                   ({**e2(two("b")), "text": {"en": "a text", "uk": "б"}}, "en.blocks[2].html"),
+                   ({**e2(two("b")), "text": {"en": "a literal <path> tag", "uk": "б"}}, "en.blocks[2].html"),
                    ({**e2(two("b")), "title": "a rect"}, "en.blocks[2].title")]
         for b, field in refused:
             with self.subTest(field=field), self.assertRaisesRegex(report.Refused, rf"^{re.escape(field)}: names"):
@@ -4428,7 +4428,9 @@ class Reports(unittest.TestCase):
                  "all pairs": {"nodes": [n(i) for i in range(4)], "edges": [
                      e(a, b, f"{a} to {b}, a long label") for a in (0, 1) for b in (2, 3)]},
                  "long return on two nodes": {"nodes": [n(0, "a"), n(1, "b", group="g")], "edges": [
-                     e(0, 1), e(1, 0, "W" * 24)]}}
+                     e(0, 1), e(1, 0, "W" * 24)]},
+                 "long forward and return labels": {"nodes": [n(0, "a"), n(1, "b")], "edges": [
+                     e(0, 1, "W" * 24), e(1, 0, "retry")]}}
 
         def box(el):
             x, y = float(el.get("x")), float(el.get("y"))

@@ -614,12 +614,10 @@ def _diagram(d, at, lang):
                 pos[u], y = y, y + ec[u] + 16
         lanes[L], c = (c, c + inside + 2 * pad), c + inside + 2 * pad + 24
     inner = c - 24
-    for k in (k for k in range(len(edges)) if kind[k] == "back"):  # cross-end side
-        chan[k], inner = (inner + 6, 1), inner + cext[k] + 12
-    cross = inner + 12
+    returns = [k for k, route in enumerate(kind) if route == "back"]
     center = [pos[u] + ec[u] / 2 for u in range(n)]
     legs = {g: [] for g in range(-1, R)}  # gap g follows rank g; a channel leaves and enters through gaps
-    for k in chan:
+    for k in (*chan, *returns):
         legs[rank[edges[k][0]]].append(("out", k))
         legs[rank[edges[k][1]] - 1].append(("in", k))
     gap = {g: max(40 if 0 <= g < R - 1 else 12, 12 + 8 * len(ls)) for g, ls in legs.items()}
@@ -638,7 +636,10 @@ def _diagram(d, at, lang):
     for k, (s, t, x) in enumerate(edges):
         if tb and x and kind[k] == "next":  # a label beside its line, at its place along the gap
             fr = mid.get(k, gap[rank[s]] / 2) / gap[rank[s]]
-            cross = max(cross, center[s] + (center[t] - center[s]) * fr + 6 + lw(x))
+            inner = max(inner, center[s] + (center[t] - center[s]) * fr + 6 + lw(x))
+    for k in returns:  # keep return channels beyond the labels in the rank gaps
+        chan[k], inner = (inner + 6, 1), inner + cext[k] + 12
+    cross = inner + 12
     at_r, gap_at = [], {-1: (24 if tb else max(lw(v) for v in groups.values()) + 12) if groups else 0}  # group names
     r0 = gap_at[-1] + gap[-1]
     for r in range(R):
