@@ -3569,6 +3569,11 @@ class Reports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
         self.assertEqual(out.getvalue().strip(), rid)
+        for st, same in (("rejected", True), ("", True), ("failed", False)):  # only failed, cancelled, timeout free it
+            (config.JOBS / "ar1" / rid / "status").write_text(st)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                cli.cmd_report(a)
+            self.assertEqual(out.getvalue().strip() == rid, same, st)
 
     def test_a_cancel_kills_the_build_and_publishes_nothing(self):
         self._renderer()

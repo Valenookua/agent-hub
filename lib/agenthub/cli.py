@@ -355,7 +355,7 @@ def cmd_report(a):
         if rec and (rec["branch"], rec["head"]) == (branch, head):
             if os.path.lexists(REPORTS / p / f.stem):
                 return print(f"already published for {head[:12]}: {report_url(p, f.stem)}")
-            if read(JOBS / p / f.stem / "status").strip() not in ("failed", "cancelled", "timeout", "rejected", ""):
+            if read(JOBS / p / f.stem / "status").strip() not in ("failed", "cancelled", "timeout"):
                 return print(f.stem)
     rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
     rec, d = {"branch": branch, "base": base, "head": head, "created": created, "root": root and root["id"]}, JOBS / p / rid
