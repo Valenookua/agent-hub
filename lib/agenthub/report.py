@@ -206,8 +206,9 @@ def scrub(s, forms):
 
 def private_names(cfg):
     """Whole-token patterns no report may contain: the other registered projects, local.json's work organisations and
-    work folders (also their names)."""
+    work folders (also their names). An unreadable local.json refuses: the policy is unknown (fail closed)."""
     pol = work_policy()
+    _need(not pol["problem"], "local.json", "cannot be read, so private names are unknown; fix it, then `agent reply`")
     names = [c["name"] for c in all_projects() if c and c.get("name") != cfg["name"]] + pol["orgs"] + \
         [x for p in pol["paths"] for x in (str(p), p.name)]
     return [re.compile(r"(?<![\w-])" + re.escape(n) + r"(?![\w-])", re.I) for n in dict.fromkeys(names) if n]

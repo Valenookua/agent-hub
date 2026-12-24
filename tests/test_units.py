@@ -3311,6 +3311,10 @@ class Reports(unittest.TestCase):
             self.assertNotIn("SecretProj", str(cm.exception))
             src["blocks"][0]["text"]["en"] = "secretprojects and acme-corporate are other words"
             self.assertIn("secretprojects", self._docs(cfg, rec, src, [f])["en"]["blocks"][0]["html"])
+            src["blocks"][0]["text"]["en"] = "about acme-corp today"
+            config.LOCAL_FILE.write_text("{broken")  # the policy cannot be read now: nothing passes, retry once fixed
+            with self.assertRaisesRegex(report.Refused, "local.json: cannot be read"):
+                self._docs(cfg, rec, src, [f])
         finally:
             config.LOCAL_FILE.write_text("{}")
             (config.PROJECTS / "secretproj.json").unlink()

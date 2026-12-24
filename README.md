@@ -153,7 +153,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
   - code excerpts are read from git at the recorded head (regular UTF-8 files only), with the lines the branch added marked;
   - finding cards get their badge, author and ledger line from the ledger, and every settled finding needs exactly one card;
   - model text is escaped, and local paths become `<repo>`, `<hub>` or `~`;
-  - names of other projects and of work organisations or folders are refused, naming only the field.
+  - names of other projects and of work organisations or folders are refused, naming only the field; if `local.json` cannot be read, the build is refused (the policy is unknown) until it is fixed and the reporter gets `agent reply`.
 - Build:
   - the renderer pinned in `config/canvas.json` is checked against its digest before every run;
   - it runs under `/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)'` and Node's permission model (the stable `--permission` flag: Node ≥ 22.13 or ≥ 23.5, tested with 24.10; an older node refuses the build, there is no `--experimental-permission` fallback): it may read the renderer and its staging folder and write only that folder; no child processes or workers;
