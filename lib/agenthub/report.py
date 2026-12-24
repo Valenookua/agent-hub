@@ -5,6 +5,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -39,8 +40,8 @@ LOC = re.compile(r"`([A-Za-z0-9_.+@/-]+):\d+")  # a finding's `path:line`
 OUTCOMES = ("fixed", "accepted", "rejected", "deferred", "duplicate")
 # The reporter's fields per block kind, from the renderer audit (step 0): file-backed fields (file, sources, string
 # layout, images), raw html, ref labels, author colours and segment labels never reach the renderer. An explain block
-# may list the changed files it does not show (not_shown), as literal text.
-FIELDS = {"explain": {"id", "kind", "title", "meta", "text", "refs", "width", "not_shown"},
+# may list the changed files it does not show (not_shown), as literal text, and carry a diagram spec the server draws.
+FIELDS = {"explain": {"id", "kind", "title", "meta", "text", "refs", "width", "not_shown", "diagram"},
           "comment": {"id", "kind", "finding", "label", "text", "refs", "width"},
           "code": {"id", "kind", "path", "lines", "title", "note", "width"},
           "text": {"id", "kind", "content", "title", "note", "width"}}
@@ -515,6 +516,158 @@ def _rows(ids, known, lang, project):
     return out
 
 
+NODE = re.compile(r"[a-z][a-z0-9_]{0,23}", re.ASCII)
+HIDDEN = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
+CW, EW = 8.0, 6.6  # px per character, estimated generously: node text 13 px, edge and group text 11 px
+
+
+def _label(v, at, lang, limit):
+    s = _text(v, at, lang, limit=limit)
+    _need(not HIDDEN.search(s), at, "no control, bidi or zero-width characters")
+    return " ".join(s.split())
+
+
+def _wrap(s, n=20):
+    """Lines of at most n characters, broken at spaces; a longer word is split (labels are cleaned before this)."""
+    lines = []
+    for w in s.split():
+        for j in range(0, len(w), n):
+            if j == 0 and lines and len(lines[-1]) + len(w[:n]) < n:
+                lines[-1] += " " + w[:n]
+            else:
+                lines.append(w[j:j + n])
+    return lines
+
+
+def _diagram(d, at, lang):
+    """A diagram spec → (inline SVG, block width it needs). Only label text comes from the spec, escaped as the text of
+    fixed elements; every number is computed here. Laid out in (rank, cross) coordinates, swapped for TB: ranks by the
+    longest path over forward edges, groups as lanes; an edge to the next rank runs straight through its gap (widened
+    for its label), longer and back edges through channels outside the lanes, so no edge or label crosses a node."""
+    _keys(d, ("direction", "nodes", "edges"), at)
+    tb, ns, es = d.get("direction", "LR"), d.get("nodes"), d.get("edges")
+    _need(tb in ("LR", "TB"), f"{at}.direction", '"LR" or "TB"')
+    _need(isinstance(ns, list) and 2 <= len(ns) <= 12, f"{at}.nodes", "2 to 12 nodes")
+    _need(isinstance(es, list) and 1 <= len(es) <= 16, f"{at}.edges", "1 to 16 edges")
+    tb, idx, groups, nodes, edges = tb == "TB", {}, {}, [], []
+    for i, x in enumerate(ns):
+        a = f"{at}.nodes[{i}]"
+        _keys(x, ("id", "label", "group"), a)
+        _need(isinstance(x.get("id"), str) and NODE.fullmatch(x["id"]) and x["id"] not in idx, f"{a}.id",
+              "a lowercase key of at most 24 characters, used once")
+        idx[x["id"]] = i
+        g = json.dumps(x["group"], sort_keys=True) if "group" in x else None  # equal values share a group
+        if g is not None and g not in groups:
+            groups[g] = _label(x["group"], f"{a}.group", lang, 32)
+        nodes.append((_wrap(_label(x.get("label"), f"{a}.label", lang, 40)), g))
+    _need(len(groups) <= 4, f"{at}.nodes", "at most 4 groups")
+    for i, e in enumerate(es):
+        a = f"{at}.edges[{i}]"
+        _keys(e, ("from", "to", "label"), a)
+        s, t = (idx.get(e.get(k)) if isinstance(e.get(k), str) else None for k in ("from", "to"))
+        _need(s is not None and t is not None, a, "from and to name nodes of this diagram")
+        _need(s != t and (s, t) not in [x[:2] for x in edges], a, "no edge from a node to itself, none twice")
+        edges.append((s, t, _label(e["label"], f"{a}.label", lang, 24) if "label" in e else None))
+    n, back, state = len(nodes), set(), [0] * len(nodes)
+
+    def visit(u):  # depth first in node order: an edge to a node still open closes a cycle
+        state[u] = 1
+        for k, (s, t, _) in enumerate(edges):
+            if s == u and state[t] == 1:
+                back.add(k)
+            elif s == u and not state[t]:
+                visit(t)
+        state[u] = 2
+    for u in range(n):
+        if not state[u]:
+            visit(u)
+    rank = [0] * n
+    for _ in range(n):
+        for k, (s, t, _) in enumerate(edges):
+            rank[t] = rank[t] if k in back else max(rank[t], rank[s] + 1)
+    lw = lambda s: len(s) * EW + 8  # a label's width; its height is 14
+    size = [(max(72, max(len(x) for x in ls) * CW + 24), len(ls) * 17 + 14) for ls, _ in nodes]
+    er, ec = [z[tb] for z in size], [z[not tb] for z in size]  # extent along the rank and the cross axis
+    R = max(rank) + 1
+    band = [max(er[u] for u in range(n) if rank[u] == r) for r in range(R)]
+    kind = ["back" if k in back else "next" if rank[t] == rank[s] + 1 else "skip" for k, (s, t, _) in enumerate(edges)]
+    cext = [0 if x is None else lw(x) if tb else 14 for _, _, x in edges]  # a channel's label, beside its line
+    chan, c = {}, 12 + sum(cext[k] + 12 for k in range(len(edges)) if kind[k] == "skip")
+    inner = c
+    for k in (k for k in range(len(edges)) if kind[k] == "skip"):  # cross-start side, the first nearest the lanes
+        chan[k], inner = (inner - 6, -1), inner - cext[k] - 12
+    pos, lanes = {}, {}
+    for L in dict.fromkeys(g for _, g in nodes):  # one lane per group (and one for the ungrouped), in order
+        pad, stacks = 12 if L else 0, [[u for u in range(n) if nodes[u][1] == L and rank[u] == r] for r in range(R)]
+        tall = lambda s: sum(ec[u] for u in s) + 16 * (len(s) - 1)
+        inside = max(max(tall(s) for s in stacks if s), lw(groups[L]) + 12 - 2 * pad if L and tb else 0)
+        for s in stacks:
+            y = c + pad + (inside - tall(s)) / 2
+            for u in s:
+                pos[u], y = y, y + ec[u] + 16
+        lanes[L], c = (c, c + inside + 2 * pad), c + inside + 2 * pad + 24
+    inner = c - 24
+    for k in (k for k in range(len(edges)) if kind[k] == "back"):  # cross-end side
+        chan[k], inner = (inner + 6, 1), inner + cext[k] + 12
+    cross = inner + 12
+    legs = {g: [] for g in range(-1, R)}  # gap g follows rank g; a channel leaves and enters through gaps
+    for k in chan:
+        legs[rank[edges[k][0]]].append(("out", k))
+        legs[rank[edges[k][1]] - 1].append(("in", k))
+    gap = {g: max(40 if 0 <= g < R - 1 else 12, 12 + 8 * len(ls)) for g, ls in legs.items()}
+    for k, (s, _, x) in enumerate(edges):
+        if kind[k] == "next" and x:
+            gap[rank[s]] = max(gap[rank[s]], (14 if tb else lw(x)) + 24)
+    at_r, gap_at = [], {-1: (24 if tb else max(lw(v) for v in groups.values()) + 12) if groups else 0}  # group names
+    r0 = gap_at[-1] + gap[-1]
+    for r in range(R):
+        at_r.append(r0)
+        gap_at[r] = r0 + band[r]
+        r0 += band[r] + gap[r]
+    W, H = math.ceil(cross if tb else r0), math.ceil(r0 if tb else cross)
+    P = lambda r, c: (c, r) if tb else (r, c)  # (rank, cross) → (x, y)
+    f = lambda *v: " ".join(f"{z:.1f}" for z in v)
+    legx = {(side, k): gap_at[g] + 10 + 8 * j for g, ls in legs.items() for j, (side, k) in enumerate(ls)}
+    o, texts = [f'<svg width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="system-ui, sans-serif" '
+                'font-size="13" fill="currentColor">'], []
+    for L, (c0, c1) in lanes.items():  # a group's frame runs from the header strip to its last rank
+        if L:
+            end = max(at_r[rank[u]] + band[rank[u]] for u in range(n) if nodes[u][1] == L) + 10
+            (x, y), (w, h), (gx, gy) = P(4, c0), P(end - 4, c1 - c0), (c0 + 10, 16) if tb else (10, c0 + 18)
+            o.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="8" fill="none" '
+                     f'stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="4 3"/><text x="{gx:.1f}" '
+                     f'y="{gy:.1f}" font-size="11" fill-opacity="0.7">{_lit(groups[L])}</text>')
+    for k, (s, t, x) in enumerate(edges):
+        a, b = (at_r[rank[s]] + band[rank[s]], pos[s] + ec[s] / 2), (at_r[rank[t]], pos[t] + ec[t] / 2)
+        if kind[k] == "next":
+            pts, lp = [a, b], ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+        else:
+            (line, side), x1, x2 = chan[k], legx["out", k], legx["in", k]
+            pts = [a, (x1, a[1]), (x1, line), (x2, line), (x2, b[1]), b]
+            lp = ((x1 + x2) / 2, line + side * (3 + cext[k] / 2))
+        q = [P(*p) for p in pts]
+        (px, py), (qx, qy) = q[-2], q[-1]
+        ux, uy = (qx - px) / math.hypot(qx - px, qy - py), (qy - py) / math.hypot(qx - px, qy - py)
+        o.append(f'<path d="M {" L ".join(f(*p) for p in q)}" fill="none" stroke="currentColor" stroke-opacity="0.7"/>'
+                 f'<polygon points="{f(qx, qy, qx - 8 * ux + 4 * uy, qy - 8 * uy - 4 * ux)} '
+                 f'{f(qx - 8 * ux - 4 * uy, qy - 8 * uy + 4 * ux)}"/>')
+        if x:
+            lx, ly = P(*lp)
+            if kind[k] == "next" and tb:  # beside the line
+                lx, ly, anchor = min(lx + 6, W - lw(x)), ly + 4, "start"
+            else:  # above the line, or beside its channel
+                lx, ly, anchor = min(max(lx, lw(x) / 2), W - lw(x) / 2), ly + (-5 if kind[k] == "next" else 4), "middle"
+            texts.append(f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="11" text-anchor="{anchor}">{_lit(x)}</text>')
+    for u, (ls, _) in enumerate(nodes):
+        (x, y), (w, h) = P(at_r[rank[u]], pos[u]), P(band[rank[u]], ec[u])
+        top = y + h / 2 - 8.5 * (len(ls) - 1) + 4.5  # the first line's baseline
+        o.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="6" fill="currentColor" '
+                 'fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.6"/><text text-anchor="middle">' + "".join(
+                     f'<tspan x="{x + w / 2:.1f}" y="{top + 17 * j:.1f}">{_lit(z)}</tspan>' for j, z in enumerate(ls))
+                 + "</text>")
+    return "".join(o + texts) + "</svg>", W + 40
+
+
 def _block(b, i, lang, code, known, akeys, project, head):
     ids = _ids(b)
     fs = [known[k] for k in ids]
@@ -527,6 +680,14 @@ def _block(b, i, lang, code, known, akeys, project, head):
         o["content"] = _text(b.get("content"), f"{at}.content", lang, limit=4000)
     else:
         o["html"] = _html(_text(b.get("text"), f"{at}.text", lang, both=True, limit=8000))
+    if "diagram" in b:  # never shrunk: the block is as wide as the diagram needs (the renderer's default is 560)
+        svg, need = _diagram(b["diagram"], f"{at}.diagram", lang)
+        _need(need <= 2400, f"{at}.diagram", f"needs a block {need} px wide, more than 2400: use TB, fewer nodes or "
+              "shorter labels")
+        _need({"wide": 900}.get(b.get("width"), b.get("width", need)) >= need, f"{at}.width",
+              f"the diagram needs at least {need} ({lang}); leave width out to fit it")
+        o["html"] += svg
+        o.setdefault("width", max(560, need))
     if "not_shown" in b:  # literal path and reason: no `code` markup, no renderer links
         o["html"] += "<ul>" + "".join(f"<li><code>{_lit(e['path'])}</code> " + _lit(_text(
             e.get("why"), f"{at}.not_shown[{j}].why", lang, limit=300)) + "</li>" for j, e in enumerate(b["not_shown"])) \
@@ -576,6 +737,8 @@ def build_docs(src, findings, cfg, rec, forms, private):
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
                   f"finding {k} names a location (file {n} in its text): refer to a code block that shows it")
     _check_places(src)
+    blocks = [{**b, "diagram": _clean(b["diagram"], f"blocks[{i}].diagram", forms, private)} if "diagram" in b else b
+              for i, b in enumerate(blocks)]  # whole labels scrubbed and checked before wrapping splits them
     akeys, docs = {}, {}
     for lang in LANGS:
         out = [_block(b, i, lang, code, known, akeys, cfg["name"], rec["head"]) for i, b in enumerate(blocks)]

@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 import warnings
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -4278,6 +4279,169 @@ class Reports(unittest.TestCase):
                 self.assertIn(field, str(cm.exception))
                 self.assertNotRegex(str(cm.exception), r"gone\.py|old\.py|docs/|tmp\.py")
 
+    # ------------------------------------------------------------ diagrams: a spec the server draws as SVG
+
+    SVG_TAGS = {"svg", "rect", "text", "tspan", "path", "polygon"}
+    SVG_ATTRS = {"width", "height", "viewBox", "font-family", "font-size", "fill", "fill-opacity", "x", "y", "rx",
+                 "stroke", "stroke-opacity", "stroke-dasharray", "text-anchor", "d", "points"}
+    HOSTILE = ("<script>x</script>", "</text><a href=x>", "[[C1|x]]", 'data-ref="E1"', "url(#a) onload=",
+               "]]> & ' \"", "<img src=x>", "<foreignObject>")
+
+    def _svg(self, html):
+        """The parsed SVG of a block's html, checked structurally: listed elements and attributes only, attribute
+        values plain numbers and words; and no raw text that could never be legitimate output."""
+        root = ET.fromstring(html[html.index("<svg"):html.index("</svg>") + 6])
+        for e in root.iter():
+            self.assertIn(e.tag, self.SVG_TAGS)
+            self.assertLessEqual(set(e.attrib), self.SVG_ATTRS, e.tag)
+            for v in e.attrib.values():
+                self.assertRegex(v, r"^[-0-9A-Za-z .,]*$")
+        for raw in ("[[", 'data-ref="', "<img"):
+            self.assertNotIn(raw, html)
+        return root
+
+    @staticmethod
+    def _spec(n=3, d="LR", **over):
+        return {"direction": d, "nodes": [{"id": f"n{i}", "label": f"node {i}"} for i in range(n)],
+                "edges": [{"from": f"n{i}", "to": f"n{i + 1}"} for i in range(n - 1)], **over}
+
+    def test_a_diagram_is_fixed_markup_with_hostile_labels_as_text(self):
+        cfg, rec, _ = self._inputs("dg1")
+        h = self.HOSTILE
+        spec = {"direction": "TB", "nodes": [{"id": f"n{i}", "label": x, **({"group": h[i]} if i < 3 else {})}
+                                             for i, x in enumerate(h)],
+                "edges": [{"from": f"n{i}", "to": f"n{i + 1}", "label": h[-1 - i]} for i in range(len(h) - 1)]
+                + [{"from": "n7", "to": "n0", "label": "<style>@import x"}, {"from": "n0", "to": "n5"}]}
+        e2 = lambda d, **kw: {"id": "E2", "kind": "explain", "text": {"en": "Flow", "uk": "Потік"}, "diagram": d, **kw}
+        docs = self._docs(cfg, rec, self._src(e2(spec)))
+        for lang in ("en", "uk"):
+            b = docs[lang]["blocks"][2]
+            self.assertTrue(b["html"].startswith(f"<p>{'Flow' if lang == 'en' else 'Потік'}</p><svg width="))
+            root = self._svg(b["html"])
+            texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in root.iter("text")]
+            for x in (*h, "<style>@import x"):
+                self.assertIn(x, texts)  # each label comes back unchanged, as text
+            self.assertEqual(b["width"], max(560, int(root.get("width")) + 40))
+        self.assertNotEqual(*(report._diagram({**spec, "nodes": [{**spec["nodes"][0], "label": {"en": "a", "uk": "б"}},
+                                                                 *spec["nodes"][1:]]}, "d", lang)[0]
+                              for lang in ("en", "uk")))
+        two = lambda label: self._spec(nodes=[{"id": "a", "label": label}, {"id": "b", "label": "b"}],
+                                       edges=[{"from": "a", "to": "b"}])
+        b = self._docs(cfg, rec, self._src(e2(two({"en": f"reads {cfg['repo']}/calc.py", "uk": "читає"}))))
+        self.assertIn("reads &lt;repo&gt;/calc.py", b["en"]["blocks"][2]["html"])  # scrubbed before it is wrapped
+        self._project("secretproj", self.d)
+        self.addCleanup((config.PROJECTS / "secretproj.json").unlink)
+        with self.assertRaises(report.Refused) as cm:  # checked whole, before wrapping could split the name
+            self._docs(cfg, rec, self._src(e2(two("aaaaaaaaaaaaaaaaa/SecretProj"))))  # lines …/Se, cretProj
+        self.assertEqual(str(cm.exception), "blocks[2].diagram.nodes[0].label: names another project, a work "
+                                            "organisation or a work folder")
+        n = lambda i, **kw: {"id": f"n{i}", "label": f"node {i}", **kw}
+        long = {"direction": "LR", "nodes": [n(i, label="x" * 20 + " " + "y" * 19) for i in range(12)],
+                "edges": [{"from": f"n{i}", "to": f"n{i + 1}"} for i in range(11)]}
+        cases = [(self._spec(1), "diagram.nodes: 2 to 12"), (self._spec(13), "diagram.nodes: 2 to 12"),
+                 (self._spec(edges=[]), "diagram.edges: 1 to 16"), ("a -> b", "blocks[2].diagram: must be an object"),
+                 (self._spec(6, edges=[{"from": f"n{i}", "to": f"n{j}"} for i in range(6) for j in range(6)
+                                       if i != j][:17]), "diagram.edges: 1 to 16"),
+                 (self._spec(5, nodes=[n(i, group=f"g{i}") for i in range(5)]), "diagram.nodes: at most 4 groups"),
+                 (self._spec(nodes=[n(0, label="x" * 41), n(1), n(2)]), "diagram.nodes[0].label: must be a text of 1 to 40"),
+                 (self._spec(nodes=[n(0, group="g" * 33), n(1), n(2)]), "diagram.nodes[0].group: must be a text of 1 to 32"),
+                 (self._spec(edges=[{"from": "n0", "to": "n1", "label": "e" * 25}]), "diagram.edges[0].label: must be"),
+                 (self._spec(nodes=[n(0, id="N0"), n(1), n(2)]), "diagram.nodes[0].id"),
+                 (self._spec(nodes=[n(0), n(0), n(2)]), "diagram.nodes[1].id"),
+                 (self._spec(nodes=[n(0, x=1), n(1), n(2)]), "diagram.nodes[0]: unexpected field"),
+                 (self._spec(nodes=[n(0, label="a\u202eb"), n(1), n(2)]), "diagram.nodes[0].label: no control, bidi"),
+                 (self._spec(nodes=[n(0, label="a\u200bb"), n(1), n(2)]), "diagram.nodes[0].label: no control"),
+                 (self._spec(edges=[{"from": "n0", "to": "n1", "label": "a\nb"}]), "diagram.edges[0].label: no control"),
+                 (self._spec(edges=[{"from": "n0", "to": "n9"}]), "diagram.edges[0]: from and to name nodes"),
+                 (self._spec(edges=[{"from": ["n0"], "to": "n1"}]), "diagram.edges[0]: from and to name nodes"),
+                 (self._spec(edges=[{"from": "n0", "to": "n0"}]), "diagram.edges[0]: no edge from a node to itself"),
+                 (self._spec(edges=[{"from": "n0", "to": "n1"}] * 2), "diagram.edges[1]: no edge from a node to itself"),
+                 (self._spec(edges=[{"from": "n0", "to": "n1", "style": "x"}]), "diagram.edges[0]: unexpected field"),
+                 (self._spec(d="RL"), "diagram.direction"), (self._spec(html="<b>"), "blocks[2].diagram: unexpected"),
+                 (long, "blocks[2].diagram: needs a block")]
+        for d, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, self._src(e2(d)))
+                self.assertIn(field, str(cm.exception))
+        self._docs(cfg, rec, self._src(e2({**long, "direction": "TB"})))  # the same diagram fits top to bottom
+        wide = self._spec(5)
+        need = report._diagram(wide, "d", "en")[1]
+        self.assertGreater(need, 560)
+        for width, ok in (("wide", need <= 900), (need, True), (need - 1, False), (2400, True)):
+            with self.subTest(width=width):
+                if ok:
+                    self.assertEqual(self._docs(cfg, rec, self._src(e2(wide, width=width)))["en"]["blocks"][2]["width"],
+                                     width)
+                else:
+                    with self.assertRaisesRegex(report.Refused, rf"blocks\[2\]\.width: the diagram needs at least {need}"):
+                        self._docs(cfg, rec, self._src(e2(wide, width=width)))
+        self.assertEqual(self._docs(cfg, rec, self._src(e2(self._spec(2))))["en"]["blocks"][2]["width"], 560)
+
+    def test_a_diagram_keeps_its_text_size_and_no_edge_or_label_crosses_a_node(self):
+        """LR and TB, a chain, branching, a cycle, an edge skipping ranks, groups and long Ukrainian labels: text stays
+        13 and 11 px (the viewBox is the size), boxes hold their lines, everything lies inside the drawing, and no edge
+        segment or edge label overlaps a node box."""
+        uk = "Перевірка покриття змінених файлів гілки"
+        n = lambda i, label=None, **kw: {"id": f"n{i}", "label": label or f"node {i}", **kw}
+        e = lambda a, b, label=None: {"from": f"n{a}", "to": f"n{b}", **({"label": label} if label else {})}
+        specs = {"chain": self._spec(4), "branching": {"nodes": [n(i) for i in range(5)], "edges": [
+                     e(0, 1, "yes"), e(0, 2, "no"), e(1, 3), e(2, 3, "merge"), e(3, 4)]},
+                 "cycle": {"nodes": [n(i) for i in range(4)], "edges": [
+                     e(0, 1, "send"), e(1, 2, "check"), e(2, 1, "retry once more"), e(2, 3), e(3, 0, "next round")]},
+                 "skip": {"nodes": [n(i) for i in range(4)], "edges": [
+                     e(0, 1), e(1, 2), e(2, 3), e(0, 3, "shortcut taken"), e(0, 2, "also")]},
+                 "groups": {"nodes": [n(0, group="owner"), n(1, uk, group="owner"), n(2, group={"en": "server",
+                            "uk": "сервер на цій машині"}), n(3, "Зібрати сторінку в пісочниці без мережі", group={"en": "server",
+                            "uk": "сервер на цій машині"}), n(4)], "edges": [
+                     e(0, 1, "пише facts.json"), e(1, 2), e(2, 3, "перевіряє"), e(3, 4), e(4, 1, "відповідь"),
+                     e(0, 4, "інколи")]}}
+
+        def box(el):
+            x, y = float(el.get("x")), float(el.get("y"))
+            return x, y, x + float(el.get("width")), y + float(el.get("height"))
+
+        def meets(a, b, m=0.5):
+            return a[0] + m < b[2] and b[0] + m < a[2] and a[1] + m < b[3] and b[1] + m < a[3]
+
+        def crosses(p, q, r):  # does segment p-q enter the box r (shrunk by 1)? Liang-Barsky
+            t0, t1, dx, dy = 0.0, 1.0, q[0] - p[0], q[1] - p[1]
+            for pk, qk in ((-dx, p[0] - r[0] - 1), (dx, r[2] - 1 - p[0]), (-dy, p[1] - r[1] - 1), (dy, r[3] - 1 - p[1])):
+                if pk == 0 and qk < 0:
+                    return False
+                if pk:
+                    t0, t1 = (max(t0, qk / pk), t1) if pk < 0 else (t0, min(t1, qk / pk))
+            return t0 < t1
+        for name, spec in specs.items():
+            for d in ("LR", "TB"):
+                for lang in ("en", "uk"):
+                    with self.subTest(spec=name, direction=d, lang=lang):
+                        svg, need = report._diagram({**spec, "direction": d}, "d", lang)
+                        root = self._svg(svg)
+                        W, H = int(root.get("width")), int(root.get("height"))
+                        self.assertEqual((root.get("viewBox"), root.get("font-size"), need), (f"0 0 {W} {H}", "13", W + 40))
+                        nodes = [box(r) for r in root.iter("rect") if r.get("rx") == "6"]
+                        self.assertEqual(len(nodes), len(spec["nodes"]))
+                        for i, a in enumerate(nodes):
+                            self.assertTrue(0 <= a[0] and 0 <= a[1] and a[2] <= W and a[3] <= H, a)
+                            self.assertFalse(any(meets(a, b) for b in nodes[i + 1:]))
+                        for t in root.iter("text"):
+                            for s in t.iter("tspan"):  # a node's lines fit its box (13 px text, about 8 px a letter)
+                                box_ = next(b for b in nodes if b[0] <= float(s.get("x")) <= b[2]
+                                            and b[1] <= float(s.get("y")) <= b[3])
+                                self.assertLessEqual(len(s.text) * report.CW, box_[2] - box_[0] - 16)
+                            if t.get("font-size") == "11" and t.get("fill-opacity") is None:  # an edge label
+                                w, x, y = len(t.text) * report.EW, float(t.get("x")), float(t.get("y"))
+                                x0 = x - w / 2 if t.get("text-anchor") == "middle" else x
+                                lab = (x0, y - 10, x0 + w, y + 2)
+                                self.assertTrue(0 <= lab[0] and lab[2] <= W and 0 <= lab[1] and lab[3] <= H, t.text)
+                                self.assertFalse(any(meets(lab, b) for b in nodes), t.text)
+                        for p in root.iter("path"):
+                            pts = [tuple(map(float, m)) for m in re.findall(r"([-\d.]+) ([-\d.]+)", p.get("d"))]
+                            self.assertTrue(all(0 <= x <= W and 0 <= y <= H for x, y in pts))
+                            for a, b in zip(pts, pts[1:], strict=False):
+                                self.assertFalse(any(crosses(a, b, r) for r in nodes), (a, b))
+
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
         cfg, rec, g = self._inputs("in6")
         orch, rv, other = "20261224-000000-orchestrator-0004", "20261224-000100-reviewer-0005", \
@@ -4918,7 +5082,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.assertEqual(status, "blocked")
                     self.assertIn(want, msg)
 
-    def test_the_real_renderer_escapes_hostile_text_in_every_field(self):
+    def test_the_real_renderer_publishes_a_pr_review_with_a_diagram_and_escapes_hostile_text(self):
+        """A bilingual PR review as the skill lays it out — description, diagram, code, risks, tests, the finding card,
+        the process last, and a review tour — with hostile text in every field and diagram label."""
         node = self._node()
         self._install_real()
         self._doubles("deny", node)
@@ -4929,19 +5095,42 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         x = "<x-hostile>"
         (d / "result.md").write_text(f"Summary: x\n- [F1] major {x} `calc.py:2`\nSTATUS: done\n")
         both = {"en": f"{x} en.", "uk": f"{x} uk."}
+        owner = {"en": "owner", "uk": "власник"}
+        labels = {"cli": {"en": f"agent report {x}", "uk": "agent report (власник)"}, "facts": "facts.json",
+                  "build": {"en": "build_docs [[C1|x]]", "uk": "перевірки сервера [[C1|x]]"},
+                  "page": {"en": 'page data-ref="E1"', "uk": "сторінка в пісочниці"}}
+        diagram = {"direction": "LR", "nodes": [{"id": k, "label": v, **({"group": owner} if k in ("cli", "facts") else {})}
+                                                for k, v in labels.items()],
+                   "edges": [{"from": "cli", "to": "facts", "label": x}, {"from": "facts", "to": "build"},
+                             {"from": "build", "to": "page", "label": {"en": "renders", "uk": "будує"}},
+                             {"from": "page", "to": "build", "label": "<foreignObject>"}]}
+        title = lambda en, uk: {"en": f"{en} {x}", "uk": uk}
         src = {"title": x, "blocks": [
             {"id": "E1", "kind": "explain", "title": x, "meta": x, "text": both, "refs": ["C1"]},
+            {"id": "E2", "kind": "explain", "title": title("How it fits", "Як це пов'язано"), "text": both,
+             "diagram": diagram},
             {"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 2]], "title": x, "note": x},
+            {"id": "E3", "kind": "explain", "title": title("Risks", "Ризики"), "text": both, "refs": ["C1:2"]},
             {"id": "T1", "kind": "text", "title": x, "content": x, "note": x},
-            {"id": "K1", "kind": "comment", "finding": f"{rv}#F1", "label": x, "text": both, "refs": ["C1:2"]}],
-            "tours": [{"id": "walk", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": ["C1"]}]}]}
+            {"id": "K1", "kind": "comment", "finding": f"{rv}#F1", "label": x, "text": both, "refs": ["C1:2"]},
+            {"id": "E4", "kind": "explain", "title": title("Process", "Процес"), "text": both}],
+            "tours": [{"id": "review", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": [b]}
+                                                             for b in ("E1", "E2", "C1", "E3", "T1")]}]}
         rid = "20261224-000000-reporter-00a6"
         status, msg = self._publish(*self._reporter(cfg, rec, rid, src))
         self.assertEqual(status, "done", msg)
         for lang in ("en", "uk"):
+            doc = json.loads((config.REPORTS / "pb6" / rid / lang / "review.json").read_text())
+            self.assertEqual([b["id"] for b in doc["blocks"]], ["E1", "E2", "C1", "E3", "T1", "K1", "E4"])
+            self.assertEqual([s["focus"] for s in doc["tours"][0]["steps"]], [["E1"], ["E2"], ["C1"], ["E3"], ["T1"]])
+            svg = self._svg(doc["blocks"][1]["html"])
+            texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in svg.iter("text")]  # a node's lines
+            self.assertLessEqual({report._text(v, "", lang) for v in labels.values()} | {x, "<foreignObject>"},
+                                 set(texts))
             page = (config.REPORTS / "pb6" / rid / lang / "index.html").read_text()
             self.assertNotIn("<x-hostile", page)
             self.assertTrue("\\u003cx-hostile" in page or "&lt;x-hostile" in page)
+            self.assertRegex(page, r"(\\u003c|<)svg width=")
             self.assertFalse(report.page_leaks(page, report.path_forms(cfg)))
 
     def test_host_sandbox_exec_denies_the_network(self):
