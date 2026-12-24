@@ -15,20 +15,34 @@ def workdir_for(job):
     """Jobs with a branch work in that branch's worktree (shared by implementer and reviewers); others in the repo,
     and so does a reporter: it reads the recorded commits through git and needs no checkout."""
     repo = Path(job["repo"])
+    if not repo.is_dir():
+        raise RuntimeError(f"repository {repo} does not exist")
     if not job.get("branch") or job.get("role") == "reporter":
         return repo
-    wt = WORKTREES / job["project"] / slug(job["branch"])
-    if wt.exists() and git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != job["branch"]:
-        # slug() is not one-to-one (feat/a-b, feat/a/b, Feat/A-B): another branch has this folder
-        wt = wt.with_name(f"{wt.name}-{hashlib.sha1(job['branch'].encode()).hexdigest()[:8]}")
-        if wt.exists() and git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != job["branch"]:
-            raise RuntimeError(f"worktree {wt} holds another branch, not {job['branch']}")
-    if not wt.exists():
-        wt.parent.mkdir(parents=True, exist_ok=True)
-        exists = git(repo, "rev-parse", "--verify", "--quiet", job["branch"]).returncode == 0
-        r = git(repo, "worktree", "add", str(wt), *([job["branch"]] if exists else ["-b", job["branch"]]))
-        if r.returncode != 0:
-            raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
+    branch = job["branch"]
+    wt = WORKTREES / job["project"] / slug(branch)
+    # A colliding branch can occupy the plain slug. Replies keep the path used before within these two choices.
+    alternate = wt.with_name(f"{wt.name}-{hashlib.sha1(branch.encode()).hexdigest()[:8]}")
+    previous = Path(job.get("workdir") or "")
+    started = has_started(job)
+    if started and previous in (wt, alternate):
+        wt = previous
+    elif wt.is_dir():
+        if git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() == branch:
+            return wt
+        wt = alternate
+    if wt.is_dir():
+        if git(wt, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != branch:
+            raise RuntimeError(f"worktree {wt} holds another branch, not {branch}")
+        return wt
+    if started:
+        raise RuntimeError(f"its worktree {wt} no longer exists (earlier turns of this job ran there); "
+                           f"delegate a new job on {branch}")
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    exists = git(repo, "rev-parse", "--verify", "--quiet", branch).returncode == 0
+    r = git(repo, "worktree", "add", str(wt), *([branch] if exists else ["-b", branch]))
+    if r.returncode != 0:
+        raise RuntimeError(f"git worktree add failed: {r.stderr.strip()}")
     return wt
 
 

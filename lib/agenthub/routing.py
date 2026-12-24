@@ -575,11 +575,44 @@ def harness_failure(d, error, job=None):
         if why:  # after real work: a failed run (no down-mark, no fresh retry), `agent reply` continues it
             return None if worked else ("model", why)
     # claude prints a rate_limit_event on every run, also when it is allowed: telemetry, not an error
-    out = "\n".join(l for l in read(d / "stdout.log")[-20000:].splitlines() if '"rate_limit_event"' not in l)[-4000:]
+    raw = read(d / "stdout.log")
+    out = "\n".join(l for l in raw[-20000:].splitlines() if '"rate_limit_event"' not in l)[-4000:]
     text = "\n".join(filter(None, [error or "", read(d / "run.log")[-4000:], out]))
+    # auth codes (401/403) also occur as numbers in telemetry ("output_tokens":403): only error text counts for them
+    errors = "\n".join(filter(None, [error or "", error_lines(turn_log(d, 10**9), 4000), error_lines(raw, 20000)]))
     for kind, rx in (("quota", QUOTA_RE), ("auth", AUTH_RE), ("model", MODEL_RE)):
-        m = rx.search(text)
+        src = errors if kind == "auth" else text
+        m = rx.search(src)
         if m:
-            line = next((l for l in text.splitlines() if m.group(0) in l), m.group(0))
+            line = next((l for l in src.splitlines() if m.group(0) in l), m.group(0))
             return kind, line.strip()[:300]
     return None
+
+
+def failure_text(e):
+    """The error and message strings of a harness event (codex, opencode, claude, agy), never its usage numbers."""
+    if not isinstance(e, dict) or e.get("type") == "rate_limit_event":
+        return ""
+    err, item, res = (e.get(k) if isinstance(e.get(k), dict) else {} for k in ("error", "item", "result"))
+    data = err.get("data") if isinstance(err.get("data"), dict) else {}
+    found = [e.get("error"), err.get("message"), err.get("type"), err.get("name"), data.get("message"), e.get("message"),
+             item.get("message") if item.get("type") == "error" else None,
+             e.get("result") if e.get("is_error") else None,
+             *((res.get("error"), res.get("message")) if e.get("event") == "result" else ())]
+    return "\n".join(x for x in found if isinstance(x, str) and x)
+
+
+def error_lines(text, limit):
+    """Error text of the last `limit` characters of harness output: plain lines as they are, JSON events through
+    failure_text. A first line split by the cut and truncated JSON are dropped."""
+    t = text[-limit:]
+    if len(text) > limit and text[-limit - 1] != "\n":
+        t = t.partition("\n")[2]
+    out = []
+    for l in t.split("\n"):  # records end at LF only: a JSON string can hold U+2028, U+0085 or a raw control character
+        l = l.removesuffix("\r")
+        try:
+            out.append(failure_text(json.JSONDecoder(strict=False).decode(l)))
+        except ValueError:
+            out.append("" if l.lstrip().startswith(("{", "[")) else l)
+    return "\n".join(filter(None, out))

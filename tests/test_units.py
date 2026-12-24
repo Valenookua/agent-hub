@@ -724,6 +724,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                                       "/api/overview?project=../x", f"/api/overview?project={P}&branch=" + "x" * 256,
                                                       f"/api/task?project={P}&name=t1.md&branch=b")]
             self.assertEqual(codes, [200, 404, 404, 400, 200])
+            bodies = [json.loads(self._http_get(H, u)[2]) for u in ("/api/overview", "/api/overview?project=",
+                                                                    "/api/overview?project=nope", "/api/overview?project=../x")]
+            self.assertEqual(bodies, [{"error": "project required"}] * 2 + [{"error": "unknown project"}] * 2)
+            self.assertEqual(self._http_get(H, "/api/branches?project=nope")[:3:2], (404, "{}"))
             task_b = json.loads(self._http_get(H, f"/api/task?project={P}&name=t1.md&branch=b")[2])
             self.assertEqual((task_b["usage"]["runs"], task_b["findings"]), (1, []))
         self.assertEqual({t: [d.name for d, _ in ps] for t, ps in usage.task_groups(P).items()},
@@ -894,6 +898,25 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(got["list"], [["(unknown)", 0], ["A", 2], ["B", 2], ["Q", 0], ["unknown", 0]])
         self.assertEqual(got["tasks"], ["t.md", "u.md"])
 
+    def test_shown_cost_counts_each_recorded_run_once(self):
+        def shown(status, cost_file, runs=None, turn=1):
+            (self.d / "status").write_text(status); (self.d / "cost").write_text(cost_file)
+            job = {"id": "j", "role": "reporter", "turn": turn, **({"runs": runs} if runs is not None else {})}
+            s = jobs.job_summary(self.d, job)
+            return s["cost"], [t["cost"] for t in s["turns"]], s["turns"]
+        run = lambda turn, usd: {"turn": turn, "harness": "claude-code", "cost_usd": usd}
+        self.assertEqual(shown("running", "0.4600")[0], None)  # a report build: the file was collected twice
+        self.assertEqual(shown("done", "0.4600", [run(1, 0.23)])[0], "0.2300")
+        self.assertEqual(shown("running", "0.9000", [run(1, 0.1)], turn=2)[:2], ("0.1000", ["0.1000", None]))
+        cost, per_turn, modern = shown("done", "0.6000", [run(1, 0.1), run(2, 0.2)], turn=2)
+        self.assertEqual((cost, per_turn), ("0.3000", ["0.1000", "0.2000"]))
+        cost, per_turn, legacy = shown("done", "0.5", [], turn=2)  # before runs kept their cost: the file, once
+        self.assertEqual((cost, per_turn), ("0.5000", [None, "0.5000"]))
+        for turns, want in ((modern, 0.3), (legacy, 0.5)):  # a step's sum in the UI (groupRow) over the turn rows
+            got = self._ui_render("out=turnViews({id:'j',cost:'9.0000',turns:d.turns}).reduce((a,x)=>a+(+x.cost||0),0)",
+                                  turns=turns)
+            self.assertAlmostEqual(got, want)
+
     def test_the_ui_branch_and_period_survive_a_reload(self):
         ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
         restore = "\n".join(re.findall(r"^(?:const F=Object\.assign\(.*|if\(!(?:Array\.isArray\(F\.tags\)|F\.branch).*"
@@ -1030,6 +1053,49 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
 })().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
 """
         result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_ui_shows_a_pipeline_line_with_an_unknown_block(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        assertions = r"""
+(async()=>{
+ const raw='explore:1 > foo:2',how="unknown block 'foo'";
+ const o={id:'o',parent:null,project:'p',role:'orchestrator',harness:'codex',model:'m',ran_on:'A',task_file:'t.md',
+  task_files:['t.md'],status:'running',first:'',task:'',job:{}};
+ data={projects:[{name:'p'}],jobs:[o],tasks:[{file:'t.md',title:'task',project:'p',status:'in-progress',pipeline:null,
+  preset:null,how,raw,changed:false}]};
+ render();
+ const find=(n,f)=>f(n)?n:(n.children||[]).filter(c=>c&&typeof c==='object').map(c=>find(c,f)).find(Boolean);
+ const tag=find($('#list'),n=>n.text==='unknown block');assert(tag,'tag');assert(tag.title.includes(raw),tag.title);
+ tab='graph';sel={project:'p',id:'o'};const det=loadDetail(true);
+ pending.get('/api/job?project=p&id=o')(o);await det;
+ assert($('#detail').textContent.includes(raw+' — '+how),$('#detail').textContent);
+})().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
+"""
+        result = subprocess.run(["node", "-e", self._UI_STUB + script + assertions], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_an_early_detail_event_keeps_the_restored_overview_until_the_job_list_loads(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        assertions = r"""
+(async()=>{
+ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'));
+ let finished=false;process.on('exit',()=>{if(!finished)process.exitCode=1});  // a never-answered fetch hangs
+ sel={project:'p',overview:true};$('#detail').textContent='restored';
+ loadDetail();await new Promise(r=>setTimeout(r,0));  // a visibility or tick event before /api/jobs answered
+ assert.deepEqual(overviews(),[]);assert.equal($('#detail').textContent,'restored');
+ data={projects:[{name:'p'}],jobs:[],tasks:[]};const ld=loadDetail(true);
+ assert.equal(overviews().length,1);pending.get(overviews()[0])({tasks:{total:3,done:0,rejected:0,open:3},usage:{}});
+ await ld;assert.match($('#detail').textContent,/3 tasks/);finished=true;
+})().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
+"""
+        result = subprocess.run(["node", "-e", self._UI_STUB + script + assertions], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_the_canvas_tab_shows_a_report_in_a_sandboxed_frame_and_keeps_the_version(self):
@@ -1595,6 +1661,34 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(routing.harness_failure(self.d, "opencode error: unknown", self._oc("qwen3:8b", "local")), refused)
         self.assertEqual(watch(start, json.dumps(big))[0], refused)
 
+    def test_a_job_whose_worktree_is_gone_fails_and_is_not_restarted_there(self):
+        gone = self.d / "wt-gone"
+        base = {"id": "j", "project": "wg", "role": "reporter", "harness": "agy", "model": "m", "turn": 1,
+                "route": {"bound": "agy/m"}, "started": "2026-12-24T10:00:00", "workdir": str(gone)}
+        done = json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n"
+        for forced, want in ((None, "failed"), ("cancelled", "cancelled")):
+            (self.d / "stdout.log").write_text(done); (self.d / "result.md").write_text("Summary: ok\n\nSTATUS: done\n")
+            run = {"d": self.d, "job": dict(base), "p": subprocess.CompletedProcess([], 0), "files": (), "before": None,
+                   "workdir": gone}
+            with patch.object(server, "fallback") as fb, patch.object(server, "ReportBuild") as rb:
+                self.assertIsNone(server.reap(run, forced))
+            fb.assert_not_called(); rb.assert_not_called()
+            self.assertEqual((self.d / "status").read_text(), want)
+            self.assertIn(f"its work directory {gone} was removed while the job ran", (self.d / "result.md").read_text())
+        root = self.d / "jobs"  # recovery after a restart: the finished output is collected, the job fails
+        projects.save_project({**projects.PROJECT_DEFAULTS, "name": "wg", "repo": str(self.d)})
+        d = root / "wg" / "j2"; d.mkdir(parents=True)
+        jobs.save_job(d, {**base, "id": "j2", "role": "reviewer"}); (d / "status").write_text("running")
+        (d / "stdout.log").write_text(done); (d / "result.md").write_text("Summary: ok\n\nSTATUS: done\n")
+        with patch.object(server, "JOBS", root):
+            server.recover([])
+        self.assertEqual((d / "status").read_text(), "failed")
+        job = {"repo": str(self.d), "project": "wg", "branch": "feat/gone", "role": "reviewer"}
+        with self.assertRaisesRegex(RuntimeError, r"worktree .*feat-gone no longer exists .* delegate a new job on feat/gone"):
+            server.workdir_for({**job, "started": "2026-12-24T10:00:00"})
+        with self.assertRaisesRegex(RuntimeError, "repository .* does not exist"):
+            server.workdir_for({**job, "repo": str(gone), "branch": None})
+
     def test_local_reap_rechecks_for_work_after_the_watcher_fires(self):
         job = {**self._oc("qwen3:8b", "local"), "role": "explorer", "turn": 1,
                "route": {"bound": "opencode/local/qwen3:8b"}}
@@ -1879,6 +1973,27 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertIsNone(routing.harness_failure(self.d, "claude-code error: no output"))
         (self.d / "run.log").write_text("Error: usage limit reached\n")
         self.assertEqual(routing.harness_failure(self.d, None)[0], "quota")
+
+    def test_auth_failures_come_from_error_text_only(self):
+        tele = json.dumps({"event": "step_update", "step_update": {"usage": {"output_tokens": 403}}})
+        cases = [  # (run.log, stdout.log, expected kind)
+            ("===== turn 1\nHTTP 403 forbidden\n===== turn 2\nstarting\n", "", None),  # the previous turn's stderr
+            (f"===== turn 1\n{tele}\n", tele + "\n", None),
+            ("", "y" * 1000 + " HTTP 403 forbidden " + "z" * 19000 + '\n{"event": "x", "note": "HTTP 403 forbidden', None),
+            ("", json.dumps({"type": "error", "error": {"type": "provider.auth", "message": "HTTP 403: unauthorized"}}),
+             "auth"),
+            ("", tele + "\n" + json.dumps({"event": "result", "result": {"status": "ERROR", "error": "not licensed"}}),
+             "auth"),
+            # records end at LF only: a raw U+2028 does not split one, a raw control character does not hide one
+            ("", json.dumps({"event": "step_update", "step_update": {"text_delta": "hi\u2028bye", "usage": {
+                "output_tokens": 403}}}, ensure_ascii=False) + "\n", None),
+            ("", '{"event": "result", "result": {"status": "ERROR", "error": "not licensed", "note": "a\tb"}}', "auth"),
+        ]
+        for log, out, want in cases:
+            (self.d / "run.log").write_text(log); (self.d / "stdout.log").write_text(out)
+            got = routing.harness_failure(self.d, "agy error: exit 1")
+            self.assertEqual(got and got[0], want, (log[:40], out[:40]))
+        self.assertEqual(routing.harness_failure(self.d, "agy error: exit 1")[1], "not licensed")
 
     def test_a_review_counts_only_if_it_saw_the_last_write(self):
         P = "fresh"
@@ -2361,6 +2476,213 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             server.start_job = old
         self.assertEqual(started, ["child"])
 
+    def test_docs_state_the_rules_and_the_licence(self):
+        root = Path(__file__).resolve().parents[1]
+        text = lambda p: (root / p).read_text()
+        self.assertIn("Merge or rebase main into the feature branch (no merge commits)", text("config/roles/implementer.md"))
+        self.assertIn("follows directly from an acceptance criterion", text("config/roles/orchestrator.md"))
+        self.assertIn("follow directly from an acceptance criterion", text("config/skills/design.md"))
+        import tomllib
+        self.assertEqual(tomllib.loads(text("pyproject.toml"))["project"]["license"], "MIT")
+        self.assertIn("## License\n\nMIT — see [LICENSE](LICENSE).", text("README.md"))
+        self.assertTrue(text("LICENSE").startswith("MIT License"))
+
+    def test_cancel_ends_blocked_jobs_and_keeps_final_ones(self):
+        (self.d / "job.json").write_text(json.dumps({"id": "j", "role": "orchestrator", "session": "s"}))
+        (self.d / "pending_reply.json").write_text("{}")  # a held child, never started
+        out = io.StringIO()
+        with patch.object(cli, "find_job", return_value=self.d), contextlib.redirect_stdout(out):
+            for st in ("blocked", "done"):
+                (self.d / "status").write_text(st)
+                cli.cmd_cancel(argparse.Namespace(id="j"))
+            (self.d / "status").write_text("blocked")
+            cli.cmd_cancel(argparse.Namespace(id="j"))
+            with self.assertRaisesRegex(SystemExit, "job is cancelled"):
+                cli.reply_locked(argparse.Namespace(id="j", message="go on", inputs=None), self.d)
+        self.assertEqual(out.getvalue().splitlines(), ["cancelled", "job already done", "cancelled"])
+        self.assertEqual((self.d / "status").read_text(), "cancelled")
+        self.assertFalse((self.d / "pending_reply.json").exists())
+
+    def test_resign_refuses_failed_git_safety_checks(self):
+        repo, g = self._make_branch_repo()
+        branch = "feat/u"
+        g("checkout", branch)
+        old = g("rev-parse", "HEAD")
+        args = argparse.Namespace(project="fixture", branch=branch, onto="main", yes=True)
+        git = cli.git
+        for command, reason in (("rev-parse", "git rev-parse failed"), ("--remotes", "already on a remote"),
+                                ("worktree", "git worktree failed"), ("status", "git status failed")):
+            def fail_one(path, *argv, command=command):
+                if command in argv:
+                    return subprocess.CompletedProcess(argv, 128, old if command == "rev-parse" else "", "lookup failed")
+                return git(path, *argv)
+
+            with self.subTest(command=command), patch.object(cli, "load_project", return_value={"repo": str(repo),
+                                                                                              "name": "fixture"}), \
+                    patch.object(cli, "git", side_effect=fail_one), patch.object(cli, "RUN", self.d / "run"):
+                with self.assertRaisesRegex(SystemExit, reason):
+                    cli.cmd_resign(args)
+            self.assertEqual(g("rev-parse", "HEAD"), old)
+            self.assertFalse((self.d / "run").exists())
+
+    def test_live_output_masks_credentials(self):
+        ghp, sk = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2", "sk-proj-Zq9Xw8Vu7Ts6Rr5"
+        secrets_ = ["abc123def456ghi789", ghp, "opk-9f8e7d6c5b4a", "hunter2xyz", "tok_live_77aa88bb99", sk,
+                    "s3cretpw42", "hunter2plain", "errtok-5566778899", "abcdefghijk", "digest-user", "digest-response",
+                    "nested-user", "nested-response", "spaces 'and' quotes", 'spaces "and" quotes']
+        ev = [
+            {"type": "item.started", "item": {"type": "command_execution",
+                                              "command": 'curl -H "Authorization: Bearer abc123def456ghi789" https://x.io'}},
+            {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0,
+                                                "aggregated_output": "y" * 1480 + f" {ghp} " + "z" * 50}},  # clip crosses the token
+            {"type": "tool_use", "part": {"type": "tool", "tool": "webfetch", "state": {
+                "status": "running", "input": {"api_key": "opk-9f8e7d6c5b4a", "q": "q" * 300}}}},
+            {"type": "tool_use", "part": {"type": "tool", "tool": "bash", "state": {
+                "status": "running", "input": {"command": 'export PASSWORD="hunter2xyz"'}}}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "token=tok_live_77aa88bb99"}]}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1, "text_delta": "key sk-proj-Zq9X"}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1, "state": "DONE",
+                                                     "text_delta": "w8Vu7Ts6Rr5 done"}},
+            {"type": "error", "detail": {"token": "errtok-5566778899"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 403, "output_tokens": 429}},
+        ]
+        masked = {"Bearer " + "a" * 20: "Bearer [redacted]", 'password="two words"': 'password="[redacted]"',
+                  "password='two words'": "password='[redacted]'", "Authorization: Custom aaaaaaaaaaaa": "Authorization: [redacted]",
+                  "token=x": "token=[redacted]", "Bearer abc123": "Bearer [redacted]", "sk-abc123": "[redacted]",
+                  "ghp_abc123": "[redacted]", "DB_URL=postgres://u:s3cretpw42@h/db": "DB_URL=postgres://u:[redacted]@h/db",
+                  "password=hunter2plain": "password=[redacted]"}
+        masked.update({
+            "Bearer abcdefghijk": "Bearer [redacted]",
+            'Authorization: Digest username="digest-user", response="digest-response"': "Authorization: [redacted]",
+            "curl -H 'Authorization: Digest username=\"nested-user\", response=\"nested-response\"' https://x.io":
+                "curl -H 'Authorization: [redacted]' https://x.io",
+            'password="spaces \'and\' quotes" after password': 'password="[redacted]" after password',
+            "password='spaces \"and\" quotes' after password": "password='[redacted]' after password",
+        })
+        masked["DB_URL=postgres://u:" + "P" * 201 + "@h/db"] = "DB_URL=postgres://u:[redacted]@h/db"  # no length cap
+        masked["https://" + "u" * 150 + ":" + "R" * 30 + "@h"] = "https://" + "u" * 150 + ":[redacted]@h"
+        secrets_ += ["P" * 201, "R" * 30]
+        masked["Bearer " + "B" * 140000] = "Bearer [redacted]"
+        masked['Authorization: Digest response="' + "D" * 140000 + '"'] = "Authorization: [redacted]"
+        controls = ["Bearer authentication", "Using Bearer tokens.", '"output_tokens":403', "max_tokens: 100", "commit 3f2a9c1d4e5b",
+                    "see https://example.com/docs?a=1"]
+        (self.d / "stdout.log").write_text("\n".join([json.dumps(e) for e in ev] + list(masked) + controls) + "\n")
+        (self.d / "status").write_text("done")
+        (self.d / "job.json").write_text(json.dumps({"turn": 1}))
+        out = io.StringIO()
+        with patch.object(cli, "find_job", return_value=self.d), contextlib.redirect_stdout(out):
+            cli.cmd_tail(argparse.Namespace(id="j", new=False, no_color=True))
+        views = {"readable_lines": "\n".join(t for _, t in live.readable_lines((self.d / "stdout.log").read_text())),
+                 "activity": "\n".join(live.activity(self.d, {})), "agent tail": out.getvalue()}
+        for name, text in views.items():
+            with self.subTest(view=name):
+                for s in secrets_:
+                    self.assertNotIn(s[-8:], text, name)
+                for want in [*masked.values(), "Bearer [redacted]", '"api_key": "[redacted]"', 'PASSWORD="[redacted]"',
+                             "key [redacted] done", "403 in / 429 out tokens", *controls]:
+                    self.assertIn(want, text, name)
+        # a window that starts inside a line drops that fragment: Activity (400 KB) and `agent tail --new`
+        (self.d / "stdout.log").write_text('{"type": "x", "password": "' + "Q7" * 200100 + '"}\nordinary line\n')
+        self.assertEqual(live.activity(self.d, {}), ["  ordinary line"])
+        (self.d / "stdout.log").write_text('first\n{"password": "' + "Q7" * 50)
+        (self.d / "status").write_text("running")
+        lines = live.follow(self.d, from_start=False, poll=0.01)
+        self.assertEqual(next(lines), ("tick", ""))
+        with open(self.d / "stdout.log", "a") as f:
+            f.write("Q7" * 50 + '"}\nafter\n')
+        (self.d / "status").write_text("done")
+        self.assertEqual([x for x in lines if x[0] != "tick"], [("out", "after"), ("end", "done")])
+
+    def test_live_views_assemble_an_agy_message_begun_before_their_start(self):
+        ev = lambda i, text, st="ACTIVE", **pad: json.dumps({**pad, "event": "step_update", "step_update": {
+            "step_index": i, "step_type": "agent_response", "state": st, "text_delta": text}})
+        earlier = ev(1, "earlier answer") + "\n" + ev(1, "", "DONE")  # finished before the start: never replayed
+        later = "\n".join([ev(2, "w8Vu7Ts6Rr5sampleTail42 done"), ev(2, "", "DONE"), ev(3, "ordinary completed text"),
+                           ev(3, "", "DONE"), "plain line done"]) + "\n"
+        log, status = self.d / "stdout.log", self.d / "status"
+        (self.d / "job.json").write_text(json.dumps({"turn": 1}))
+        hidden = ("earlier answer", "Zq9X", "w8Vu7", "sampleTail42")
+        # Activity: the 400 KB window starts between the two pieces, or inside the record of the first piece
+        status.write_text("running")
+        for first in (ev(2, "key sk-proj-Zq9X") + "\n" + json.dumps({"event": "x", "pad": "p" * 400100}),
+                      ev(2, "key sk-proj-Zq9X", pad="p" * 400100)):
+            log.write_text(earlier + "\n" + first + "\n" + later)
+            shown = live.activity(self.d, {})
+            self.assertEqual(shown, ["» key [redacted] done", "» ordinary completed text", "  plain line done"])
+        partial = ev(4, "export TOKEN=abcdef")[:-12]  # a record still being written
+        for tail, want in ((partial, []), ("progress 50% sk-ab", ["  progress 50% "])):  # its last word held back
+            log.write_text(later + tail)
+            self.assertEqual(live.activity(self.d, {})[3:], want)
+        status.write_text("done")  # agy's json mode prints one record without a newline at the end
+        log.write_text(json.dumps({"conversation_id": "c", "response": "final answer"}))
+        self.assertEqual(live.activity(self.d, {}), ["» final answer"])
+        # agent tail --new: started after the first piece, or inside its record; a record cut at the end is not shown
+        record = ev(2, "key sk-proj-Zq9X")
+        for head, rest in ((record + "\n", ""), (record[:record.index("sk-pr") + 5], record[record.index("sk-pr") + 5:] + "\n")):
+            log.write_text(earlier + "\n" + head)
+            status.write_text("running")
+
+            def finish(_, rest=rest):
+                with log.open("a") as stream:
+                    stream.write(rest + later + ev(5, "token=abcdef")[:-8])
+                status.write_text("done")
+
+            out = io.StringIO()
+            with patch.object(cli, "find_job", return_value=self.d), patch.object(live, "time") as clock, \
+                    contextlib.redirect_stdout(out):
+                clock.sleep.side_effect = finish
+                cli.cmd_tail(argparse.Namespace(id="j", new=True, no_color=True))
+            self.assertEqual(out.getvalue().splitlines()[1:],
+                             ["» key [redacted] done", "» ordinary completed text", "plain line done", "", "── job done ──"])
+            self.assertFalse(any(h in out.getvalue() for h in hidden))
+
+    def test_live_views_show_an_agy_message_that_a_cut_record_completes(self):
+        ev = lambda i, text, st="ACTIVE", **pad: json.dumps({**pad, "event": "step_update", "step_update": {
+            "step_index": i, "step_type": "agent_response", "state": st, "text_delta": text}})
+        log, status = self.d / "stdout.log", self.d / "status"
+        (self.d / "job.json").write_text(json.dumps({"turn": 1}))
+        earlier = ev(1, "earlier answer") + "\n" + ev(1, "", "DONE") + "\n"  # whole before the boundary: never shown
+        pad = json.dumps({"event": "x", "pad": "p" * 400100})  # an unrelated record cut by Activity's window
+
+        def tail_new(head, rest):  # agent tail --new started after `head`
+            log.write_text(head); status.write_text("running")
+            lines = live.follow(self.d, from_start=False, poll=0.001)
+            self.assertEqual(next(lines), ("tick", ""))
+            with log.open("a") as stream:
+                stream.write(rest)
+            status.write_text("done")
+            return [t for k, t in lines if k not in ("tick", "end")]
+
+        for first, second, want in (("ordinary ", "completed text", "ordinary completed text"),
+                                    ("key sk-proj-Zq9X", "w8Vu7Ts6Rr5sampleTail42 done", "key [redacted] done"),
+                                    ('password="SAMPLE_FIRST\n', 'SAMPLE_END" done', 'password="[redacted]" done'),
+                                    ('Authorization: Digest response="sample\\\"\n', 'sampleDigestTail" ok',
+                                     'Authorization: [redacted]')):
+            with self.subTest(want=want):
+                head, done = earlier + ev(2, first) + "\n", ev(2, second, "DONE")
+                k = done.index(json.dumps(second)[1:-1]) + 3  # inside the DONE record's text
+                status.write_text("running")
+                for cut in (pad + "\n" + done, ev(2, second, "DONE", pad="p" * 400100)):  # between pieces, inside DONE
+                    log.write_text(head + cut + "\nafter\n")
+                    self.assertEqual(live.activity(self.d, {}), ["» " + want, "  after"])
+                for h, rest in (("", done + "\nafter\n"), (done[:k], done[k:] + "\nafter\n")):
+                    self.assertEqual(tail_new(head + h, rest), [want, "after"])
+                self.assertEqual(tail_new(head + done[:k], done[k:]), [want])  # the final record, without a newline
+                status.write_text("done"); log.write_text(head + ev(2, second, "DONE", pad="p" * 400100))
+                self.assertEqual(live.activity(self.d, {}), ["» " + want])
+        # a cut record that ends no agy message, and a message whole before the start, stay hidden
+        tool = json.dumps({"event": "step_update", "step_update": {
+            "step_index": 9, "step_type": "tool", "state": "DONE", "tool_name": "run_command",
+            "tool_info": {"output": "Command exited with code 0. " + "o" * 400100}}})
+        status.write_text("running"); log.write_text(earlier + tool + "\nafter\n")
+        self.assertEqual(live.activity(self.d, {}), ["  after"])
+        self.assertEqual(tail_new(earlier + tool[:50], tool[50:] + "\nafter\n"), ["after"])
+        self.assertEqual(tail_new(earlier[:-1], ""), [])  # its newline is never written
+        # a quoted value is masked to its closing quote within one decoded string; raw log lines are masked apart
+        self.assertEqual(live.redact('Authorization: Digest response="r1\nr2" ok'), "Authorization: [redacted]")
+        log.write_text('password="open line\nnext line" stays\n')
+        self.assertEqual(live.activity(self.d, {}), ['  password="[redacted]', '  next line" stays'])
+
     def test_follow_reads_a_new_turn_from_its_first_line(self):
         out = self.d / "stdout.log"
         (self.d / "job.json").write_text(json.dumps({"turn": 1}))
@@ -2375,6 +2697,173 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         rest = [x for x in lines]
         self.assertIn(("out", "turn two first line"), rest)
         self.assertEqual(rest[-1], ("end", "done"))
+
+    def test_live_views_preserve_ordinary_unterminated_text(self):
+        log, status = self.d / "stdout.log", self.d / "status"
+        status.write_text("running")
+        for tail, want in (("ordinary completed text", ["  ordinary completed text"]),
+                           ("see http://localhost:8765/", ["  see http://localhost:8765/"]),
+                           ("ordinary " + "a" * 8000 + " ", ["  ordinary " + "a" * 1991]),
+                           ("progress sk-ab", ["  progress "]),
+                           ("progress https://user:partial", ["  progress https://user:"]),
+                           ("progress https://user:13579", ["  progress https://user:"]),
+                           ("progress https://user:" + "P" * 250, ["  progress https://user:"]),
+                           ("progress sk-ab\r", ["  progress "]),  # a carriage return ends a redrawn progress line
+                           ("progress https://user:secret\r", ["  progress https://user:"]),
+                           ("10%\r20%\r\nfinished", ["  10%", "  20%", "  finished"]),
+                           ("progress https://user:SAMPLE_PART\rfinished\n", ["  progress https://user:", "  finished"]),
+                           ("progress sk-ab\rfinished\n", ["  progress ", "  finished"]),  # a redraw is not complete
+                           ("progress sk-ab  \rfinished\n", ["  progress   ", "  finished"]),
+                           ("at http://localhost:8080\rready\n", ["  at http://localhost:", "  ready"]),  # no port check
+                           ("at http://localhost:8080\nready\n", ["  at http://localhost:8080", "  ready"])):
+            with self.subTest(tail=tail[:40]):
+                log.write_text(tail)
+                self.assertEqual(live.activity(self.d, {}), want)
+        log.write_bytes(b'ordinary line\n{"event":"result","text":"\xe2\x82')
+        self.assertEqual(live.activity(self.d, {}), ["  ordinary line"])
+        log.write_bytes(b"progress sk-ab\xe2\x82")
+        self.assertEqual(live.activity(self.d, {}), ["  progress "])
+
+        # Preserve bracketed log lines and final URL ports. Hold an unfinished event or URL password.
+        completed = ("See http://localhost:8080?view=logs", "See http://localhost:8080#anchor", "See http://[::1]:8080",
+                     "See http://localhost:8080.", "Open the viewer (http://[::1]:8080).")
+        event = '{"type": "item.completed", "item": {"type": "agent_message", "text": "key sk-proj-Zq'
+        for st, tail, want in (("running", "[INFO] job running", ["  [INFO] job running"]), ("running", event, []),
+                               ("running", "at http://localhost:8080", ["  at http://localhost:"]),
+                               ("done", "[INFO] job complete", ["  [INFO] job complete"]), ("done", "[1, 2", ["  [1, 2"]),
+                               ("done", "at http://localhost:8080", ["  at http://localhost:8080"]), ("done", event, []),
+                               ("done", "progress https://user:partial\r", ["  progress https://user:"]),
+                               ("done", "progress https://user:999999\r", ["  progress https://user:"]),
+                               ("done", "at http://localhost:8080\r", ["  at http://localhost:"]),
+                               ("done", "progress https://user:" + "P" * 250, ["  progress https://user:"]),
+                               ("done", "progress sk-ab", ["  progress "]),
+                               *(("done", url, ["  " + url]) for url in completed),
+                               ("done", "See http://u:pw@localhost:8080?view=logs", ["  See http://u:[redacted]@localhost:8080?view=logs"]),
+                               ("done", "db postgres://admin:hunter2?sslmode=require", ["  db postgres://admin:"])):
+            with self.subTest(status=st, tail=tail[:40]):
+                status.write_text(st); log.write_text(tail)
+                self.assertEqual(live.activity(self.d, {}), want)
+        for tail, want in (("ordinary completed text", "ordinary completed text"), ("progress sk-ab", "progress "),
+                           ("progress sk-ab\r", "progress "),
+                           ("progress https://user:partial\r", "progress https://user:"),
+                           ("progress https://user:" + "P" * 250, "progress https://user:"),
+                           ("[INFO] job complete", "[INFO] job complete"),
+                           ("at http://localhost:8080", "at http://localhost:8080"), *((url, url) for url in completed),
+                           ("See http://u:pw@localhost:8080.", "See http://u:[redacted]@localhost:8080."),
+                           ("progress https://user:SAMPLE_PART\rfinished\n", "progress https://user:\rfinished"),
+                           ("progress sk-ab\rfinished\n", "progress \rfinished"),
+                           ("progress sk-ab  \rfinished\n", "progress   \rfinished"),
+                           ("progress https://user:999999\r", "progress https://user:"),
+                           ("at http://localhost:8080\r", "at http://localhost:"),
+                           ("at http://localhost:8080\rready\n", "at http://localhost:\rready"),
+                           ("at http://localhost:8080\n", "at http://localhost:8080")):
+            log.write_text("earlier line\n")
+            status.write_text("running")
+            lines = live.follow(self.d, from_start=False, poll=0.001)
+            self.assertEqual(next(lines), ("tick", ""))
+            with log.open("a") as stream:
+                stream.write(tail)
+            status.write_text("done")
+            self.assertEqual(list(lines), [("out", want), ("end", "done")])
+        # a redraw split over reads, and one inside decoded command output
+        log.write_text("earlier line\n"); status.write_text("running")
+        lines = live.follow(self.d, from_start=False, poll=0.001)
+        for part, want in (("progress https://user:SAMPLE_PART\r", ("tick", "")),
+                           ("finished\n", ("out", "progress https://user:\rfinished"))):
+            self.assertEqual(next(lines), ("tick", ""))
+            with log.open("a") as stream:
+                stream.write(part)
+            self.assertEqual(next(lines), want)
+        status.write_text("done")
+        self.assertEqual([x for x in lines if x[0] != "tick"], [("end", "done")])
+        output = json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0,
+                                                                "aggregated_output": "get https://u:SAMPLE_PART\rdone"}})
+        self.assertEqual(live.readable_lines(output), [("out", "get https://u:\rdone")])
+
+    def test_live_views_mask_redraw_fragments_before_formatting(self):
+        log, status = self.d / "stdout.log", self.d / "status"
+        for record, secret in (
+            ("x" * 1960 + " https://u:" + "SAMPLE_RAW" * 8 + "\rraw done", "SAMPLE_RAW"),
+            (json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0,
+              "aggregated_output": "other line\n" * 12 + "get https://u:SAMPLE_CODEX\rcodex done"}}), "SAMPLE_CODEX"),
+            (json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command",
+              "state": "DONE", "tool_info": {"output": "get https://u:SAMPLE_TOOL\rtool done"}}}), "SAMPLE_TOOL"),
+            (json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1,
+              "state": "DONE", "text_delta": "get https://u:SAMPLE_AGY\r"}}), "SAMPLE_AGY"),
+        ):
+            with self.subTest(record=secret):
+                log.write_text("earlier line\n")
+                status.write_text("running")
+                stream = live.follow(self.d, from_start=False, poll=0.001)
+                self.assertEqual(next(stream), ("tick", ""))
+                with log.open("a") as f:
+                    f.write(record + "\nafter\n")
+                status.write_text("done")
+                for view in (live.activity(self.d, {}), [text for _, text in stream]):
+                    text = "\n".join(view)
+                    self.assertNotIn(secret, text)
+                    self.assertIn("https://u:", text)
+                    self.assertIn("after", text)
+
+    def test_live_views_prime_only_whole_agy_events(self):
+        log, status = self.d / "stdout.log", self.d / "status"
+        ev = lambda text, state: json.dumps({"event": "step_update", "step_update": {
+            "step_index": 1, "step_type": "agent_response", "state": state, "text_delta": text}}, ensure_ascii=False)
+        prefix = '{"event":"result","result":{"duration_seconds":"agent_response"}}\n'
+        prefix += ev("ordinary\u2028key sk-proj-Zq9X", "ACTIVE") + "\n"
+        last = ev("w8Vu7Ts6Rr5sampleTail42 done", "DONE") + "\n"
+        log.write_text(prefix + "p" * 400000 + "\n" + last)
+        status.write_text("running")
+        self.assertEqual(live.activity(self.d, {}), ["» ordinary", "» key [redacted] done"])
+
+        log.write_text(prefix)
+        lines = live.follow(self.d, from_start=False, poll=0.001)
+        self.assertEqual(next(lines), ("tick", ""))
+        with log.open("a") as stream:
+            stream.write(last)
+        status.write_text("done")
+        self.assertEqual(list(lines), [("msg", "ordinary\u2028key [redacted] done"), ("end", "done")])
+
+    def test_follow_reads_the_replacement_log_without_the_old_offset(self):
+        log, status = self.d / "stdout.log", self.d / "status"
+        log.write_text("earlier line\n")
+        status.write_text("running")
+        lines = live.follow(self.d, from_start=False, poll=0.001)
+        self.assertEqual(next(lines), ("tick", ""))
+        with log.open("a") as stream:
+            stream.write("rotation pending\n")
+
+        open_log = open
+
+        def rotate(path, *args, **kwargs):
+            if path == log:
+                log.rename(self.d / "old.stdout.log")
+                log.write_text("Authorization: Basic sampleSecret42\nsecond line\n")
+                status.write_text("done")
+            return open_log(path, *args, **kwargs)
+
+        # Rotate once, immediately before the reader opens the file to read new bytes.
+        with patch.object(live, "open", side_effect=rotate, create=True):
+            self.assertEqual(next(lines), ("out", "Authorization: [redacted]"))
+        self.assertEqual(list(lines), [("out", "second line"), ("end", "done")])
+
+    def test_follow_reads_the_final_bytes_when_completion_races_the_poll(self):
+        log, status = self.d / "stdout.log", self.d / "status"
+        log.write_text("earlier line\n")
+        status.write_text("running")
+        lines = live.follow(self.d, from_start=False, poll=0.001)
+        self.assertEqual(next(lines), ("tick", ""))
+        read = live.read
+
+        def finish(path, *args):
+            if path == status and status.read_text() == "running":
+                with log.open("a") as stream:
+                    stream.write("last line\n")
+                status.write_text("done")
+            return read(path, *args)
+
+        with patch.object(live, "read", side_effect=finish):
+            self.assertEqual(list(lines), [("out", "last line"), ("end", "done")])
 
     def _make_preview_repo(self):
         repo = self.d / "preview-repo"
@@ -2827,6 +3316,34 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         with self.assertRaises(ChildProcessError):
             os.waitpid(-1, os.WNOHANG)
 
+    def test_branch_git_kills_a_wrapper_that_keeps_stdout_open_and_reads_refs_names(self):
+        repo, g = self._make_branch_repo()
+        for n in ("refs/feature", "refs/refs/feature"):
+            g("update-ref", f"refs/heads/{n}", "main")
+        self.assertEqual({n: s["state"] for n, s in web.branch_git(repo, ["refs/feature", "refs/refs/feature"]).items()},
+                         {"refs/feature": "open", "refs/refs/feature": "open"})
+        self.assertFalse(web.valid_branch("refs/feature"))  # preview and canvas callers keep the strict check
+        pidfile = self.d / "wrapper.pid"
+        wrapper = self.d / "git-wrapper"
+        wrapper.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nsleep 30 &\necho x\n")  # the leader exits, sleep holds stdout
+        wrapper.chmod(0o755)
+        t0 = time.monotonic()
+        with patch.object(web.shutil, "which", lambda _name: str(wrapper)):
+            got = web.branch_git(repo, ["feat/u"], budget=0.5)
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(got, {"feat/u": {"state": "unknown", "ahead": None, "signing": None}})
+        with self.assertRaises(ChildProcessError):  # the leader is reaped
+            os.waitpid(-1, os.WNOHANG)
+        group, end = int(pidfile.read_text()), time.monotonic() + 2
+        while time.monotonic() < end:  # and its background child is killed with the group
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the wrapper's process group is still alive")
+
     def test_branch_git_degrades_on_limits_timeouts_and_bad_output(self):
         import time
         repo, g = self._make_branch_repo()
@@ -2858,6 +3375,11 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(got, {"feat/u": unknown})
         with self.assertRaises(ChildProcessError):  # killed and reaped
             os.waitpid(-1, os.WNOHANG)
+        # A ready pipe is still outside the budget when launching git used the remaining time.
+        with patch.object(web, "time") as clock, patch.object(web.selectors, "DefaultSelector") as selector:
+            clock.monotonic.side_effect = (0, 2, 2)
+            self.assertIsNone(web._git_capped(repo, ["version"], 1024, deadline=1))
+            selector.return_value.__enter__.return_value.select.assert_not_called()
         oid, oid2, tree = b"a" * 40, b"c" * 40, b"b" * 40
         out = lambda data, code=0: lambda args, cap, inp=None: subprocess.CompletedProcess(args, code, data, b"")
         obj = lambda o, body, kind=b"commit", size=None: \
@@ -3337,73 +3859,127 @@ class Reports(unittest.TestCase):
             config.LOCAL_FILE.write_text("{}")
             (config.PROJECTS / "secretproj.json").unlink()
 
-    def test_a_work_project_may_name_its_own_organisation_and_folder(self):
-        own = self.d / "clientwork"
+    def test_a_work_project_may_name_every_work_organisation_and_folder(self):
+        """A work project (stored tag, inside a work folder, or else its one raw origin a GitHub URL of a work
+        organisation) may name every work organisation and work folder of local.json; other registered projects stay
+        refused, also when a name overlaps a work name, and so does every work name in a non-work project, under an
+        unreadable local.json, or where only the shared (loose) remote match calls the repository work."""
+        os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        own, lab = self.d / "clientwork", self.d / "labwork"
         own.mkdir()
         repo, base, head, g = self._repo("clientwork/app")
-        (repo / "names.py").write_text('ORG = "acme-corp"  # clientwork\n')
+        (repo / "names.py").write_text('ORG = "acme-labs"  # labwork\n')  # code naming organisation B, another folder
         g("add", "."); g("commit", "-qm", "names")
         rec = {"branch": "feat/sum", "base": base, "head": g("rev-parse", "HEAD")}
-        cfg = self._project("pv1", repo, tags=("work",))
+        work = self._project("pv1", repo)  # no stored tag, no remote: work as it lies in a work folder
+        recs, gits = {"pv1": rec}, {}
+        for name, tags in (("pv2", ("work",)), ("pv3", ()), ("pv4", ())):
+            r, b, h, gits[name] = self._repo(f"plain-{name}")
+            recs[name] = {"branch": "feat/sum", "base": b, "head": h}
+            self._project(name, r, tags)
+        tagged, plain, remote = (projects.load_project(n) for n in ("pv2", "pv3", "pv4"))
         self._project("secretproj", self.d)
-        self.addCleanup((config.PROJECTS / "secretproj.json").unlink)
+        for p in ("secretproj", "pv1", "pv2", "pv3", "pv4"):
+            self.addCleanup((config.PROJECTS / f"{p}.json").unlink)
         self.addCleanup(config.LOCAL_FILE.write_text, "{}")
-        policy = lambda *paths: config.LOCAL_FILE.write_text(json.dumps({"work": {
-            "github_orgs": ["ACME-corp", "rival-org"], "paths": [str(own), str(self.d / "rivalwork"), *paths]}}))
-        policy()
-        f = self._finding(outcome="fixed", text="`calc.py:2` acme-corp code in clientwork")
-        src = lambda word: self._src({"id": "C2", "kind": "code", "path": "names.py", "lines": [[1, 1]]},
-                                     {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1", "refs": ["C1"],
-                                      "text": {"en": f"about {word} today", "uk": "так"}})
+        config.LOCAL_FILE.write_text(json.dumps({"work": {"github_orgs": ["ACME-corp", "acme-labs"],
+                                                          "paths": [str(own), str(lab)]}}))
+        self.assertEqual([projects.project_tags(c) for c in (work, tagged, plain)], [["work"], ["work"], []])
+        f = self._finding(outcome="fixed", text="`calc.py:2` acme-labs code, see labwork")
+        named = lambda w: {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1", "refs": ["C1"],
+                           "text": {"en": f"{w} and {lab}/notes, from acme-corp", "uk": f"{w} і clientwork"}}
+        docs = self._docs(work, rec, self._src({"id": "C2", "kind": "code", "path": "names.py", "lines": [[1, 1]]},
+                                               named("acme-labs")), [f])
+        for lang in ("en", "uk"):  # code, ledger and the reporter's text in both languages
+            text = json.dumps(docs[lang], ensure_ascii=False)
+            for word in ("acme-labs", "labwork", "acme-corp" if lang == "en" else "clientwork"):
+                self.assertIn(word, text)
 
-        def names(word, url=None, *more):  # True if the report may name `word` with this origin
-            for r in ("origin", "upstream"):
-                with contextlib.suppress(subprocess.CalledProcessError):
-                    g("remote", "remove", r)
-            if url:
-                g("remote", "add", "origin", url)
-            for a in more:
-                g(*a)
+        def names(cfg, word):  # True if cfg's report may name `word`
+            src = self._src({"id": "T1", "kind": "text", "content": {"en": f"about {word}", "uk": f"про {word}"}})
             try:
-                return bool(self._docs(cfg, rec, src(word), [f]))
+                return bool(self._docs(cfg, recs[cfg["name"]], src, []))
             except report.Refused as e:
                 self.assertNotIn(word.lower(), str(e).lower())
                 self.assertRegex(str(e), "names another project, a work organisation or a work folder|local.json: cannot")
                 return False
-        ok = "git@github.com:acme-corp/app.git"
-        for word in ("acme-corp", "clientwork", str(own), f"{own}/notes"):  # code, ledger and the reporter's text
-            with self.subTest(word=word):
-                self.assertTrue(names(word, ok))
-        for url in ("git@github.com:acme-corp/app", "ssh://git@github.com:22/acme-corp/app.git",
-                    "ssh://git@github.com/Acme-Corp/app/", "https://github.com/acme-corp/app",
-                    "https://x-token:secret@github.com/acme-corp/app.git/"):
-            with self.subTest(url=url):
-                self.assertTrue(names("acme-corp", url))
-        for word, url, *more in [("rival-org", ok), ("rivalwork", ok), ("SecretProj", ok),
-                                 ("rival-org", ok, ["remote", "add", "upstream", "https://github.com/rival-org/app"]),
-                                 ("rival-org", ok, ["config", "remote.origin.pushurl", "git@github.com:rival-org/app"]),
-                                 ("acme-corp", ok, ["config", "--add", "remote.origin.url", "git@github.com:acme-corp/x"]),
-                                 ("acme-corp", "git@github.com.evil.example:acme-corp/x.git"),
-                                 ("acme-corp", "https://evilgithub.com/acme-corp/x"),
-                                 ("acme-corp", "https://github.com.evil.example/acme-corp/x"),
-                                 ("acme-corp", "https://evil.example?@github.com/acme-corp/x"),
-                                 ("acme-corp", "https://evil.example#@github.com/acme-corp/x"),
-                                 ("acme-corp", "https://evil.example\\@github.com/acme-corp/x"),
-                                 ("acme-corp", "https://gitlab.com/acme-corp/x"), ("acme-corp", None),
-                                 ("acme-corp", "gh:acme-corp/x", ["config", "url.git@github.com:.insteadOf", "gh:"])]:
-            with self.subTest(word=word, url=url, more=more):  # the raw URL counts, never a rewritten one
-                self.assertFalse(names(word, url, *more))
-        self.assertTrue(names("acme-corp", ok))
-        with patch.object(report, "_git", return_value=f"{ok}\r\n".encode()):
-            self.assertTrue(any(p.search("acme-corp") for p in report.private_names(cfg)))
-        self.addCleanup((config.PROJECTS / "acme-corp.json").unlink, missing_ok=True)
-        self._project("acme-corp", self.d / "acme")  # a registered project of that name: refused all the same
-        self.assertFalse(names("acme-corp", ok))
-        (config.PROJECTS / "acme-corp.json").unlink()
-        policy(str(self.d / "elsewhere" / "clientwork"))  # another work folder with the same name
-        self.assertFalse(names("clientwork", ok))
-        config.LOCAL_FILE.write_text("{broken")
-        self.assertFalse(names("acme-corp", ok))
+        words = ("acme-corp", "ACME-labs", "clientwork", "labwork", str(lab), f"{own}/x")
+        for cfg in (work, tagged):
+            for word in words:
+                with self.subTest(project=cfg["name"], word=word):
+                    self.assertTrue(names(cfg, word))
+        for cfg, word in [*((plain, w) for w in words), (work, "SecretProj"), (tagged, "secretproj")]:
+            with self.subTest(project=cfg["name"], refused=word):
+                self.assertFalse(names(cfg, word))
+        for overlap in ("acme-labs", "labwork"):  # a registered project named like a work name: refused all the same
+            self._project(overlap, self.d / overlap)
+            with self.subTest(overlap=overlap):
+                self.assertFalse(names(work, overlap))
+            (config.PROJECTS / f"{overlap}.json").unlink()
+        g4 = gits["pv4"]  # untagged, outside every work folder: only a genuine GitHub origin of organisation A counts
+
+        def origin(url, *more):
+            for r in ("origin", "upstream"):
+                with contextlib.suppress(subprocess.CalledProcessError):
+                    g4("remote", "remove", r)
+            if url:
+                g4("remote", "add", "origin", url)
+            for a in more:
+                g4(*a)
+        for url in ("git@github.com:acme-corp/app.git", "git@github.com:acme-corp/app",
+                    "ssh://git@github.com:22/acme-corp/app.git", "ssh://git@github.com/Acme-Corp/app/",
+                    "https://github.com/acme-corp/app", "https://x-token:secret@github.com/acme-corp/app.git/"):
+            origin(url)
+            for word in ("acme-labs", "labwork", f"{lab}/notes"):
+                with self.subTest(url=url, word=word):
+                    self.assertTrue(names(remote, word))
+        for url, *more in [("https://code.example/github.com/acme-corp/app",),  # in another host's path
+                           ("https://code.example/x?github.com/acme-corp/app",),
+                           ("git@github.com.evil.example:acme-corp/x.git",), ("https://evilgithub.com/acme-corp/x",),
+                           ("https://github.com.evil.example/acme-corp/x",),
+                           ("https://evil.example?@github.com/acme-corp/x",),
+                           ("https://evil.example#@github.com/acme-corp/x",),
+                           ("https://evil.example\\@github.com/acme-corp/x",),
+                           ("git@github.com:someone/app",
+                            ["remote", "add", "upstream", "https://github.com/acme-corp/a"]),
+                           ("https://code.example/x",
+                            ["config", "remote.origin.pushurl", "git@github.com:acme-corp/x"]),
+                           ("git@github.com:acme-corp/app", ["config", "--add", "remote.origin.url",
+                                                             "git@github.com:acme-corp/x"]),  # two values: ambiguous
+                           ("gh:acme-corp/x", ["config", "url.git@github.com:.insteadOf", "gh:"])]:  # raw URL only
+            origin(url, *more)
+            for word in ("acme-labs", "labwork"):
+                with self.subTest(url=url, more=more, word=word):
+                    self.assertFalse(names(remote, word))
+        origin("https://code.example/github.com/acme-corp/app")
+        self.assertEqual(projects.project_tags(remote), ["work"])  # the shared classification is unchanged
+        origin("https://github.com/acme-corp/app")
+        mirror = "url.https://code.example/github.com/acme-corp/.insteadOf"
+        g4("config", mirror, "https://github.com/acme-corp/")
+        self.assertEqual(projects.project_tags(remote), ["work"])
+        self.assertFalse(names(remote, "acme-labs"))
+        g4("config", "--unset", mirror)
+        git_config = self.d / "global.gitconfig"
+        g4("config", "--file", str(git_config), mirror, "https://github.com/acme-corp/")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(git_config)}):
+            self.assertEqual(projects.project_tags(remote), ["work"])
+            self.assertFalse(names(remote, "acme-labs"))
+        g4("config", "--file", str(git_config), "--unset", mirror)
+        g4("config", "--file", str(git_config), "remote.origin.url", "https://code.example/repo")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(git_config)}):
+            self.assertFalse(names(remote, "acme-labs"))
+        origin("git@github.com:acme-corp/app.git")
+        self.assertTrue(names(remote, "acme-labs"))
+        with patch.object(report, "project_tags", return_value=[]):  # never beyond the shared work classification
+            self.assertFalse(names(remote, "acme-labs"))
+        real = report._git
+        for out in (None, b"git@github.com:acme-corp/app.git\r\n"):  # origin unreadable, or an odd value: fail closed
+            fake = lambda repo, args, cap=1 << 20, out=out: out if args[0] == "config" else real(repo, args, cap)
+            with self.subTest(git=out), patch.object(report, "_git", fake):
+                self.assertFalse(names(remote, "acme-labs"))
+        config.LOCAL_FILE.write_text("{broken")  # the policy cannot be read: nothing passes
+        self.assertFalse(names(work, "acme-labs"))
+        self.assertFalse(names(tagged, "about"))
 
     def test_finding_cards_follow_the_ledger(self):
         cfg, rec, g = self._inputs("in5")
@@ -3547,6 +4123,37 @@ class Reports(unittest.TestCase):
                 with self.assertRaisesRegex(report.Refused, re.escape(f"blocks[{2 + i}].refs: finding {k} names a "
                                                                       "location (file 2 in its text)")):
                     self._docs(cfg, rec, src(cards), fs2)
+
+    def test_a_card_listing_several_findings_may_have_60_refs(self):
+        """A primary and its linked duplicates must share one card and may name more files than the 20 refs of other
+        blocks: such a card takes up to 60 refs (as many as code blocks), and every listed finding's file still needs
+        its ref."""
+        cfg, rec, g = self._inputs("rf1")
+        for n in range(1, 22):
+            (Path(cfg["repo"]) / f"f{n}.py").write_text(f"x{n} = {n}\n")
+        g("add", "."); g("commit", "-qm", "files")
+        rec["head"] = g("rev-parse", "HEAD")
+        k = lambda n: f"{self.RV}#F{n}"
+        fs = [self._finding("F1", text="`f1.py:1` wrong", outcome="fixed"),
+              *(self._finding(f"F{n}", severity="minor", text=f"`f{n}.py:1` same", outcome="duplicate", same_as=k(1))
+                for n in range(2, 22))]
+        code = [{"id": f"C{n + 1}", "kind": "code", "path": f"f{n}.py", "lines": [[1, 1]]} for n in range(1, 22)]
+        refs, fold = [f"C{n + 1}" for n in range(1, 22)], [k(n) for n in range(1, 22)]  # 21 files, one ref each
+        card = lambda r, finding=None: {"id": "K1", "kind": "comment", "refs": r, "finding": finding or fold,
+                                        "text": {"en": "why", "uk": "чому"}}
+        src = lambda *b: self._src(*code, *b)
+        self.assertEqual(self._docs(cfg, rec, src(card(refs)), fs)["en"]["blocks"][-1]["refs"], refs)
+        self._docs(cfg, rec, src(card(refs + ["C2:1"] * 39)), fs)  # 60
+        e21 = {"id": "E2", "kind": "explain", "refs": refs, "text": {"en": "x", "uk": "x"}}
+        for blocks, field in [((card(refs[:-1]),), f"blocks[23].refs: finding {k(21)} names a location"),
+                              ((card(refs + ["C2:1"] * 40),), "blocks[23].refs: at most 60 refs"),
+                              ((card(refs, k(1)),), "blocks[23].refs: at most 20 refs (60 on a card listing"),
+                              ((card(refs, [k(1)]),), "blocks[23].refs: at most 20 refs"),  # a list of one id
+                              ((card(refs), e21), "blocks[24].refs: at most 20 refs")]:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, src(*blocks), fs)
+                self.assertIn(field, str(cm.exception))
 
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
         cfg, rec, g = self._inputs("in6")
@@ -3773,12 +4380,13 @@ class Reports(unittest.TestCase):
             f.write_text("# t\n")
         (tasks / "link.md").symlink_to(tasks / "a.md")
         (tasks / "out.md").symlink_to(other / "b.md")
+        alias = self.d / "logs" / "tp1" / "tasks" / "a.md"
         canon = str(tasks / "a.md")
         with patch.dict(os.environ, {"HOME": str(config.HOME.parent)}):
             for p, want in [("tasks/a.md", canon), (canon, canon), (os.path.realpath(canon), canon),
                             ("~/hub/logs/tp1/tasks/a.md", canon), ("tasks/missing.md", None),
                             (str(other / "b.md"), None), ("tasks/b.md", None),  # another project's task
-                            (str(self.d / "logs" / "tp1" / "tasks" / "a.md"), None),  # the same suffix elsewhere
+                            (str(alias), None),  # the same suffix elsewhere
                             (f"{tasks}/../tasks/a.md", None), ("tasks/../tasks/a.md", None), ("tasks/x/a.md", None),
                             ("tasks/link.md", None), (str(tasks / "out.md"), None), ("tasks/sub.md", None),
                             ("tasks/real.txt", None), ("a.md", None), ("logs/tp1/tasks/a.md", None), (None, None),
@@ -3786,10 +4394,108 @@ class Reports(unittest.TestCase):
                             ("tasks/odd.md\n", None)]:
                 with self.subTest(p=p):
                     self.assertEqual(jobs.project_task_file("tp1", p), want)
+        alias.unlink()
+        alias.symlink_to(canon)
+        self.assertIsNone(jobs.project_task_file("tp1", str(alias)))
         self.assertEqual(jobs.task_refs("Brief: `tasks/a.md`. Also (/x/tasks/b.md), '~/t/c.md', \"tasks/d.md\"! "
                                         "[tasks/e.md]; tasks/f.md/notes.txt tasks/g.mdx mytasks/h.md see tasks/i.md:"),
                          ["tasks/a.md", "/x/tasks/b.md", "~/t/c.md", "tasks/d.md", "tasks/e.md", "tasks/i.md"])
         self.assertEqual(jobs.task_refs(None), [])
+
+    def test_a_redirected_project_or_tasks_folder_holds_no_task_files(self):
+        """A link below the logs root (the project's folder, or its tasks folder) leading to another project's tasks:
+        no form names a task file, so neither inference nor a reporter's inputs or facts follow it; a linked hub
+        does."""
+        cfg, rec, _ = self._inputs("rd1")
+        other, proj = config.LOGS / "rd9" / "tasks", config.LOGS / "rd2"
+        other.mkdir(parents=True)
+        (other / "x.md").write_text("# other project's brief\n")
+        (config.LOGS / "rd1").mkdir(parents=True, exist_ok=True)
+        (config.LOGS / "rd1" / "tasks").symlink_to(other, target_is_directory=True)
+        proj.symlink_to(other.parent, target_is_directory=True)  # the project's folder itself
+        for f in (lambda: shutil.rmtree(config.LOGS / "rd1"), proj.unlink, lambda: shutil.rmtree(other.parent)):
+            self.addCleanup(f)
+        for p in ("rd1", "rd2"):
+            for form in ("tasks/x.md", str(config.LOGS / p / "tasks" / "x.md"), str(other / "x.md")):
+                with self.subTest(project=p, form=form):
+                    self.assertIsNone(jobs.project_task_file(p, form))
+        self.assertEqual(jobs.project_task_file("rd9", "tasks/x.md"), str(other / "x.md"))  # its own project: valid
+        alias = self.d / "linked-hub"
+        alias.symlink_to(config.HOME, target_is_directory=True)
+        linked = str(alias / "logs" / "rd9" / "tasks" / "x.md")
+        with patch.object(jobs, "LOGS", alias / "logs"):  # a hub reached through a link keeps its task files
+            for form in ("tasks/x.md", linked, str(other / "x.md")):
+                with self.subTest(alias=form):
+                    self.assertEqual(jobs.project_task_file("rd9", form), linked)
+            self.assertIsNone(jobs.project_task_file("rd1", "tasks/x.md"))
+        orch = "20261224-000000-orchestrator-0d01"
+        self._job_dir("rd1", orch, {"id": orch, "project": "rd1", "role": "orchestrator", "branch": "feat/sum",
+                                    "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00",
+                                    "inputs": ["tasks/x.md", str(config.LOGS / "rd1" / "tasks" / "x.md")]}, "done")
+        self.assertEqual(report.report_tasks("rd1", report.branch_jobs("rd1", rec)), [])
+        self._renderer()
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(argparse.Namespace(target=orch))
+        d = config.JOBS / "rd1" / out.getvalue().strip()
+        self.assertEqual(jobs.load_job(d)["inputs"], [str(d / "facts.json")])
+        self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [])
+
+    def test_orchestrators_and_reporters_belong_to_checked_task_files_only(self):
+        """A missing, folder or symlink entry of the tasks folder before valid task files is no membership of an
+        orchestrator or reporter (/api/jobs, agent usage, the task's pipeline and size budget); valid order kept."""
+        tasks = config.LOGS / "vm1" / "tasks"
+        tasks.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, tasks.parent)
+        (tasks / "b.md").write_text("# B\nSize: about 120 lines\n")
+        (tasks / "a.md").write_text("# A\nSize: about 900 lines\n")
+        (tasks / "dir.md").mkdir()
+        (tasks / "link.md").symlink_to(tasks / "a.md")
+        bad = [str(tasks / n) for n in ("missing.md", "dir.md", "link.md")]
+        o, rp, imp = ("20261224-000000-orchestrator-0e01", "20261224-000300-reporter-0e01",
+                      "20261224-000100-implementer-0e01")
+        common = {"project": "vm1", "harness": "codex", "model": "m", "created": "2026-12-24T00:00:00"}
+        for i, job in [(o, {"role": "orchestrator", "pipeline": ["implement"], "inputs": [*bad, str(tasks / "b.md"),
+                                                                                         str(tasks / "a.md")]}),
+                       (rp, {"role": "reporter", "inputs": [str(self.d / "facts.json"), *bad, str(tasks / "a.md")]}),
+                       (imp, {"role": "implementer", "parent": o, "inputs": bad})]:  # other roles: by folder, as before
+            self._job_dir("vm1", i, {"id": i, **common, **job}, "done")
+        view = {j["id"]: (j["task_file"], j["task_files"]) for j in web.all_jobs() if j["project"] == "vm1"}
+        self.assertEqual(view, {o: ("b.md", ["b.md", "a.md"]), rp: ("a.md", ["a.md"]),
+                                imp: ("missing.md", ["missing.md", "dir.md", "link.md"])})
+        member = lambda t: sorted(x.name for x, _ in usage.task_jobs("vm1", task=t))
+        self.assertEqual((member("b.md"), member("a.md")), ([o, imp], [o, imp, rp]))
+        self.assertEqual(member("missing.md"), [imp])  # the implementer's own legacy entry, not its orchestrator's
+        self.assertEqual([web.task_pipeline("vm1", t, "")["pipeline"] for t in ("b.md", "missing.md")],
+                         [["implement"], None])
+        self.assertEqual(server.task_size_budget("vm1", o), 120)
+
+    def test_persisted_bare_task_inputs_count_like_canonical_ones(self):
+        """`tasks/<name>` kept in job.json (a hand edit survives turns) is the same membership as the canonical path:
+        /api/jobs, agent usage, the task's pipeline and size budget. A task scan checks only inputs of its file name."""
+        tasks = config.LOGS / "vm2" / "tasks"
+        tasks.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, tasks.parent)
+        (tasks / "b.md").write_text("# B\nSize: about 80 lines\n")
+        (tasks / "a.md").write_text("# A\n")
+        o, rp, ex = ("20261224-000000-orchestrator-0f01", "20261224-000300-reporter-0f01",
+                     "20261224-000100-explorer-0f01")
+        common = {"project": "vm2", "harness": "codex", "model": "m", "created": "2026-12-24T00:00:00"}
+        for i, job in [(o, {"role": "orchestrator", "track": "light", "inputs": ["tasks/missing.md", "tasks/b.md",
+                                                                               str(tasks / "a.md")]}),
+                       (rp, {"role": "reporter", "inputs": [str(self.d / "facts.json"), "tasks/a.md"]}),
+                       (ex, {"role": "explorer", "inputs": ["tasks/missing.md", "tasks/a.md", "tasks/x/a.md"]})]:
+            self._job_dir("vm2", i, {"id": i, **common, **job}, "done")
+        view = {j["id"]: (j["task_file"], j["task_files"]) for j in web.all_jobs() if j["project"] == "vm2"}
+        self.assertEqual(view, {o: ("b.md", ["b.md", "a.md"]), rp: ("a.md", ["a.md"]), ex: ("a.md", ["a.md"])})
+        with patch.object(jobs, "project_task_file", wraps=jobs.project_task_file) as check:
+            groups = {t: sorted(x.name for x, _ in ps) for t, ps in usage.task_groups("vm2").items()}
+        self.assertEqual(groups, {"a.md": [o, ex, rp], "b.md": [o]})
+        self.assertEqual(check.call_count, 5)  # a.md: o, rp, ex twice (also tasks/x/a.md); b.md: o; nothing else
+        self.assertEqual(usage.task_jobs("vm2"), [])
+        self.assertEqual(web.task_pipeline("vm2", "b.md", "")["preset"], "light")
+        self.assertEqual(server.task_size_budget("vm2", o), 80)
 
     def test_saves_keep_the_inputs_on_disk(self):
         d = self.d / "job"

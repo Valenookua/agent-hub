@@ -4,7 +4,9 @@ import html
 import json
 import os
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -63,26 +65,27 @@ def job_commits(job):
 def task_pipeline(project, name, text):
     """The task's pipeline: forced by the orchestrator job (--pipeline/--track) or by a `Pipeline:`/`Track:` line in
     the brief, else the orchestrator's choice (`Pipeline:` lines in `### Pipeline`; the last one wins)."""
-    tasks_dir = LOGS / project / "tasks"
     first = how = None
     for f in sorted((JOBS / project).glob("*-orchestrator-*/job.json")):
         if (j := load_job(f.parent)) is None:
             continue
-        if any(Path(x).parent == tasks_dir and Path(x).name == name for x in j.get("inputs") or []):
+        if job_task_files(project, j, name):
             p = j.get("pipeline") or PRESETS.get(j.get("track") or "")
             if p:
                 first, how = p, "forced by project-owner"
-    lines = []
+    lines, bad = [], None
     for m in re.finditer(r"^[*_\s-]*(Pipeline|Track)[*_]*:[*_]*\s*`?([^`\n]+?)`?\s*(?:[—-]\s.*)?$", text, re.M | re.I):
         try:
             lines.append(parse_pipeline(m.group(2).strip().strip("*_").split()[0] if m.group(1).lower() == "track"
                                         else m.group(2).strip().strip("*_"), legacy=True)[0])
-        except ValueError:
-            continue
+        except ValueError as e:  # shown as written when no valid line exists; the last one wins
+            bad = (m.group(2).strip(), str(e).split(";")[0])
     if not first and lines:
         first = lines[0]
         how = "forced in the brief" if re.search(r"^[*_\s-]*(Pipeline|Track)[*_]*:", text.split("### Pipeline")[0], re.M | re.I) \
             else "chosen by the orchestrator"
+    if not first and bad:
+        return {"pipeline": None, "preset": None, "how": bad[1], "raw": bad[0], "changed": False, "started_as": None}
     if not first:  # tasks from before pipelines: the report's `### Track` section names the track
         m = re.search(r"^###\s*Track\b(.*?)(?=^#{1,3}\s|\Z)", text, re.M | re.S | re.I)
         named = (re.findall(r"\b(light|standard|heavy)\b", m.group(1), re.I) if m else []) \
@@ -98,14 +101,26 @@ def task_pipeline(project, name, text):
     return {"pipeline": final, "preset": preset, "how": how, "changed": final != first, "started_as": first}
 
 
+DECISION = re.compile(r"^#{2,3}[ \t][^\n]*?(?<!not )\b(accepted|rejected)\b[^\n]*\(project-owner"
+                      r"|^## Acceptance \(project-owner[^)\n]*\)[ \t]*\n(?:[ \t]*\n)*[ \t]*(?:[-*][ \t]*)?\**(accepted|rejected)\b",
+                      re.M | re.I)
+
+
 def task_status(text):
     """The Status: line under the title is the task's status. Older orchestrators appended new
     Status: lines instead of editing it, so the last one counts unless the header already says
-    done or rejected (the project-owner's acceptance is final)."""
-    found = re.findall(r"^Status:\s*([\w-]+)", text, re.M)
+    done or rejected (the project-owner's acceptance is final). A task reopened by an owner reply keeps
+    `Status: in-progress`: an owner decision (an accepted/rejected heading, or an Acceptance section that starts
+    with one) after the last Status: line wins."""
+    found = list(re.finditer(r"^Status:\s*([\w-]+)", text, re.M))
     if not found:
         return None
-    return found[0] if found[0] in ("done", "rejected") else found[-1]
+    if found[0][1] in ("done", "rejected"):
+        return found[0][1]
+    decision = next(reversed(list(DECISION.finditer(text))), None)
+    if decision and decision.start() > found[-1].start():
+        return "done" if (decision[1] or decision[2]).lower() == "accepted" else "rejected"
+    return found[-1][1]
 
 
 def all_tasks():
@@ -163,11 +178,13 @@ _GIT_RO_FLAGS = ("--no-optional-locks", "--no-replace-objects", "-c", "protocol.
                  "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false")
 
 
-def valid_branch(name):
-    """True only for local branch names — never options, traversals, or refs outside refs/heads."""
+def valid_branch(name, refs_ok=False):
+    """True only for local branch names — never options, traversals, or refs outside refs/heads. refs_ok: a name
+    like `refs/feature` is allowed (the branch refs/heads/refs/feature), for lookups that never pass it to git."""
     if not isinstance(name, str) or not (1 <= len(name.encode("utf-8")) <= 255):
         return False
-    if name in ("HEAD", "@") or name.startswith(("refs/", "-")) or name.endswith(".") or ".." in name or "@{" in name:
+    if name in ("HEAD", "@") or name.startswith("-") or (name.startswith("refs/") and not refs_ok) \
+            or name.endswith(".") or ".." in name or "@{" in name:
         return False
     if _BAD_BRANCH_RE.search(name) or any(c.isspace() or not c.isprintable() for c in name):
         return False
@@ -228,32 +245,47 @@ def _feed(pipe, data):
         pipe.close()
 
 
-def _git_capped(repo, args, cap, deadline, data=None):
-    """Hardened, bounded git for the Branches view: minimal environment, inert signature programs, stdout capped at
-    `cap` bytes, at most min(5 s, deadline); killed and reaped on overflow or timeout. CompletedProcess or None."""
-    left = min(5.0, deadline - time.monotonic())
-    if left <= 0:
+def _git_capped(repo, args, cap, deadline, data=None, *, read_config=False):
+    """Hardened, bounded git: minimal environment, inert signature programs, no transport, stdout capped at `cap`
+    bytes, at most min(5 s, deadline); killed and reaped on overflow or timeout. `read_config` lets a read-only query
+    inspect the effective Git configuration. CompletedProcess or None."""
+    start = time.monotonic()
+    end = min(start + 5.0, deadline)
+    if end <= start:
         return None
+    env = {**_GIT_SAFE_ENV, "GIT_CEILING_DIRECTORIES": str(repo.parent)}
+    if read_config:
+        del env["GIT_CONFIG_GLOBAL"], env["GIT_CONFIG_NOSYSTEM"]
+        keys = ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+                "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+        env.update({k: v for k, v in os.environ.items()
+                    if k in keys or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))})
     try:
         p = subprocess.Popen([shutil.which("git") or "git", *_GIT_SAFE_FLAGS, "-C", str(repo), *args],
                              stdin=subprocess.PIPE if data else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL,
-                             env={**_GIT_SAFE_ENV, "GIT_CEILING_DIRECTORIES": str(repo.parent)})
+                             stderr=subprocess.DEVNULL, start_new_session=True, env=env)
     except OSError:
         return None
-    if data:
-        threading.Thread(target=_feed, args=(p.stdin, data), daemon=True).start()
-    timer = threading.Timer(left, p.kill)
-    timer.start()
-    out = b""
-    try:
-        out = p.stdout.read(cap + 1)
-        if len(out) > cap:
-            p.kill()
-        p.wait()
+    out = bytearray()
+    try:  # read with a deadline: a child that keeps stdout open (a wrapper's background process) cannot block it
+        if data:
+            threading.Thread(target=_feed, args=(p.stdin, data), daemon=True).start()
+        with selectors.DefaultSelector() as sel:
+            sel.register(p.stdout, selectors.EVENT_READ)
+            while len(out) <= cap and (left := end - time.monotonic()) > 0 and sel.select(left):
+                chunk = os.read(p.stdout.fileno(), min(65536, cap + 1 - len(out)))
+                if not chunk:
+                    p.wait(max(0.0, end - time.monotonic()))
+                    return subprocess.CompletedProcess(p.args, p.returncode, bytes(out), b"") if p.returncode >= 0 else None
+                out.extend(chunk)
+    except subprocess.TimeoutExpired:
+        pass
     finally:
-        timer.cancel(); p.kill(); p.wait(); p.stdout.close()
-    return None if len(out) > cap or p.returncode < 0 else subprocess.CompletedProcess(p.args, p.returncode, out, b"")
+        if p.returncode is None:  # timeout, overflow or error: kill the whole group before the leader is reaped
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(p.pid, signal.SIGKILL)
+        p.wait(); p.stdout.close()
+    return None
 
 
 def _signed_headers(run, oids):
@@ -321,7 +353,7 @@ def branch_git(repo, names, budget=10.0):
             if sep and _OID_RE.fullmatch(oid)}
     base = next((refs[b] for b in _BASE_REFS if b in refs), None)
     for n in names:
-        if valid_branch(n):
+        if valid_branch(n, refs_ok=True):  # the name is only looked up in the listing, never passed to git
             tip = refs.get(b"refs/heads/" + n.encode())
             out[n]["state"] = "open" if tip else "gone"
             if tip and base:
@@ -550,7 +582,8 @@ def make_ui_handler(port, repo=None):
                 if u.path in ("/api/overview", "/api/branches"):
                     proj = q.get("project", "")
                     if not proj or "/" in proj or proj.startswith(".") or not (load_project(proj) or (JOBS / proj).is_dir()):
-                        return self.send(404, "{}", "application/json")
+                        why = {"error": "unknown project" if proj else "project required"}
+                        return self.send(404, json.dumps(why) if u.path == "/api/overview" else "{}", "application/json")
                     if u.path == "/api/branches":
                         return self.send(200, json.dumps({"project": proj, "branches": project_branches(proj)}),
                                          "application/json")

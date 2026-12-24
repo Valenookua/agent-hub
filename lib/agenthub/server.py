@@ -204,10 +204,8 @@ def size_budget(text):
 
 def task_size_budget(project, root):
     """The size budget of the task file the root job was given, or None."""
-    tasks_dir = LOGS / project / "tasks"
-    inputs = (load_job(JOBS / project / root) or {}).get("inputs") or []
-    tf = next((Path(i) for i in inputs if Path(i).parent == tasks_dir), None)
-    return size_budget(read(tf)) if tf else None
+    tf = next(iter(job_task_files(project, load_job(JOBS / project / root) or {})), None)
+    return size_budget(read(LOGS / project / "tasks" / tf)) if tf else None
 
 
 def pipeline_problems(project, root):
@@ -280,19 +278,24 @@ def reap(r, forced=None, failure=None):
     for f in r["files"]:
         f.close()
     d, job = r["d"], r["job"]
+    gone = bool(r.get("workdir")) and not Path(r["workdir"]).is_dir()  # removed while the job ran: never a success
+    if gone and forced != "cancelled":
+        forced, failure = "failed", None
     error = collect_result(r)
     record_run(job, d)
-    if job.get("head_before"):
+    if job.get("head_before") and not gone:
         job["head_after"] = git(r["workdir"], "rev-parse", "HEAD").stdout.strip() or None
     res = read(d / "result.md")
-    changed = (r["before"] is not None and state_changed(r["before"], git_state(r["workdir"]))
+    changed = (not gone and r["before"] is not None and state_changed(r["before"], git_state(r["workdir"]))
                and job.get("role") != "orchestrator"  # its child jobs change the repo, by design
                and not writer_overlapped(d, job, r["workdir"]))
-    note = commit_message_problems(r["workdir"], job.get("head_before")) if ROLES[job["role"]][1] else None
+    note = commit_message_problems(r["workdir"], job.get("head_before")) if ROLES[job["role"]][1] and not gone else None
     if note:
         append(d / "result.md", f"\n\nSERVER: {note}\n")
     if changed:
         append(d / "result.md", f"\n\nSERVER: read-only role changed {r['workdir']} (git status/HEAD differ). Check it.\n")
+    if gone:
+        append(d / "result.md", f"\n\nSERVER: its work directory {r['workdir']} was removed while the job ran.\n")
     rc = r["p"].returncode
     if r.get("adopted"):  # not our child: exit code unknown, judge by the result
         rc = 0 if res.strip() and not error else 1
@@ -718,6 +721,8 @@ def serve():
                     continue
             elif (r["d"] / "cancel").exists():
                 kill(r); reap(r, "cancelled")
+            elif not Path(r["workdir"]).is_dir():  # its worktree was removed: stop it, it fails (reap says why)
+                kill(r); reap(r, "failed")
             elif hf := local_startup_failure(r):
                 kill(r); reap(r, failure=hf)
             elif time.time() - r["t0"] > (job_timeout(cfg_r, r["job"]) if (cfg_r := load_project(r["job"]["project"]))

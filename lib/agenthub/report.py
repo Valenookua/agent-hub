@@ -210,29 +210,37 @@ GH_ORIGIN = re.compile(r"(?:git@github\.com:|ssh://git@github\.com(?::\d+)?/|htt
                        r"([A-Za-z0-9-]+)/[\w.-]+/?", re.ASCII)
 
 
-def _own_work(cfg, pol):
-    """A work project's own (organisations, work folders), which its report may name: the work organisation of its one
-    raw `origin` fetch URL (anything else: none, fail closed) and the work folders that contain it."""
+def _report_work(cfg, pol):
+    """True if cfg's report may name the work names: a work project (project_tags, same policy read; never more) with
+    the stored tag work or inside a work folder, or else whose one raw `origin` URL is a GitHub URL (exact host) of a
+    work organisation and also Git's effective fetch URL (no rewrite to another host). Anything else: no (fail
+    closed)."""
     if "work" not in project_tags(cfg, pol):
-        return set(), []
-    out = _git(cfg["repo"], ["config", "--local", "--get-all", "remote.origin.url"], 4096)
+        return False
+    if "work" in stored_tags(cfg) or any(inside(cfg["repo"], p) for p in pol["paths"]):
+        return True
+    if not pol["orgs"]:
+        return False
+    repo = Path(cfg["repo"])
+    out = _git(repo, ["config", "--local", "--get-all", "remote.origin.url"], 4096)
     # Remove only Git's terminator. Multiple values leave a newline and cannot match a URL.
-    url = out.decode("utf-8", "replace").removesuffix("\n") if out is not None else ""
-    m = GH_ORIGIN.fullmatch(url)
-    return {m[1].lower()} & {o.lower() for o in pol["orgs"]} if m else set(), [
-        p for p in pol["paths"] if inside(cfg["repo"], p)]
+    m = GH_ORIGIN.fullmatch(out.decode("utf-8", "replace").removesuffix("\n") if out is not None else "")
+    if not m or m[1].lower() not in {o.lower() for o in pol["orgs"]}:
+        return False
+    effective = _git_capped(repo, ["remote", "get-url", "--all", "origin"], 4096, time.monotonic() + 5,
+                            read_config=True)
+    return bool(effective and effective.returncode == 0 and effective.stdout == out)
 
 
 def private_names(cfg):
-    """Whole-token patterns no report may contain: the other registered projects, local.json's work organisations and
-    work folders (also their names), except a work project's own (_own_work). An unreadable local.json refuses: the
-    policy is unknown (fail closed)."""
+    """Whole-token patterns no report may contain: the other registered projects (always, also when a name overlaps a
+    work name), and local.json's work organisations and work folders (also their names) unless the project is work
+    by _report_work: a work report stays local and may name them all. An unreadable local.json refuses: the policy is
+    unknown (fail closed)."""
     pol = work_policy()
     _need(not pol["problem"], "local.json", "cannot be read, so private names are unknown; fix it, then `agent reply`")
-    orgs, paths = _own_work(cfg, pol)
-    names = [c["name"] for c in all_projects() if c and c.get("name") != cfg["name"]] + \
-        [o for o in pol["orgs"] if o.lower() not in orgs] + \
-        [x for p in pol["paths"] if p not in paths for x in (str(p), p.name)]
+    work = [] if _report_work(cfg, pol) else pol["orgs"] + [x for p in pol["paths"] for x in (str(p), p.name)]
+    names = [c["name"] for c in all_projects() if c and c.get("name") != cfg["name"]] + work
     return [re.compile(r"(?<![\w-])" + re.escape(n) + r"(?![\w-])", re.I) for n in dict.fromkeys(names) if n]
 
 
@@ -349,9 +357,13 @@ def _check_blocks(blocks, known):
         _need(isinstance(b.get("id"), str) and ID.fullmatch(b["id"]), f"{at}.id", "a capital letter (not P) and a number")
         _need(b.get("width", "wide") == "wide" or type(b["width"]) is int and 200 <= b["width"] <= 2400, f"{at}.width",
               '"wide" or 200 to 2400')
-        _need(isinstance(refs, list) and len(refs) <= 20 and all(isinstance(r, str) and TARGET.fullmatch(r) for r in refs),
+        _need(isinstance(refs, list) and all(isinstance(r, str) and TARGET.fullmatch(r) for r in refs),
               f"{at}.refs", 'targets only: "C1", "C1:9" or "C1:9-12"')
         v = b.get("finding", "")
+        # a card listing several findings may not split (a primary and its linked duplicates): refs for 60 code blocks
+        cap = 60 if kind == "comment" and isinstance(v, list) and len(v) > 1 else 20
+        _need(len(refs) <= cap, f"{at}.refs", f"at most {cap} refs" + (" (60 on a card listing several findings)"
+                                                                      if cap == 20 else ""))
         _need(isinstance(v, str) or isinstance(v, list) and v and all(isinstance(k, str) for k in v)
               and len(set(v)) == len(v), f"{at}.finding", "one finding id, or a list of different ids")
         _need(all(k in known for k in _ids(b)), f"{at}.finding", "is not a finding of this branch")

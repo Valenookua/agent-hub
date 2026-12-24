@@ -32,6 +32,7 @@
 - Commit secrets, `.env`, data files, notebook outputs or `.agents/` files.
 - Disable, skip or weaken tests to make them pass.
 - Push, open PRs, merge, force-push or rewrite history.
+- Merge or rebase main into the feature branch (no merge commits); if the branch needs something from main, escalate.
 
 ## Handoff
 Branch + report → `reviewer` (via the orchestrator).
