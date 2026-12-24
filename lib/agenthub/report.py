@@ -405,8 +405,12 @@ def build_docs(src, findings, cfg, rec, forms, private):
     for i, b in enumerate(blocks):  # every `path:line` a finding names is shown next to that file's code
         locs = LOC.findall(known[b["finding"]].get("text") or "") if "finding" in b else []
         for n, path in enumerate(dict.fromkeys(locs), 1):  # by path: a line number from before the fix may be gone
-            want = {k for k, c in code.items() if c["path"] == path} if blob_lines(cfg["repo"], rec["head"], path) \
-                is not None else {x["id"] for x in blocks if x["kind"] in ("code", "text")}
+            want = {k for k, c in code.items() if c["path"] == path}
+            if not want:
+                entry = _git(cfg["repo"], ["ls-tree", "--end-of-options", rec["head"], "--", path], 4096)
+                _need(entry is not None, f"blocks[{i}].refs", f"cannot check file {n} of the finding at head")
+                if entry == b"":  # only an absent path allows a ref to another block
+                    want = {x["id"] for x in blocks if x["kind"] in ("code", "text")}
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
                   f"finding {b['finding']} names a location (file {n} in its text): refer to a code block that shows it")
     _check_places(src)

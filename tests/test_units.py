@@ -3320,7 +3320,7 @@ class Reports(unittest.TestCase):
             (config.PROJECTS / "secretproj.json").unlink()
 
     def test_finding_cards_follow_the_ledger(self):
-        cfg, rec, _ = self._inputs("in5")
+        cfg, rec, g = self._inputs("in5")
         self._job_dir("in5", self.IMP, {"id": self.IMP, "project": "in5", "role": "implementer", "harness": "agy",
                                         "model": "gemini-4-neon-high"}, "done")
         other = "20261224-030000-reviewer-0003#F1"
@@ -3374,6 +3374,13 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, self._src(*more), [f1, f2, f3])
                 self.assertIn(field, str(cm.exception))
+        (Path(cfg["repo"]) / "binary.dat").write_bytes(b"\x00\x01")
+        g("add", "binary.dat"); g("commit", "-qm", "add binary fixture")
+        rec["head"] = g("rev-parse", "HEAD")
+        f3["text"] = "`binary.dat:1` exists at head but cannot be excerpted"
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 in its text"):
+            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+                       [f1, f2, f3])
 
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
         cfg, rec, g = self._inputs("in6")
