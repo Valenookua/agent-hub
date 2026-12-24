@@ -366,7 +366,7 @@ def cmd_report(a):
                                                               "commits", "commits_exact")}} for f in task_findings(p, pairs)],
         "tasks": sorted({str(LOGS / p / "tasks" / t) for _, j in pairs for t in job_task_files(p, j)}),
         "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
-        indent=1, ensure_ascii=False))
+        indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
     reqs.mkdir(parents=True, exist_ok=True)
     write_atomic(reqs / f"{rid}.json", json.dumps(rec))
     (d / "job.json").write_text(json.dumps({
