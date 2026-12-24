@@ -163,6 +163,29 @@ class Units(unittest.TestCase):
         finally:
             routing.routing, routing.sibling_models = old
 
+    def test_report_stages_keep_their_rules_with_a_routing_file_that_lacks_them(self):
+        """STAGE_RULES live in code: a local routing file without constraints still keeps each stage apart."""
+        bound = {("architect", "main"): {"claude-opus-5-5"}, ("reviewer", "main"): {"gpt-6.2-sol"},
+                 ("reviewer", "second"): {"gemini-4-neon"}, ("architect", "helper"): {"gpt-6.3-astra"}}
+        old = routing.routing, routing.sibling_models
+        routing.routing, routing.sibling_models = (lambda: {"constraints": {}}), (lambda job, r, s: bound.get((r, s), set()))
+        try:
+            v = {"role": "reviewer", "route": {"slot": "third"}, "report_step": "verdicts"}
+            self.assertEqual(routing.route_problems(v, {"model": "claude-sonnet-5-5"}), "same model family as architect.main")
+            self.assertEqual(routing.route_problems(v, {"model": "gemini-4-neon"}), "same model as reviewer.second")
+            self.assertEqual(routing.route_problems(v, {"model": "gpt-6.3-astra"}), "same model as architect.helper")
+            self.assertIsNone(routing.route_problems(v, {"model": "mai-code-2"}))
+            h = {"role": "architect", "route": {"slot": "helper"}, "report_step": "correct"}
+            self.assertEqual(routing.route_problems(h, {"model": "claude-opus-5-5"}), "same model family as architect.main")
+            r2 = {"role": "reviewer", "route": {"slot": "second"}, "report_step": "recheck"}
+            self.assertEqual(routing.route_problems(r2, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            self.assertIsNone(routing.route_problems({**v, "report_step": None}, {"model": "claude-sonnet-5-5"}))
+            routing.routing = lambda: {"constraints": {"reviewer.third": {"not_same_model_as": "reviewer.main"}}}
+            self.assertEqual(routing.route_problems(v, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")  # merged
+            self.assertEqual(routing.route_problems(v, {"model": "gemini-4-neon"}), "same model as reviewer.second")
+        finally:
+            routing.routing, routing.sibling_models = old
+
     def test_kill_stops_children_that_outlive_the_leader(self):
         import signal
         import subprocess
