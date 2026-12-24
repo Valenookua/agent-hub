@@ -36,7 +36,8 @@ header button{font:inherit;font-size:12px;padding:2px 8px;border:1px solid var(-
 .num{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:18px;border-radius:9px;font-size:11px;font-weight:700;color:#fff;padding:0 5px;background:var(--rc,#777);flex:none}
 .slot{font-size:10.5px;color:var(--mut);border:1px dashed var(--mut);border-radius:8px;padding:0 6px}
 .lbl{font-size:11px;color:var(--rc);font-weight:600}
-.r-orchestrator{--rc:#6b6b70}.r-analyst{--rc:#8e6bd8}.r-explorer{--rc:#1f9e89}.r-architect{--rc:#d9822b}.r-implementer{--rc:#2f6fde}.r-researcher{--rc:#b8860b}.r-reviewer{--rc:#c2417e}.r-tracker{--rc:#888}
+.r-orchestrator{--rc:#6b6b70}.r-analyst{--rc:#8e6bd8}.r-explorer{--rc:#1f9e89}.r-architect{--rc:#d9822b}.r-implementer{--rc:#2f6fde}.r-researcher{--rc:#b8860b}.r-reviewer{--rc:#c2417e}.r-tracker{--rc:#888}.r-reporter{--rc:#3f8f5f}
+iframe.canvas{width:100%;height:calc(100vh - 190px);border:1px solid var(--line);border-radius:6px;background:#fff}
 .gwrap{overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:6px}
 .gwrap svg text{font:12px -apple-system,system-ui,sans-serif;fill:var(--fg)}.gwrap svg .gm{fill:var(--mut);font-size:11px}.gwrap svg .gh{font-weight:700;font-size:11px}
 .gwrap svg g.node{cursor:pointer}.gwrap svg g.node:hover rect.box{stroke-width:2.5}
@@ -133,7 +134,7 @@ function toggle(k,ev){if(ev)ev.stopPropagation();COLL.has(k)?COLL.delete(k):COLL
  localStorage.setItem('agenthub.collapsed',JSON.stringify([...COLL]));render()}
 function caret(k,n){const c=el('span','caret'+(n?'':' none'),n?(isColl(k)?'▸':'▾'):'');if(n)c.onclick=ev=>toggle(k,ev);return c}
 function descendants(jobs,id){const out=[];for(const k of jobs.filter(x=>x.parent===id))out.push(k,...descendants(jobs,k.id));return out}
-const ORDER=['orchestrator','analyst','explorer','architect','researcher','implementer','reviewer'];
+const ORDER=['orchestrator','analyst','explorer','architect','researcher','implementer','reviewer','reporter'];
 const FAILISH=['failed','timeout','blocked','rejected','cancelled'];
 // groups of attempts start collapsed: for them the set stores "expanded"
 function gOpen(k){return COLL.has(k)}
@@ -243,7 +244,7 @@ function flowGraph(root,jobs){const steps=stepsOf(jobs,root.id),NS='http://www.w
  const svg=document.createElementNS(NS,'svg');svg.setAttribute('width',width);svg.setAttribute('height',height);
  const mk=(t,a,txt)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e};
  const css=getComputedStyle(document.body),SC={running:'#2f6fde',queued:'#2f6fde',done:'#2a8a4a',blocked:'#b7791f',timeout:'#b7791f',interrupted:'#b7791f',failed:'#c53b3b',rejected:'#c53b3b',cancelled:'#c53b3b'};
- const RC={orchestrator:'#6b6b70',analyst:'#8e6bd8',explorer:'#1f9e89',architect:'#d9822b',researcher:'#b8860b',implementer:'#2f6fde',reviewer:'#c2417e',tracker:'#888'};
+ const RC={orchestrator:'#6b6b70',analyst:'#8e6bd8',explorer:'#1f9e89',architect:'#d9822b',researcher:'#b8860b',implementer:'#2f6fde',reviewer:'#c2417e',tracker:'#888',reporter:'#3f8f5f'};
  const pos={},colX=i=>PAD+i*(W+GX),nodeY=(c,k)=>{const n=c.jobs.length,top=PAD+HEAD+(maxN*H+(maxN-1)*GY-(n*H+(n-1)*GY))/2;return top+k*(H+GY)};
  const defs=mk('defs',{});const mar=mk('marker',{id:'ar',viewBox:'0 0 8 8',refX:7,refY:4,markerWidth:7,markerHeight:7,orient:'auto'});mar.append(mk('path',{d:'M0,0 L8,4 L0,8 z',fill:'#8a8a90'}));defs.append(mar);svg.append(defs);
  cols.forEach((c,i)=>{const x=colX(i),n=c.jobs.filter(j=>!j._neutral).length;svg.append(mk('text',{x:x+4,y:PAD+12,class:'gh',fill:RC[c.role]||'#888'},(i?c.n+'. ':'')+c.role+(c.label?' · '+c.label:'')+(n>1?' ×'+n:'')));
@@ -559,6 +560,7 @@ function periodSel(v,on){const s=el('select');for(const [k,n] of PERIODS)s.appen
 const OVF=Object.assign({days:''},JSON.parse(localStorage.getItem('agenthub.overviewf')||'{}'));let ovKey='',ovAt=0;
 function openOverview(n){if(F.branch[n])F.bproj=n;else delete F.bproj;saveF();liveClose();sel={project:n,overview:true};render();loadDetail(true)}
 async function loadOverview(force,request){const p=sel.project,b=F.branch[p]||'',pj=(data?data.jobs:[]).filter(j=>j.project===p);
+ if(b&&OVF.view==='canvas')return loadCanvas(p,b,pj,force,request);
  const key=[p,OVF.days,b,$('#raw').checked,pj.map(j=>j.id+j.status+j.tokens).join()].join('|');
  if(!force&&lastDraw==='o'&&key===ovKey&&Date.now()-ovAt<30000)return;  // only while this overview is drawn
  const r=await fetch('/api/overview?project='+encodeURIComponent(p)+'&days='+encodeURIComponent(OVF.days)+(b?'&branch='+encodeURIComponent(b):''));
@@ -567,9 +569,32 @@ async function loadOverview(force,request){const p=sel.project,b=F.branch[p]||''
  bar.append(el('b','','Project · '+p),periodSel(OVF.days,v=>{OVF.days=v;localStorage.setItem('agenthub.overviewf',JSON.stringify(OVF));loadDetail(true)}),branchSel(p,pj));
  const T=o.tasks,S=el('div','kpis'),k=(v,l)=>{const x=el('div','kpi');x.append(el('b','',String(v)),el('span','',l));S.append(x)};
  k(T.total,'tasks');k(T.done,'done');k(T.rejected,'rejected');k(T.open,'open');D.append(bar);
- if(b){const sw=el('div','viewsw'),cv=el('button','','Canvas');cv.disabled=true;cv.title='canvas report per branch: next task';sw.append(el('button','on','Overview'),cv);D.append(sw)}D.append(S);
+ if(b)D.append(viewSw());D.append(S);
  if(o.usage.runs)D.append(usageStrip(o.usage),modelTable(o.usage.by_model||[],'mods:overview',o.usage.time_split?SPLIT:''),roleTable(o.usage.by_role||[]));
  D.append(view(o.findings_md||'(no numbered findings [F1] or corrections [C1] here)'));D.scrollTop=keepY}
+function viewSw(){const sw=el('div','viewsw');for(const [k,n] of [['overview','Overview'],['canvas','Canvas']]){
+ const x=el('button',(OVF.view||'overview')===k?'on':'',n);x.onclick=()=>{OVF.view=k;localStorage.setItem('agenthub.overviewf',JSON.stringify(OVF));loadDetail(true)};sw.append(x)}return sw}
+// Canvas tab of a branch: its newest published report (/api/reports) in a sandboxed iframe, no messages to or from it.
+// The version being read stays (refreshes only add a note with "open newest"); the language is remembered.
+const CV={lang:localStorage.getItem('agenthub.canvaslang')==='uk'?'uk':'en',id:'',at:0,frame:null,note:null};
+async function loadCanvas(p,b,pj,force,request){const k='c'+p+'|'+b;
+ if(!force&&lastDraw===k&&Date.now()-CV.at<30000)return;
+ const r=await fetch('/api/reports?project='+encodeURIComponent(p)+'&branch='+encodeURIComponent(b));
+ if(!r.ok)return;const o=await r.json(),vs=o.versions;if(request!==detailRequest||!sel)return;CV.at=Date.now();
+ const v=vs.find(x=>x.id===CV.id)||vs[0],newer=v&&vs[0].id!==v.id?vs[0]:null;
+ if(lastDraw===k&&CV.frame&&v&&v.id===CV.id){CV.note.textContent='';if(newer)CV.note.append(...newerNote(newer));return}
+ const D=$('#detail'),bar=el('div','statsbar');D.textContent='';lastDraw=k;CV.frame=null;
+ bar.append(el('b','','Project · '+p),branchSel(p,pj));D.append(bar,viewSw());
+ if(!v)return D.append(el('p','',o.renderer?'No Canvas report of '+b+' yet; the project-owner makes one with: agent report '+b:
+  'The Canvas renderer is not installed; run bin/install.sh'));
+ CV.id=v.id;const src=()=>'/canvas/'+encodeURIComponent(p)+'/'+v.id+'/'+CV.lang+'/index.html',ls=el('select'),info=el('div','statsbar');
+ for(const l of ['en','uk'])ls.append(new Option(l,l));ls.value=CV.lang;
+ ls.onchange=()=>{CV.lang=ls.value;localStorage.setItem('agenthub.canvaslang',CV.lang);CV.frame.setAttribute('src',src())};
+ CV.note=el('span');if(newer)CV.note.append(...newerNote(newer));
+ info.append(el('span','','report of '+v.head.slice(0,12)+' · built '+(v.built||'?')+' · '+(vs.indexOf(v)+1)+' of '+vs.length),ls,CV.note);
+ const f=CV.frame=el('iframe','canvas');for(const [a,x] of [['sandbox','allow-scripts'],['referrerpolicy','no-referrer'],['allow','fullscreen'],['src',src()]])f.setAttribute(a,x);
+ D.append(info,f)}
+function newerNote(n){const x=el('button','','open newest');x.onclick=()=>{CV.id=n.id;loadDetail(true)};return [el('span','','newer: '+n.head.slice(0,12)),x]}
 for(const v of ['tasks','branches'])$('#v'+v).onclick=()=>{F.view=v;saveF();render()};
 const SF=Object.assign({project:'',days:''},JSON.parse(localStorage.getItem('agenthub.statsf')||'{}'));
 async function loadStats(){const request=++detailRequest;localStorage.setItem('agenthub.statsf',JSON.stringify(SF));

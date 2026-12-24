@@ -929,7 +929,7 @@ class Element {
  constructor(){this.children=[];this.dataset={};this.classList={toggle(){}};this.options=[{outerHTML:''}]}
  append(...nodes){this.children.push(...nodes)}
  querySelectorAll(){return []}
- setAttribute(){}
+ setAttribute(k,v){(this.attrs??={})[k]=String(v)}
  get lastChild(){return this.children.at(-1)}
  set textContent(t){this.text=t;this.children=[]}
  get textContent(){return [this.text,...this.children].map(x=>x?.textContent??x??'').join(' ')}
@@ -1031,6 +1031,48 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
         result = subprocess.run(["node", "-e", stub + script + assertions], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_the_canvas_tab_shows_a_report_in_a_sandboxed_frame_and_keeps_the_version(self):
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        ui = (Path(__file__).resolve().parents[1] / "bin" / "ui.html").read_text()
+        script = ui.split("<script>", 1)[1].split("</script>", 1)[0]
+        steps = r"""
+(async()=>{
+ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(r=>setTimeout(r,0))};
+ const answer=async(url,body)=>{await settle();assert(pending.has(url),url+' not requested: '+[...pending.keys()]);
+  pending.get(url)(body);pending.delete(url);await settle()};
+ const tFind=(e,f)=>f(e)?e:(e.children||[]).filter(c=>c&&typeof c==='object').map(c=>tFind(c,f)).find(Boolean)||null;
+ const frame=()=>tFind($('#detail'),e=>e.className==='canvas');
+ const V=(n,head)=>({id:'20261224-10000'+n+'-reporter-000'+n,branch:'A',head:head.repeat(40),built:'2026-12-24T10:00:0'+n});
+ const OV={tasks:{total:0,done:0,rejected:0,open:0},usage:{}};
+ data={projects:[{name:'p'}],jobs:[],tasks:[]};F.branch.p='A';sel={project:'p',overview:true};
+ loadDetail(true);await answer('/api/overview?project=p&days=&branch=A',OV);
+ tFind($('#detail'),e=>e.text==='Canvas').onclick();
+ assert.equal(JSON.parse(store['agenthub.overviewf']).view,'canvas');
+ await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(1,'a')]});
+ const f=frame();
+ assert.deepEqual(Object.entries(f.attrs),[['sandbox','allow-scripts'],['referrerpolicy','no-referrer'],['allow','fullscreen'],
+  ['src','/canvas/p/20261224-100001-reporter-0001/en/index.html']]);  // sandbox first, src last
+ assert.match($('#detail').textContent,/report of aaaaaaaaaaaa · built 2026-12-24T10:00:01 · 1 of 1/);
+ await loadDetail();assert(![...pending.keys()].some(u=>u.startsWith('/api/reports')));  // within 30 s: no refetch
+ CV.at=0;loadDetail();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
+ assert.equal(frame(),f);assert.match(f.attrs.src,/reporter-0001/);  // the version being read stays
+ const newest=tFind($('#detail'),e=>e.text==='open newest');assert(newest);assert.match($('#detail').textContent,/newer: bbbbbbbbbbbb/);
+ newest.onclick();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
+ assert.notEqual(frame(),f);assert.match(frame().attrs.src,/reporter-0002\/en\//);
+ const ls=tFind($('#detail'),e=>e.value==='en'&&e.onchange);ls.value='uk';ls.onchange();
+ assert.match(frame().attrs.src,/reporter-0002\/uk\/index.html$/);assert.equal(store['agenthub.canvaslang'],'uk');
+ F.branch.p='B';loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:true,versions:[]});
+ assert.match($('#detail').textContent,/agent report B/);assert.equal(frame(),null);
+ loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:false,versions:[]});
+ assert.match($('#detail').textContent,/run bin\/install.sh/);
+ tFind($('#detail'),e=>e.text==='Overview').onclick();await answer('/api/overview?project=p&days=&branch=B',OV);
+ assert.equal(JSON.parse(store['agenthub.overviewf']).view,'overview');assert.match($('#detail').textContent,/0 tasks/);
+})().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1});
+"""
+        result = subprocess.run(["node", "-e", self._UI_STUB + script + steps], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_the_branches_view_survives_reload_per_project(self):
         """Each page load is a fresh node process on the storage the previous one left: the view, each project's
         branch and the branch overview opened last come back; a broken stored value falls back to the Tasks view."""
@@ -1062,7 +1104,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 0, p.stderr)
             return json.loads(p.stdout)
-        # 1. fresh: switch to Branches, pick p's branch A: its tree under the row, its overview with the Canvas slot
+        # 1. fresh: switch to Branches, pick p's branch A: its tree under the row, its overview with the Canvas tab
         first = page({}, r"""
  F.branch={};$('#hideold').checked=false;
  answer('/api/jobs',LIST);await tick();assert.equal(F.view,'tasks');
@@ -1075,7 +1117,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
  bRows('A')[0].onclick();assert.equal(F.branch.p,'A');assert.equal(F.bproj,'p');
  L=$('#list').textContent;assert.match(L,/task of p/);assert.doesNotMatch(L,/task of q/);assert.match(bRows('A')[0].className,/sel/);
  assert.deepEqual(overviews(),['/api/overview?project=p&days=&branch=A']);answer(overviews()[0],OV);await tick();
- const cv=tFind($('#detail'),e=>e.text==='Canvas');assert(cv&&cv.disabled===true,'disabled Canvas slot');""")
+ const cv=tFind($('#detail'),e=>e.text==='Canvas');assert(cv&&!cv.disabled,'Canvas tab');""")
         self.assertEqual({k: v for k, v in json.loads(first["agenthub.filters"]).items() if k in ("view", "branch", "bproj")},
                          {"view": "branches", "branch": {"p": "A"}, "bproj": "p"})
         # 2. reload: the view, row A selected and p's overview on A again; 3. q's overview picker takes its own A
