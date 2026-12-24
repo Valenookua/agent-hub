@@ -3386,6 +3386,9 @@ class Reports(unittest.TestCase):
                                  ("acme-corp", "git@github.com.evil.example:acme-corp/x.git"),
                                  ("acme-corp", "https://evilgithub.com/acme-corp/x"),
                                  ("acme-corp", "https://github.com.evil.example/acme-corp/x"),
+                                 ("acme-corp", "https://evil.example?@github.com/acme-corp/x"),
+                                 ("acme-corp", "https://evil.example#@github.com/acme-corp/x"),
+                                 ("acme-corp", "https://evil.example\\@github.com/acme-corp/x"),
                                  ("acme-corp", "https://gitlab.com/acme-corp/x"), ("acme-corp", None),
                                  ("acme-corp", "gh:acme-corp/x", ["config", "url.git@github.com:.insteadOf", "gh:"])]:
             with self.subTest(word=word, url=url, more=more):  # the raw URL counts, never a rewritten one

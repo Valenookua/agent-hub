@@ -205,7 +205,8 @@ def scrub(s, forms):
 
 
 # a raw GitHub fetch URL, exact host: git@github.com:ORG/REPO, ssh://git@github.com[:port]/ORG/REPO, https://[user@]…
-GH_ORIGIN = re.compile(r"(?:git@github\.com:|ssh://git@github\.com(?::\d+)?/|https://(?:[^@/\s]+@)?github\.com/)"
+# (userinfo without the delimiters / ? # \ : with them the real host comes before the @)
+GH_ORIGIN = re.compile(r"(?:git@github\.com:|ssh://git@github\.com(?::\d+)?/|https://(?:[^@/?#\\\s]+@)?github\.com/)"
                        r"([A-Za-z0-9-]+)/[\w.-]+/?", re.ASCII)
 
 
