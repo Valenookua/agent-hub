@@ -3585,6 +3585,22 @@ class Reports(unittest.TestCase):
         self.assertFalse((config.REPORTS / "pb4" / "20261224-000000-reporter-00a4").exists())
         self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
 
+    def test_a_cancel_after_node_exits_still_prevents_publication(self):
+        self._renderer()
+        self._doubles()
+        cfg, rec, _ = self._inputs("pbcancel")
+        rid = "20261224-000001-reporter-00a4"
+        d, job = self._reporter(cfg, rec, rid, self._src())
+        leaks = report.page_leaks
+
+        def cancel_after_build(text, forms):
+            (d / "cancel").touch()
+            return leaks(text, forms)
+
+        with patch.object(report, "page_leaks", cancel_after_build):
+            self.assertEqual(self._publish(d, job)[0], "cancelled")
+        self.assertFalse((config.REPORTS / cfg["name"] / rid).exists())
+
     # ------------------------------------------------------------ the Canvas route and /api guard
 
     @staticmethod

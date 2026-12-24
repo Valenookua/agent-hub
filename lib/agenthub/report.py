@@ -592,9 +592,15 @@ def _build(st, docs, renderer, project, rid, rec, cfg, build):
         "branch": rec["branch"], "base": rec["base"], "head": rec["head"], "built": now().isoformat(timespec="seconds"),
         "renderer": {"tag": pin["tag"], "sha256": pin["renderer_sha256"]}, "net": f"{SANDBOX_EXEC} -p '{NET_DENY}'",
         "sha256": {name: _sha(data) for name, data in files.items()}}, indent=1))
-    if os.path.lexists(REPORTS / project / rid):
-        return "done", f"already published: {report_url(project, rid)}"
-    pub.rename(REPORTS / project / rid)
+    dst = REPORTS / project / rid
+    with job_lock(build.d):  # order publication against the cancel request written by the CLI
+        if build.cancelled or (build.d / "cancel").exists():
+            return "cancelled", "build cancelled"
+        if _version(project, rid):
+            return "done", f"already published: {report_url(project, rid)}"
+        if os.path.lexists(dst):
+            return "blocked", "the existing version does not match its provenance record"
+        pub.rename(dst)
     return "done", f"published the Canvas report of {rec['branch']}: {report_url(project, rid)} (also in its Canvas tab)"
 
 

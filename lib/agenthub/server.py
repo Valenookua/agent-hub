@@ -339,7 +339,9 @@ def reap(r, forced=None, failure=None):
 def finish_build(r):
     """A reporter's build ended: its outcome goes into the result, then the run record and finish() as in reap()."""
     d, job = r["d"], r["job"]
-    status, msg = ("cancelled", "build cancelled") if r["build"].cancelled else r["build"].result
+    status, msg = r["build"].result
+    if r["build"].cancelled and status != "done":
+        status, msg = "cancelled", "build cancelled"
     append(d / "result.md", f"\n\nSERVER: {msg}\n" + (f"\nSTATUS: blocked — {msg.splitlines()[0]}\n"
                                                       if status == "blocked" else ""))
     job.setdefault("runs", []).append(run_record(d, job, status))
