@@ -48,11 +48,15 @@ class Units(unittest.TestCase):
                          "implement:pair > review:pair > fix:2 > review:pair > fix:1")
 
     def test_conform_runs_after_implement_in_presets_and_forced_pipelines(self):
-        for name in ("light", "standard", "heavy"):
-            norm, preset = pipeline.parse_pipeline(name)
-            self.assertIn("implement", norm)
-            self.assertLess(norm.index("implement"), norm.index("conform"), name)
-            self.assertLess(norm.index("conform"), norm.index("review"), name)
+        norm = pipeline.parse_pipeline("heavy")[0]
+        self.assertLess(norm.index("implement"), norm.index("conform"))
+        self.assertLess(norm.index("conform"), norm.index("review"))
+        # the lighter presets run one implementer and no conform (process diet)
+        self.assertEqual(pipeline.PRESETS["light"], "implement:single > review:pair > fix:1")
+        self.assertEqual(pipeline.PRESETS["standard"],
+                         "explore:1 > design:single > implement:single > review:pair > fix:2")
+        for name in pipeline.PRESETS:
+            norm = pipeline.parse_pipeline(name)[0]
             self.assertEqual(pipeline.parse_pipeline(norm), (norm, name))  # its normalized form is the same preset
         self.assertNotIn("conform", pipeline.parse_pipeline("research")[0])
         self.assertEqual(pipeline.parse_pipeline("implement:single > conform > review:pair > fix:1 > verify"),
@@ -68,6 +72,21 @@ class Units(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "takes no argument"):
             pipeline.parse_pipeline("implement > conform:pair > review")
         self.assertIn("- `conform` — architect compares the diff", pipeline.pipeline_help())
+
+    def test_pipeline_hint_and_heavier(self):
+        hint, std = pipeline.pipeline_hint, pipeline.PRESETS["standard"]
+        self.assertEqual(hint("Goal: x\nPipeline hint: standard (it changes a server rule, so two reviewers)\n"), std)
+        self.assertEqual(hint("- **Pipeline hint:** `light`"), pipeline.PRESETS["light"])
+        self.assertEqual(hint("Pipeline hint: implement:single > review:pair — one file"),
+                         "implement:single > review:pair")
+        for text in ("Pipeline hint: nonsense", "Pipeline: standard", "", None):
+            self.assertIsNone(hint(text), text)
+        this = "explore:1 > design:pair > implement:single > review:triple > fix:2 > verify"
+        self.assertEqual(pipeline.heavier(this, std), ["design:pair", "review:triple", "verify"])
+        self.assertEqual(pipeline.heavier(pipeline.PRESETS["light"], std), [])
+        self.assertEqual(pipeline.heavier("implement:single > review:pair > fix:1 > review:pair > fix:2", std),
+                         ["review:pair", "fix:1", "fix:2"])  # repeated blocks add up: 2 reviews, 3 fix rounds
+        self.assertEqual(pipeline.strength(this)["fix"], 2)
 
     def test_a_single_reviewer_is_not_enough(self):
         with self.assertRaisesRegex(ValueError, "review:single"):

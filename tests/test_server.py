@@ -1634,7 +1634,7 @@ class ServerTest(unittest.TestCase):
         o3 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--pipeline", "explore:2>design:pair > implement > conform > review:triple > fix:3")
         self.h.wait(o, o2, o3)
         p1, p2, p3 = ((self.h.job_dir(i) / "prompt.md").read_text() for i in (o, o2, o3))
-        self.assertIn("`implement:single > conform > review:pair > fix:1` — forced by the project-owner", p1)
+        self.assertIn("`implement:single > review:pair > fix:1` — forced by the project-owner", p1)
         self.assertIn("compose one for this task from the blocks", p2)
         self.assertIn("`explore:2 > design:pair > implement:pair > conform > review:triple > fix:3` — forced", p3)
         self.assertIn("## Pipelines", p1)
