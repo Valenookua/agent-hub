@@ -161,6 +161,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
   - the environment is minimal; each run has 60 s and 64 KiB of output, the whole build 150 s;
   - the build runs in a server thread, so other jobs go on meanwhile.
 - Publication:
+  - the server requires a matching owner request in `state/reports/<project>/requests/` before it starts the reporter job or builds its pages;
   - one rename into `state/reports/<project>/<reporter-id>/` (`meta.json`, `en|uk/review.json`, `en|uk/index.html`), never replaced;
   - a failed build keeps earlier versions; the job ends `blocked` with a short, scrubbed excerpt, and the full capped output goes to `diagnostics/<id>.log`;
   - `agent reply <id> "…"` lets the reporter fix its block, and the server rebuilds under the same id.

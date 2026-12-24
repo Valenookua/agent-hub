@@ -427,7 +427,7 @@ def build_docs(src, findings, cfg, rec, forms, private):
 
 SANDBOX_EXEC, NET_DENY = "/usr/bin/sandbox-exec", "(version 1)(allow default)(deny network*)"  # verified by the owner
 RUN_SECS, BUILD_SECS, OUT_CAP = 60, 150, 64 << 10
-PROJ, RID = re.compile(r"[a-z0-9][a-z0-9.-]*"), re.compile(r"\d{8}-\d{6}-reporter-[0-9a-f]{4}")
+PROJ, RID = re.compile(r"[a-z0-9][a-z0-9.-]*"), re.compile(r"\d{8}-\d{6}-reporter-[0-9a-f]{4}", re.ASCII)
 # Run before every build under the same sandbox and grants: Node's permission model is on with exactly these grants,
 # and the network is denied (a loopback listen fails with EPERM). Anything else refuses the build.
 PROBE = ("const p=process.permission,[r,d]=process.argv.slice(1);if(!(p&&p.has('fs.read',r)&&p.has('fs.read',d)&&"
@@ -502,6 +502,15 @@ def report_record(project, rid):
     return rec if ok else None
 
 
+def report_job_record(d, job):
+    """Match a real reporter job folder to the owner request before starting or building it."""
+    rec = report_record(d.parent.name, d.name)
+    if (rec and d.is_dir() and _real(d) and job.get("project") == d.parent.name and job.get("id") == d.name
+            and job.get("role") == "reporter" and job.get("branch") == rec["branch"]):
+        return rec
+    return None
+
+
 def _diagnose(project, rid, log):
     """The capped, scrubbed renderer output of a failed build, private: reports/<project>/diagnostics/<id>.log."""
     p = REPORTS / project / "diagnostics"
@@ -514,12 +523,13 @@ def publish_report(d, job, build):
     """Check, build and publish a finished reporter job → (status, message). The provenance record decides, not
     job.json; every check runs before the first node process; one rename publishes and nothing is ever replaced."""
     project, rid = d.parent.name, d.name
-    rec = report_record(project, rid)
+    rec = report_job_record(d, job)
     cfg = load_project(project) if rec else None
-    if not (cfg and job.get("id") == rid and job.get("role") == "reporter" and job.get("branch") == rec["branch"]):
+    if not cfg:
         return "blocked", "no provenance record matches this reporter job; run `agent report` again"
     if os.path.lexists(REPORTS / project / rid):
-        return "done", f"already published: {report_url(project, rid)}"
+        return ("done", f"already published: {report_url(project, rid)}") if _version(project, rid) else (
+            "blocked", "the existing version does not match its provenance record")
     renderer, why = verified_renderer()
     why = why or ("" if node_path() else "node is not on the server's PATH") or \
         check_revs(cfg["repo"], rec["base"], rec["head"])
@@ -597,7 +607,7 @@ def _version(project, rid):
         meta = json.loads(_read_regular(REPORTS / project / rid / "meta.json", 1 << 16, HOME))
     except (OSError, ValueError):
         return None
-    ok = isinstance(meta, dict) and (meta.get("branch"), meta.get("head")) == (rec["branch"], rec["head"])
+    ok = isinstance(meta, dict) and all(meta.get(k) == rec[k] for k in ("branch", "base", "head"))
     return {"id": rid, "branch": rec["branch"], "head": rec["head"], "built": meta.get("built")} if ok else None
 
 
@@ -605,7 +615,7 @@ def report_versions(project, branch):
     """/api/reports: whether the renderer is installed, and the branch's published versions, newest first."""
     d = REPORTS / project if isinstance(project, str) and PROJ.fullmatch(project) and valid_branch(branch) else None
     vs = [v for x in sorted(d.iterdir(), reverse=True) if RID.fullmatch(x.name) and (v := _version(project, x.name))
-          and v["branch"] == branch] if d and d.is_dir() else []
+          and v["branch"] == branch] if d and d.is_dir() and _real(d) else []
     return {"renderer": verified_renderer()[1] is None, "versions": vs}
 
 

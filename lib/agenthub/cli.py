@@ -331,6 +331,8 @@ def cmd_report(a):
     root = load_job(d) if d else None
     if JOB_ID.fullmatch(a.target) and (root or {}).get("role") != "orchestrator":
         sys.exit("give an orchestrator id, or a branch of the project in the current folder")
+    if d and not PROJ.fullmatch(d.parent.name):
+        sys.exit("reports need a project name of a-z, 0-9, '.' and '-'")
     cfg = load_project(d.parent.name) if d else project_for_path(Path.cwd())
     if not cfg:
         sys.exit("the current folder is not a registered project")

@@ -3009,6 +3009,18 @@ class Reports(unittest.TestCase):
         rid = "20261224-000000-reporter-abcd"
         d = self._job_dir("rep1", rid, {"id": rid, "project": "rep1", "role": "reporter", "repo": str(repo),
                                         "branch": "feat/sum", "session": "s", "harness": "codex", "model": "m"}, "done")
+        job = jobs.load_job(d)
+        self.assertEqual(jobs.validate(job, d), (None, "no provenance record matches this reporter job"))
+        req = config.REPORTS / "rep1" / "requests" / f"{rid}.json"
+        req.parent.mkdir(parents=True)
+        req.write_text(json.dumps({"branch": "feat/sum", "base": "a" * 40, "head": "b" * 40}))
+        self.assertEqual(jobs.validate(job, d), (cfg, None))
+        self.assertIsNone(jobs.validate({**job, "branch": "feat/other"}, d)[0])
+        moved = d.rename(self.d / "job")
+        d.symlink_to(moved, target_is_directory=True)
+        self.assertIsNone(jobs.validate(job, d)[0])
+        d.unlink()
+        moved.rename(d)
         a = argparse.Namespace(id=rid, message="fix the block", inputs=[])
         with patch.dict(os.environ, {"AGENT_JOB_ID": orch}), self.assertRaises(SystemExit) as cm:
             cli.reply_locked(a, d)
@@ -3628,7 +3640,11 @@ class Reports(unittest.TestCase):
             {"id": rid, "branch": "feat/sum", "head": rec["head"], "built": json.loads((pub / "meta.json").read_text())["built"]}]}))
         for q in ("project=cv1&branch=main", "project=../cv1&branch=feat/sum", "project=cv1&branch=-x", "project=cv1"):
             self.assertEqual(reports(q), (200, {"renderer": True, "versions": []}))
-        (config.REPORTS / "cv1" / "requests" / f"{rid}.json").unlink()  # the record decides: no record, no version
+        request = config.REPORTS / "cv1" / "requests" / f"{rid}.json"
+        request.write_text(json.dumps({**rec, "base": "0" * 40}))
+        self.assertEqual(self._get(f"/canvas/cv1/{rid}/en/index.html")[0], 404)
+        self.assertEqual(reports("project=cv1&branch=feat/sum")[1]["versions"], [])
+        request.unlink()
         self.assertEqual(self._get(f"/canvas/cv1/{rid}/en/index.html")[0], 404)
         self.assertEqual(reports("project=cv1&branch=feat/sum")[1]["versions"], [])
         # every /api/ path refuses another origin or cross-site fetch metadata; no such headers (local clients) is fine
