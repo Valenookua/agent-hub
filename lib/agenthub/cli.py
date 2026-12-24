@@ -25,6 +25,7 @@ Only the Python standard library is used.
 """
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import plistlib
@@ -350,32 +351,38 @@ def cmd_report(a):
     if why:
         sys.exit(f"cannot report: {why}")
     reqs = REPORTS / p / "requests"
-    for f in sorted(reqs.glob("*.json")):
-        rec = report_record(p, f.stem)
-        if rec and (rec["branch"], rec["head"]) == (branch, head):
-            if os.path.lexists(REPORTS / p / f.stem):
-                return print(f"already published for {head[:12]}: {report_url(p, f.stem)}")
-            if read(JOBS / p / f.stem / "status").strip() not in ("failed", "cancelled", "timeout"):
-                return print(f.stem)
-    rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
-    rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
-    pairs = branch_jobs(p, rec)
-    d.mkdir(parents=True)
-    (d / "facts.json").write_text(json.dumps({**rec, "findings": [
-        {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
-                                                              "commits", "commits_exact")}} for f in task_findings(p, pairs)],
-        "tasks": sorted({str(LOGS / p / "tasks" / t) for _, j in pairs for t in job_task_files(p, j)}),
-        "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
-        indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
-    reqs.mkdir(parents=True, exist_ok=True)
-    write_atomic(reqs / f"{rid}.json", json.dumps(rec))
-    (d / "job.json").write_text(json.dumps({
-        "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
-        "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch, "inputs": [str(d / "facts.json")],
-        "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); your only input is facts.json.",
-        "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
-    (d / "status").write_text("queued")
-    print(rid)
+    try:  # one `agent report` of a project at a time, from the duplicate check to `queued`; no lock, no request
+        reqs.mkdir(parents=True, exist_ok=True)
+        lock = open(reqs / ".lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError as e:
+        sys.exit(f"cannot report: the request lock failed ({e})")
+    with lock:
+        for f in sorted(reqs.glob("*.json")):
+            rec = report_record(p, f.stem)
+            if rec and (rec["branch"], rec["head"]) == (branch, head):
+                if os.path.lexists(REPORTS / p / f.stem):
+                    return print(f"already published for {head[:12]}: {report_url(p, f.stem)}")
+                if read(JOBS / p / f.stem / "status").strip() not in ("failed", "cancelled", "timeout", "rejected", ""):
+                    return print(f.stem)  # that job; no status under the lock = a request that stopped early: retried
+        rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
+        rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
+        pairs = branch_jobs(p, rec)
+        d.mkdir(parents=True)
+        (d / "facts.json").write_text(json.dumps({**rec, "findings": [
+            {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
+                                                                  "commits", "commits_exact")}} for f in task_findings(p, pairs)],
+            "tasks": sorted({str(LOGS / p / "tasks" / t) for _, j in pairs for t in job_task_files(p, j)}),
+            "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
+            indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
+        write_atomic(reqs / f"{rid}.json", json.dumps(rec))
+        (d / "job.json").write_text(json.dumps({
+            "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
+            "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch, "inputs": [str(d / "facts.json")],
+            "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); your only input is facts.json.",
+            "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
+        (d / "status").write_text("queued")
+        print(rid)
 
 
 def cmd_jobs(a):

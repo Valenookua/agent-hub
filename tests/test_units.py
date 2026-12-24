@@ -1,6 +1,7 @@
 """In-process tests of single functions, against a throw-away AGENT_HUB (set before agenthub is imported)."""
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -3571,11 +3572,77 @@ class Reports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
         self.assertEqual(out.getvalue().strip(), rid)
-        for st, same in (("rejected", True), ("", True), ("failed", False)):  # only failed, cancelled, timeout free it
-            (config.JOBS / "ar1" / rid / "status").write_text(st)
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                cli.cmd_report(a)
-            self.assertEqual(out.getvalue().strip() == rid, same, st)
+
+    def test_concurrent_agent_reports_queue_one_job_and_rejected_or_incomplete_requests_retry(self):
+        """Every `agent report` of a project holds the request lock from the duplicate check to `queued`: two processes
+        started while it is held both wait, then print the same job. A rejected reporter and a request that stopped
+        before `queued` are requested anew; without the lock nothing is queued."""
+        cfg, *_ = self._inputs("ar2")
+        self._renderer()
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        reqs = config.REPORTS / "ar2" / "requests"
+        reqs.mkdir(parents=True)
+        probe = """\
+import fcntl
+import runpy
+import sys
+
+flock = fcntl.flock
+
+def report_contention(fd, operation):
+    try:
+        flock(fd, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waits", flush=True)
+        flock(fd, operation)
+
+fcntl.flock = report_contention
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        agent, procs = Path(__file__).resolve().parents[1] / "bin" / "agent", []
+        env = {k: v for k, v in os.environ.items() if k != "AGENT_JOB_ID"}
+        try:
+            with open(reqs / ".lock", "a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                for _ in range(2):
+                    procs.append(subprocess.Popen([sys.executable, "-c", probe, str(agent), "report", "feat/sum"],
+                                                  cwd=cfg["repo"], env=env, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.PIPE, text=True))
+                for p in procs:  # both reached the lock before their duplicate check
+                    self.assertTrue(select.select([p.stdout], [], [], 15)[0], "agent report did not wait for the lock")
+                    self.assertEqual(p.stdout.readline().strip(), "waits")
+                self.assertEqual(list(reqs.glob("*.json")), [])
+            outs = [p.communicate(timeout=30) for p in procs]
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                p.communicate()
+        self.assertEqual([p.returncode for p in procs], [0, 0], outs)
+        rid = outs[0][0].strip()
+        self.assertEqual((outs[1][0].strip(), [f.stem for f in reqs.glob("*.json")]), (rid, [rid]))
+
+        def again():
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
+                cli.cmd_report(argparse.Namespace(target="feat/sum"))
+            return out.getvalue().strip()
+
+        (config.JOBS / "ar2" / rid / "status").write_text("rejected")
+        rejected, retried = rid, again()
+        self.assertNotIn(retried, ("", rejected))
+        (config.JOBS / "ar2" / retried / "status").unlink()  # stopped after its record, before `queued`
+        incomplete, rid = retried, again()
+        self.assertNotIn(rid, ("", rejected, incomplete))
+        self.assertEqual((again(), len(list(reqs.glob("*.json")))), (rid, 3))
+        (config.JOBS / "ar2" / rid / "status").write_text("failed")
+        (reqs / ".lock").unlink()
+        (reqs / ".lock").mkdir()  # the lock cannot be opened
+        with self.assertRaises(SystemExit) as cm:
+            again()
+        self.assertIn("the request lock failed", str(cm.exception))
+        self.assertEqual(len(list(reqs.glob("*.json"))), 3)
 
     def test_a_cancel_kills_the_build_and_publishes_nothing(self):
         self._renderer()
