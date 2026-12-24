@@ -311,7 +311,9 @@ def _clean(v, at, forms, private, is_html=False):
     project, organisation or folder — the message names the field only."""
     if isinstance(v, str):
         _need(not SURROGATE.search(v), at, "must be valid Unicode text")
-        v = scrub(v, [(html.escape(p), html.escape(r)) for p, r in forms] if is_html else forms)
+        if is_html:
+            forms = [(encode(p), encode(r)) for p, r in forms for encode in (_lit, html.escape)]
+        v = scrub(v, forms)
         plain = html.unescape(v) if is_html else v
         _need(not any(p.search(plain) for p in private), at, "names another project, a work organisation or a work folder")
         return v
@@ -519,7 +521,7 @@ def _rows(ids, known, lang, project):
 
 NODE = re.compile(r"[a-z][a-z0-9_]{0,23}", re.ASCII)
 HIDDEN = re.compile(r"[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
-CW, EW = 8.0, 6.6  # px per character, estimated generously: node text 13 px, edge and group text 11 px
+CW, EW = 13, 11  # reserve one em per character for wide glyphs without scaling the text
 
 
 def _label(v, at, lang, limit):
@@ -611,14 +613,17 @@ def _diagram(d, at, lang):
     for k in (k for k in range(len(edges)) if kind[k] == "back"):  # cross-end side
         chan[k], inner = (inner + 6, 1), inner + cext[k] + 12
     cross = inner + 12
+    center = [pos[u] + ec[u] / 2 for u in range(n)]
     legs = {g: [] for g in range(-1, R)}  # gap g follows rank g; a channel leaves and enters through gaps
     for k in chan:
         legs[rank[edges[k][0]]].append(("out", k))
         legs[rank[edges[k][1]] - 1].append(("in", k))
     gap = {g: max(40 if 0 <= g < R - 1 else 12, 12 + 8 * len(ls)) for g, ls in legs.items()}
-    for k, (s, _, x) in enumerate(edges):
+    for k, (s, t, x) in enumerate(edges):
         if kind[k] == "next" and x:
             gap[rank[s]] = max(gap[rank[s]], (14 if tb else lw(x)) + 24)
+            if tb:
+                cross = max(cross, (center[s] + center[t]) / 2 + 6 + lw(x))
     at_r, gap_at = [], {-1: (24 if tb else max(lw(v) for v in groups.values()) + 12) if groups else 0}  # group names
     r0 = gap_at[-1] + gap[-1]
     for r in range(R):
@@ -639,7 +644,7 @@ def _diagram(d, at, lang):
                      f'stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="4 3"/><text x="{gx:.1f}" '
                      f'y="{gy:.1f}" font-size="11" fill-opacity="0.7">{_lit(groups[L])}</text>')
     for k, (s, t, x) in enumerate(edges):
-        a, b = (at_r[rank[s]] + band[rank[s]], pos[s] + ec[s] / 2), (at_r[rank[t]], pos[t] + ec[t] / 2)
+        a, b = (at_r[rank[s]] + band[rank[s]], center[s]), (at_r[rank[t]], center[t])
         if kind[k] == "next":
             pts, lp = [a, b], ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
         else:
@@ -655,7 +660,7 @@ def _diagram(d, at, lang):
         if x:
             lx, ly = P(*lp)
             if kind[k] == "next" and tb:  # beside the line
-                lx, ly, anchor = min(lx + 6, W - lw(x)), ly + 4, "start"
+                lx, ly, anchor = lx + 6, ly + 4, "start"
             else:  # above the line, or beside its channel
                 lx, ly, anchor = min(max(lx, lw(x) / 2), W - lw(x) / 2), ly + (-5 if kind[k] == "next" else 4), "middle"
             texts.append(f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="11" text-anchor="{anchor}">{_lit(x)}</text>')

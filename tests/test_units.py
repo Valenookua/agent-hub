@@ -4400,7 +4400,8 @@ class Reports(unittest.TestCase):
         uk = "Перевірка покриття змінених файлів гілки"
         n = lambda i, label=None, **kw: {"id": f"n{i}", "label": label or f"node {i}", **kw}
         e = lambda a, b, label=None: {"from": f"n{a}", "to": f"n{b}", **({"label": label} if label else {})}
-        specs = {"chain": self._spec(4), "branching": {"nodes": [n(i) for i in range(5)], "edges": [
+        specs = {"chain": self._spec(4), "wide edge on tiny nodes": {"nodes": [n(0, "a"), n(1, "b")],
+                 "edges": [e(0, 1, "W" * 24)]}, "branching": {"nodes": [n(i) for i in range(5)], "edges": [
                      e(0, 1, "yes"), e(0, 2, "no"), e(1, 3), e(2, 3, "merge"), e(3, 4)]},
                  "cycle": {"nodes": [n(i) for i in range(4)], "edges": [
                      e(0, 1, "send"), e(1, 2, "check"), e(2, 1, "retry once more"), e(2, 3), e(3, 0, "next round")]},
@@ -4441,7 +4442,7 @@ class Reports(unittest.TestCase):
                             self.assertTrue(0 <= a[0] and 0 <= a[1] and a[2] <= W and a[3] <= H, a)
                             self.assertFalse(any(meets(a, b) for b in nodes[i + 1:]))
                         for t in root.iter("text"):
-                            for s in t.iter("tspan"):  # a node's lines fit its box (13 px text, about 8 px a letter)
+                            for s in t.iter("tspan"):  # a node's lines fit its box with room for wide glyphs
                                 box_ = next(b for b in nodes if b[0] <= float(s.get("x")) <= b[2]
                                             and b[1] <= float(s.get("y")) <= b[3])
                                 self.assertLessEqual(len(s.text) * report.CW, box_[2] - box_[0] - 16)
@@ -4968,6 +4969,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         old = "20261224-000000-reporter-0f01"
         self.assertEqual(self._publish(*self._reporter(cfg, rec, old, self._src()))[0], "done")  # a format-1 record
         self.assertEqual(report.report_record("fm1", old)["format"], 1)
+        old_pub = config.REPORTS / "fm1" / old
+        old_files = {p: p.read_bytes() for p in old_pub.rglob("*") if p.is_file()}
 
         def again():
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
@@ -4978,7 +4981,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((report.report_record("fm1", rid)["format"], cli.head_owner("fm1", "feat/sum", rec["head"]),
                           cli.head_owner("fm1", "feat/sum", rec["head"], fmt=1)), (2, rid, old))
         self.assertEqual(again(), rid)  # held by the format-2 request
+        legacy_retry = "20261224-000001-reporter-0f01"
+        legacy_dir, legacy_job = self._reporter(cfg, rec, legacy_retry, self._src())
+        jobs.save_job(legacy_dir, {**legacy_job, "session": "legacy"})
+        (legacy_dir / "status").write_text("failed")
+        with self.assertRaisesRegex(SystemExit, f"{old} holds this head"):
+            cli.cmd_reply(argparse.Namespace(id=legacy_retry, message="again", inputs=[]))
         d = config.JOBS / "fm1" / rid
+        facts = json.loads((d / "facts.json").read_text())
+        self.assertEqual((facts["format"], facts["files"]),
+                         (2, [{"path": "calc.py", "added": 1, "removed": 1, "test": False}]))
         jobs.save_job(d, {**jobs.load_job(d), "session": "s"})
         (d / "status").write_text("failed")
         rid2 = again()  # a failed request does not hold the head
@@ -4992,6 +5004,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self._publish(d, jobs.load_job(d))[0], "done")
         self.assertEqual(again(), f"already published for {rec['head'][:12]}: {report.report_url('fm1', rid)}")
         self.assertEqual([v["id"] for v in report.report_versions("fm1", "feat/sum")["versions"]], [rid, old])
+        self.assertEqual({p: p.read_bytes() for p in old_pub.rglob("*") if p.is_file()}, old_files)
         req = config.REPORTS / "fm1" / "requests" / f"{old}.json"
         for bad in ("2", 0, 3, True, 2.0, None):
             with self.subTest(format=bad):
@@ -5147,7 +5160,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         node = self._node()
         self._install_real()
         self._doubles("deny", node)
-        cfg, rec, _ = self._inputs("pb6")
+        repo, base, _, git = self._repo("checkout [pb6]")
+        cfg = self._project("pb6", repo)
+        omitted_path = "[[C1|literal]].txt"
+        (repo / omitted_path).write_text("omitted\n")
+        git("add", "--", omitted_path)
+        git("commit", "-qm", "add an omitted file")
+        rec = {"branch": "feat/sum", "base": base, "head": git("rev-parse", "HEAD")}
         rv = "20261224-000000-reviewer-00a6"
         d = self._job_dir("pb6", rv, {"id": rv, "project": "pb6", "role": "reviewer", "branch": "feat/sum", "harness": "codex",
                                       "model": "m", "started": "2026-12-24T00:00:00"}, "done")
@@ -5172,7 +5191,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             {"id": "E3", "kind": "explain", "title": title("Risks", "Ризики"), "text": both, "refs": ["C1:2"]},
             {"id": "T1", "kind": "text", "title": x, "content": x, "note": x},
             {"id": "K1", "kind": "comment", "finding": f"{rv}#F1", "label": x, "text": both, "refs": ["C1:2"]},
-            {"id": "E4", "kind": "explain", "title": title("Process", "Процес"), "text": both}],
+            {"id": "E4", "kind": "explain", "title": title("Process", "Процес"), "text": both,
+             "not_shown": [{"path": omitted_path, "why": f'{x} data-ref="E1" {repo}'}]}],
             "tours": [{"id": "review", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": [b]}
                                                              for b in ("E1", "E2", "C1", "E3", "T1")]}]}
         rid = "20261224-000000-reporter-00a6"
@@ -5186,10 +5206,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in svg.iter("text")]  # a node's lines
             self.assertLessEqual({report._text(v, "", lang) for v in labels.values()} | {x, "<foreignObject>"},
                                  set(texts))
+            appendix = doc["blocks"][-1]["html"]
+            for raw in ("[[", 'data-ref="', x):
+                self.assertNotIn(raw, appendix)
+            item = ET.fromstring(f"<root>{appendix}</root>").find("ul/li")
+            self.assertEqual(item.find("code").text, omitted_path)
+            self.assertEqual(item.find("code").tail, f' {x} data-ref="E1" <repo>')
             page = (config.REPORTS / "pb6" / rid / lang / "index.html").read_text()
             self.assertNotIn("<x-hostile", page)
             self.assertTrue("\\u003cx-hostile" in page or "&lt;x-hostile" in page)
             self.assertRegex(page, r"(\\u003c|<)svg width=")
+            self.assertIn("&#91;&#91;C1|literal&#93;&#93;.txt", page)
             self.assertFalse(report.page_leaks(page, report.path_forms(cfg)))
 
     def test_host_sandbox_exec_denies_the_network(self):
