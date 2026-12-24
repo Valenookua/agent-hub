@@ -3353,6 +3353,14 @@ class Reports(unittest.TestCase):
         k3 = self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["C1"])),
                         [f1, f2, f3])["en"]["blocks"][4]  # gone.py is not at head: any shown code or text block
         self.assertEqual(k3["badge"], "nit · open")
+        t1 = {"id": "T1", "kind": "text", "content": "2 passed"}
+        f3["text"] = "`gone.py:1` unused, `calc.py:9` too"  # every location counts; by path (calc.py has no line 9)
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1", "C1:2"])),
+                   [f1, f2, f3])
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 2 in its text"):
+            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+                       [f1, f2, f3])  # gone.py falls back to a shown text block; calc.py needs its code block
+        f3["text"] = "`gone.py:1` unused"
         cases = [((card(1, "F1", ["C1"]),), "missing: " + f"{self.RV}#F2"),
                  ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F9")), "blocks[4].finding"),
                  ((card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F1", ["C1"])), "more than one card"),

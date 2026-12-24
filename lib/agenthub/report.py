@@ -402,13 +402,13 @@ def build_docs(src, findings, cfg, rec, forms, private):
     blocks, known = src.get("blocks"), {f"{f['job']}#{f['ref']}": f for f in findings}
     _check_blocks(blocks, known)
     code = _code(blocks, cfg["repo"], rec["base"], rec["head"])
-    for i, b in enumerate(blocks):  # a finding naming `path:line` is shown next to that code
-        m = "finding" in b and LOC.search(known[b["finding"]].get("text") or "")
-        if m:
-            want = {k for k, c in code.items() if c["path"] == m[1]} if blob_lines(cfg["repo"], rec["head"], m[1]) \
+    for i, b in enumerate(blocks):  # every `path:line` a finding names is shown next to that file's code
+        locs = LOC.findall(known[b["finding"]].get("text") or "") if "finding" in b else []
+        for n, path in enumerate(dict.fromkeys(locs), 1):  # by path: a line number from before the fix may be gone
+            want = {k for k, c in code.items() if c["path"] == path} if blob_lines(cfg["repo"], rec["head"], path) \
                 is not None else {x["id"] for x in blocks if x["kind"] in ("code", "text")}
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
-                  f"finding {b['finding']} names a location: refer to a code block that shows it")
+                  f"finding {b['finding']} names a location (file {n} in its text): refer to a code block that shows it")
     _check_places(src)
     akeys, docs = {}, {}
     for lang in LANGS:

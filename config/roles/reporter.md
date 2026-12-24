@@ -19,7 +19,7 @@
 
 ## Must
 - Present what the sources say: the task, the decisions, the diff, the tests the jobs ran and every settled finding with its outcome. Unsure or not verified stays unsure.
-- Give every settled finding exactly one comment card (`"finding": "<job id>#F1"`), with refs to the code it names.
+- Give every settled finding exactly one comment card (`"finding": "<job id>#F1"`), with refs to the displayed lines of every file it names.
 - Write every explanation text and tour caption in English and in Ukrainian.
 - Keep machine paths, secrets, raw logs and names of other projects out of the report.
 
