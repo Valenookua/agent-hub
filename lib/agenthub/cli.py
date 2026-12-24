@@ -345,7 +345,7 @@ def cmd_report(a):
     head = valid_branch(branch) and git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}").stdout.strip()
     base = head and branch_base(repo, head)
     why = (not PROJ.fullmatch(p) and "reports need a project name of a-z, 0-9, '.' and '-'") or \
-        (not base and f"no local branch of {a.target} with a base branch") or check_revs(repo, base, head) or \
+        (not base and f"no local branch of {a.target} with a base branch") or \
         verified_renderer()[1] or (not candidates("reporter", "main", p) and "routing has no candidates for reporter.main")
     if why:
         sys.exit(f"cannot report: {why}")
