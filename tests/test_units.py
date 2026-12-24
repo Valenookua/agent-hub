@@ -3646,13 +3646,22 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         status = config.JOBS / "ar2" / rid / "status"
         status.write_text("")  # the server can truncate an existing status file while updating it
         self.assertEqual((again(), len(list(reqs.glob("*.json")))), (rid, 3))
+        status.write_text("timeout")  # timed out with a saved session: `agent report` queues a replacement
+        jobs.save_job(status.parent, {**jobs.load_job(status.parent), "session": "s"})
+        new, reply = again(), argparse.Namespace(id=rid, message="again", inputs=[])
+        with self.assertRaisesRegex(SystemExit, f"{new} holds this head"):
+            cli.cmd_reply(reply)  # the superseded request is not resumed: one version per head
+        (config.JOBS / "ar2" / new / "status").write_text("failed")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_reply(reply)  # the replacement failed: the original may build again
+        self.assertEqual(status.read_text(), "queued")
         status.write_text("failed")
         (reqs / ".lock").unlink()
         (reqs / ".lock").mkdir()  # the lock cannot be opened
         with self.assertRaises(SystemExit) as cm:
             again()
         self.assertIn("the request lock failed", str(cm.exception))
-        self.assertEqual(len(list(reqs.glob("*.json"))), 3)
+        self.assertEqual(len(list(reqs.glob("*.json"))), 4)
 
     def test_a_cancel_kills_the_build_and_publishes_nothing(self):
         self._renderer()

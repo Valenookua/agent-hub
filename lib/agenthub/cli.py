@@ -284,11 +284,39 @@ def cmd_wait(a):
         sys.exit(2)
 
 
+def request_lock(p):
+    """The project's report request lock (`with request_lock(p):`), held from a head check to the job's `queued` by
+    every `agent report` and reporter reply; no lock, no request."""
+    try:
+        (REPORTS / p / "requests").mkdir(parents=True, exist_ok=True)
+        lock = open(REPORTS / p / "requests" / ".lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError as e:
+        sys.exit(f"refused: the request lock failed ({e})")
+    return lock
+
+
+def head_owner(p, branch, head, skip=None):
+    """The request that holds a branch head: published, or its job not failed, cancelled, timed out or rejected (only
+    a missing status file means a request that stopped before `queued`); None if none does."""
+    for f in sorted((REPORTS / p / "requests").glob("*.json")):
+        rec = report_record(p, f.stem)
+        if f.stem != skip and rec and (rec["branch"], rec["head"]) == (branch, head):
+            status = read(JOBS / p / f.stem / "status", None)
+            if os.path.lexists(REPORTS / p / f.stem) or (
+                    status is not None and status.strip() not in ("failed", "cancelled", "timeout", "rejected")):
+                return f.stem
+    return None
+
+
 def cmd_reply(a):
     d = find_job(a.id)
     if not d:
         sys.exit(f"no such job: {a.id}")
     with job_lock(d):  # two replies at once: the second sees `queued` and stops
+        if (load_job(d) or {}).get("role") == "reporter":
+            with request_lock(d.parent.name):  # against `agent report` for the same head
+                return reply_locked(a, d)
         reply_locked(a, d)
 
 
@@ -306,6 +334,9 @@ def reply_locked(a, d):
     why = validate(job, d)[1]  # the server checks again before it starts the turn
     if why:
         sys.exit(f"refused: {why}")
+    rec = job.get("role") == "reporter" and report_record(d.parent.name, d.name)
+    if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name)):
+        sys.exit(f"refused: {other} holds this head now; a reply would build a second version")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
     if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
         sys.exit(f"the previous turn's process {job['pid']} is still running (it holds the agent session); "
@@ -351,21 +382,10 @@ def cmd_report(a):
     if why:
         sys.exit(f"cannot report: {why}")
     reqs = REPORTS / p / "requests"
-    try:  # one `agent report` of a project at a time, from the duplicate check to `queued`; no lock, no request
-        reqs.mkdir(parents=True, exist_ok=True)
-        lock = open(reqs / ".lock", "a")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    except OSError as e:
-        sys.exit(f"cannot report: the request lock failed ({e})")
-    with lock:
-        for f in sorted(reqs.glob("*.json")):
-            rec = report_record(p, f.stem)
-            if rec and (rec["branch"], rec["head"]) == (branch, head):
-                if os.path.lexists(REPORTS / p / f.stem):
-                    return print(f"already published for {head[:12]}: {report_url(p, f.stem)}")
-                status = read(JOBS / p / f.stem / "status", None)
-                if status is not None and status.strip() not in ("failed", "cancelled", "timeout", "rejected"):
-                    return print(f.stem)  # only a missing status file means the request stopped before queueing
+    with request_lock(p):
+        if other := head_owner(p, branch, head):
+            return print(f"already published for {head[:12]}: {report_url(p, other)}"
+                         if os.path.lexists(REPORTS / p / other) else other)
         rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
         rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
         pairs = branch_jobs(p, rec)
