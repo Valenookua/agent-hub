@@ -3636,7 +3636,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         incomplete, rid = retried, again()
         self.assertNotIn(rid, ("", rejected, incomplete))
         self.assertEqual((again(), len(list(reqs.glob("*.json")))), (rid, 3))
-        (config.JOBS / "ar2" / rid / "status").write_text("failed")
+        status = config.JOBS / "ar2" / rid / "status"
+        status.write_text("")  # the server can truncate an existing status file while updating it
+        self.assertEqual((again(), len(list(reqs.glob("*.json")))), (rid, 3))
+        status.write_text("failed")
         (reqs / ".lock").unlink()
         (reqs / ".lock").mkdir()  # the lock cannot be opened
         with self.assertRaises(SystemExit) as cm:

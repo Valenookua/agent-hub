@@ -363,8 +363,9 @@ def cmd_report(a):
             if rec and (rec["branch"], rec["head"]) == (branch, head):
                 if os.path.lexists(REPORTS / p / f.stem):
                     return print(f"already published for {head[:12]}: {report_url(p, f.stem)}")
-                if read(JOBS / p / f.stem / "status").strip() not in ("failed", "cancelled", "timeout", "rejected", ""):
-                    return print(f.stem)  # that job; no status under the lock = a request that stopped early: retried
+                status = read(JOBS / p / f.stem / "status", None)
+                if status is not None and status.strip() not in ("failed", "cancelled", "timeout", "rejected"):
+                    return print(f.stem)  # only a missing status file means the request stopped before queueing
         rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
         rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
         pairs = branch_jobs(p, rec)
@@ -381,7 +382,7 @@ def cmd_report(a):
             "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch, "inputs": [str(d / "facts.json")],
             "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); your only input is facts.json.",
             "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
-        (d / "status").write_text("queued")
+        write_atomic(d / "status", "queued")
         print(rid)
 
 
