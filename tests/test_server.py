@@ -2115,6 +2115,17 @@ class ServerTest(unittest.TestCase):
                            "reviewer.third · opencode/mai-code-2")])
         self.assertEqual([(s["id"], s.get("corrected_by"), s["verdict"]) for s in facts["suggestions"]["items"]],
                          [("S1", "architect.helper · codex/gpt-6.3-astra", "dispute"), ("S2", None, "agree")])
+        doc = json.loads((self.h.hub / "state" / "reports" / "repo" / rid / "en" / "review.json").read_text())
+        items = {b["label"].split(" · ")[0]: b for b in doc["blocks"] if b.get("label", "")[:1] in ("P", "S")}
+        self.assertEqual({k: (doc["authors"][b["author"]]["name"], b["badge"]) for k, b in items.items()}, {
+            "P1": ("reviewer.main · codex/gpt-6.2-sol", "major · disputed"),
+            "P2": ("reviewer.second · agy/gemini-4-neon", "nit · agreed"),
+            "S1": ("architect.main · claude-code/claude-opus-5.5", "medium · disputed"),
+            "S2": ("architect.helper · codex/gpt-6.3-astra", "small · agreed")})
+        self.assertIn("<script>", json.dumps(facts))  # the stages' hostile text reaches the cards' html escaped only
+        self.assertNotIn("<script>", "".join(b.get("html", "") for b in doc["blocks"]))
+        self.assertNotIn("[[", "".join(b["html"] for b in items.values()))
+        self.assertEqual([b["id"] for b in doc["blocks"] if b["id"][0] == "Z"], ["Z1", "Z2", "Z3", "Z4", "Z5"])
         usage = self.h.agent("usage", rid).stdout  # the request's cost includes its stages
         for model in ("gpt-6.2-sol", "gemini-4-neon", "claude-opus-5.5", "gpt-6.3-astra", "mai-code-2"):
             self.assertIn(model, usage)

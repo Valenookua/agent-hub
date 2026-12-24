@@ -4109,8 +4109,43 @@ class Reports(unittest.TestCase):
                 **over}
 
     @staticmethod
-    def _docs(cfg, rec, src, findings=()):
-        return report.build_docs(src, list(findings), cfg, rec, report.path_forms(cfg), report.private_names(cfg))
+    def _v3(src, findings=()):
+        """A source of the tests before format 3, with sections: cards by their finding's outcome or item, other blocks
+        in the description, and a tests and an appendix block when none is given. Explicit sections are kept."""
+        out = {f"{f['job']}#{f['ref']}": report._out(f) for f in findings}
+        blocks = src.get("blocks")
+        if not isinstance(blocks, list) or not blocks or not all(isinstance(b, dict) for b in blocks):
+            return src
+        sec = lambda b: ("problems" if out.get(report._ids(b)[0]) in ("open", "deferred") else "appendix") \
+            if report._ids(b) and isinstance(report._ids(b)[0], str) else {"P": "problems", "S": "suggestions"}.get(
+                str(b.get("item", "-"))[0], "description")
+        blocks = [b if "section" in b else {**b, "section": sec(b)} for b in blocks]
+        have = {b.get("section") for b in blocks}
+        blocks += [{"id": "Y98", "kind": "explain", "section": "tests", "text": {"en": "2 passed", "uk": "2 пройшли"}}] * ("tests" not in have) + \
+            [{"id": "Y99", "kind": "explain", "section": "appendix", "text": {"en": "process", "uk": "процес"}}] * (
+                "appendix" not in have)
+        return {**src, "blocks": blocks}
+
+    @classmethod
+    def _docs(cls, cfg, rec, src, findings=(), pair=None):
+        return report.build_docs(cls._v3(src, findings), list(findings), cfg, rec, report.path_forms(cfg),
+                                 report.private_names(cfg), pair)
+
+    @staticmethod
+    def _b(doc, bid):
+        return next(b for b in doc["blocks"] if b["id"] == bid)
+
+    @staticmethod
+    def _facts(*ids, path="calc.py"):
+        """pair_facts with problems (P…) in path and suggestions (S…), each proposed and answered by a named job."""
+        p = lambda i: {"id": i, "path": path, "lines": [2, 2], "severity": "minor", "what": f"what {i}",
+                       "why": f"why {i}", "proposed_by": "reviewer.main · codex/gpt-6.2-sol", "verdict": "agree",
+                       "reason": "plausible", "verdict_by": "reviewer.second · agy/gemini-4-neon"}
+        s = lambda i: {"id": i, "area": "tests", "what": f"what {i}", "why": f"why {i}", "effort": "small",
+                       "proposed_by": "architect.main · codex/gpt-6.3-astra", "verdict": "dispute",
+                       "reason": "not needed", "verdict_by": "reviewer.third · opencode/mai-code-2"}
+        return {"review": {"available": True, "problems": [p(i) for i in ids if i[0] == "P"], "notes": []},
+                "suggestions": {"available": True, "items": [s(i) for i in ids if i[0] == "S"]}}
 
     def _finding(self, ref="F1", **over):
         return {"job": self.RV, "ref": ref, "role": "reviewer", "model": "codex/gpt-6.2-sol", "severity": "major",
@@ -4121,24 +4156,30 @@ class Reports(unittest.TestCase):
         cfg, rec, _ = self._inputs("in1")
         (Path(cfg["repo"]) / "calc.py").write_text("uncommitted\n")  # the working tree is never read
         docs = self._docs(cfg, rec, self._src(
-            {"id": "T1", "kind": "text", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
+            {"id": "T1", "kind": "text", "section": "tests", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
+            {"id": "E2", "kind": "explain", "text": {"en": "beside", "uk": "поруч"}},
+            {"id": "A1", "kind": "explain", "section": "appendix", "text": {"en": "process", "uk": "процес"}},
             tours=[{"id": "walk", "steps": [{"caption": {"en": "Here.", "uk": "Тут."}, "focus": ["C1:2", ["C1", 1, 2]]}]}],
-            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"columns": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
+            arrange={"columns": [["E1", "C1"], ["T1", "A1"]], "near": {"E2": "C1:2"}}))
         en, uk = docs["en"], docs["uk"]
         self.assertEqual((en["format"], en["id"], en["title"], uk["title"]),
                          ("canvas-review/1", f"report-{rec['head'][:12]}", "Sum fix", "Виправлення суми"))
         self.assertEqual(en["authors"], {"reporter": {"name": "reporter"}})
-        self.assertEqual(en["blocks"][0], {"id": "E1", "kind": "explain", "refs": ["C1"], "html":
+        self.assertEqual(self._b(en, "E1"), {"id": "E1", "kind": "explain", "refs": ["C1"], "html":
                          "<p><code>add</code> &lt;b&gt;fixed&lt;/b&gt; [[C1:2|here]]</p><p>next</p>"})
-        self.assertEqual(uk["blocks"][0]["html"], "<p><code>add</code> виправлено</p>")
-        self.assertEqual(en["blocks"][1], {
+        self.assertEqual(self._b(uk, "E1")["html"], "<p><code>add</code> виправлено</p>")
+        self.assertEqual(self._b(en, "C1"), {
             "id": "C1", "kind": "code", "note": "n", "path": "calc.py", "stamp": rec["head"][:12], "lang": "py",
             "segments": [{"start": 1, "lines": [{"n": 1, "text": "def add(a, b):", "added": False},
                                                 {"n": 2, "text": "    return a + b", "added": True}]}]})
-        self.assertEqual((en["blocks"][2]["content"], en["blocks"][2]["title"], uk["blocks"][2]["title"]),
+        self.assertEqual((self._b(en, "T1")["content"], self._b(en, "T1")["title"], self._b(uk, "T1")["title"]),
                          ("2 passed", "Tests", "Тести"))
         self.assertEqual(uk["tours"], [{"id": "walk", "steps": [{"caption": "Тут.", "focus": ["C1:2", ["C1", 1, 2]]}]}])
-        self.assertEqual((en["layout"], en["arrange"]["near"]), ({"C1": {"x": 10, "y": -2.5}}, {"T1": "C1:2"}))
+        # the reading order: the server's headings at each section start, near blocks after their target
+        self.assertEqual([b["id"] for b in en["blocks"]], ["Z1", "E1", "C1", "E2", "Z2", "Z3", "Z4", "T1", "Z5", "A1"])
+        self.assertEqual(en["arrange"], {"columns": [["Z1", "E1", "C1"], ["Z2", "Z3", "Z4", "T1", "Z5", "A1"]],
+                                         "near": {"E2": "C1:2"}})
+        self.assertNotIn("layout", en)
 
     def test_inputs_refuse_what_the_renderer_would_read_or_print_raw(self):
         cfg, rec, _ = self._inputs("in2")
@@ -4163,8 +4204,7 @@ class Reports(unittest.TestCase):
                  ({"layout": {f"E{i}": {"x": 0, "y": 0} for i in range(121)}}, "layout"),
                  ({"arrange": {"columns": [["E1"]] * 121}}, "arrange: rows and columns"),
                  ({"arrange": {"rows": [["E1"] * 121]}}, "arrange: rows and columns"),
-                 ({"arrange": {"rows": [["E1"]], "near": {"C1": "E1:2"}}},
-                  "arrange.near.C1: E1 is not in arrange.columns"),  # the server says so before any renderer run
+                 ({"arrange": {"rows": [["E1"]]}}, "arrange.rows: not in report format 3"),
                  ({"arrange": {"columns": [["E1"]], "near": {"C1": "E9"}}}, "arrange.near.C1: E9 is not in"),
                  ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a"}, "focus": ["E1"]}]}]},
                   "tours[0].steps[0].caption"),
@@ -4178,11 +4218,132 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, src)
                 self.assertIn(field, str(cm.exception))
-        ids = [f"E{i}" for i in range(120)]  # at the limits: 120 blocks, positions, columns and ids per column
+        ids = [f"E{i}" for i in range(120)]  # at the limits: 120 blocks, columns and ids per column
         ns = [{"path": "calc.py", "why": "x"}]  # the changed file, listed rather than shown
-        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [e1(id=i, **({"not_shown": ns} if i == "E7" else {}))
-                                                              for i in ids], "layout": {
-            i: {"x": 0, "y": 0} for i in ids}, "arrange": {"columns": [ids] + [[i] for i in ids[1:]]}})["en"]["blocks"]), 120)
+        sec = {"E118": "tests", "E119": "appendix"}
+        full = [e1(id=i, section=sec.get(i, "description"), **({"not_shown": ns} if i == "E7" else {})) for i in ids]
+        for cols in ([ids], [[i] for i in ids]):  # the server's 5 headings come on top
+            self.assertEqual(len(self._docs(cfg, rec, {"blocks": full, "arrange": {"columns": cols}})["en"]["blocks"]),
+                             125)
+
+    def test_sections_keep_their_order_and_cards_under_the_server_headings(self):
+        cfg, rec, _ = self._inputs("sc1")
+        build = lambda src, fs=(), pair=None: report.build_docs(src, list(fs), cfg, rec, report.path_forms(cfg),
+                                                                report.private_names(cfg), pair)
+        ex = lambda i, sec, **kw: {"id": i, "kind": "explain", "section": sec, "text": {"en": "a", "uk": "б"}, **kw}
+        cd = lambda i, sec, **kw: {"id": i, "kind": "comment", "section": sec, "text": {"en": "c", "uk": "ц"}, **kw}
+        c1 = {"id": "C1", "kind": "code", "section": "description", "path": "calc.py", "lines": [[1, 2]]}
+        k1, k2 = cd("K1", "problems", item="P1", refs=["C1:2"]), cd("K2", "suggestions", item="S1")
+        t1, a1 = ex("T1", "tests"), ex("A1", "appendix")
+        src = lambda *mid, **kw: {"blocks": [ex("E1", "description", refs=["C1"]), c1, *mid], **kw}
+        fx, f1 = self._facts("P1", "S1"), self._finding()  # f1: open
+        ids = lambda doc: [b["id"] for b in doc["blocks"]]
+        self.assertEqual(ids(build(src(k1, k2, t1, a1), (), fx)["en"]),
+                         ["Z1", "E1", "C1", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
+        mixed = build({"blocks": [t1, k2, a1, ex("E1", "description", refs=["C1"]), c1, k1]}, (), fx)["en"]
+        self.assertEqual((ids(mixed), mixed["arrange"]), (  # without columns: one, in section order
+            ["Z1", "E1", "C1", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"],
+            {"columns": [["Z1", "E1", "C1", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"]]}))
+        cols = lambda *c: {"arrange": {"columns": [list(x) for x in c]}}
+        fixed = {**f1, "outcome": "fixed"}
+        cases = [(src({**k1, "section": None}, k2, t1, a1), (), fx, "blocks[2].section: description, problems"),
+                 (src(k1, k2, ex("T1", "risks"), a1), (), fx, "blocks[4].section"),
+                 (src(k1, k2, t1, ex("Z9", "appendix")), (), fx, "blocks[5].id: a capital letter (not P or Z"),
+                 (src({**k1, "item": "P9"}, k2, t1, a1), (), fx, "blocks[2].item: a problem or suggestion"),
+                 (src({**k1, "finding": f"{self.RV}#F1"}, k2, t1, a1), [f1], fx, "blocks[2].item"),
+                 (src(k1, k2, t1, a1), (), None, "blocks[2].item"),  # no review: there is no P1
+                 (src(k2, t1, a1), (), fx, "every finding, problem and suggestion needs exactly one card; missing: P1"),
+                 (src(k1, {**k1, "id": "K3"}, k2, t1, a1), (), fx, "has more than one card"),
+                 (src({**k1, "section": "suggestions"}, k2, t1, a1), (), fx, "blocks[2].section: problems for this card"),
+                 (src(k1, {**k2, "section": "problems"}, t1, a1), (), fx, "blocks[3].section: suggestions for this"),
+                 (src(k1, k2, t1, a1, cd("K3", "appendix", finding=f"{self.RV}#F1")), [f1], fx,
+                  "blocks[6].section: problems for this card"),
+                 (src(k1, cd("K3", "problems", finding=f"{self.RV}#F1"), k2, t1, a1), [fixed], fx,
+                  "blocks[3].section: appendix for this card"),
+                 (src(k1, cd("K3", "problems"), k2, t1, a1), (), fx, "blocks[3].item: a card in problems or suggestions"),
+                 (src(k1, k2, cd("K3", "suggestions"), t1, a1), (), fx, "blocks[4].item"),
+                 (src(k1, k2, a1), (), fx, "blocks: section tests needs at least one block"),
+                 (src(k1, k2, t1), (), fx, "blocks: section appendix needs at least one block"),
+                 (src({**k1, "refs": ["E1"]}, k2, t1, a1), (), fx, "blocks[2].refs: problem P1 is in a file a code"),
+                 (src(k1, k2, t1, a1, **cols(["E1", "C1", "T1"], ["K1", "K2", "A1"])), (), fx,
+                  "arrange.columns[1][0]: the columns, read left to right, follow the section order"),
+                 (src(k1, k2, t1, a1, **cols(["E1", "C1", "E1", "K1", "K2", "T1", "A1"])), (), fx,
+                  "arrange.columns[0][2]: a block of the report, listed once"),
+                 (src(k1, k2, t1, a1, arrange={"columns": [["E1", "C1", "K1", "K2", "T1", "A1"]], "near": {"C1": "E1"}}),
+                  (), fx, "arrange.columns[0][1]: a block of the report, listed once, not a near key"),
+                 (src(k1, k2, t1, a1, **cols(["E1", "C1", "K1", "K2", "T1"])), (), fx,
+                  "arrange.columns: every block is in a column or near one; missing: A1"),
+                 (src(k1, k2, t1, a1, arrange={"columns": [["E1", "C1", "K1", "K2", "A1"]], "near": {"T1": "C1:2"}}),
+                  (), fx, "arrange.near.T1: a block beside a block of its own section"),
+                 (src(k1, k2, t1, a1, layout={"C1": {"x": 0, "y": 0}}), (), fx, "layout: not in report format 3"),
+                 (src(k1, k2, t1, a1, arrange={"rows": [["E1"]]}), (), fx, "arrange.rows: not in report format 3")]
+        for s, fs, pair_, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    build(s, fs, pair_)
+                self.assertIn(field, str(cm.exception))
+        near = build(src(k1, ex("K3", "problems"), k2, t1, a1, arrange={
+            "columns": [["E1", "C1"], ["K1", "K2", "T1", "A1"]], "near": {"K3": "K1"}}), (), fx)["en"]
+        self.assertEqual(ids(near), ["Z1", "E1", "C1", "Z2", "K1", "K3", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
+        self.assertEqual(near["arrange"], {"columns": [["Z1", "E1", "C1"], ["Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5",
+                                                                           "A1"]], "near": {"K3": "K1"}})
+
+    def test_item_cards_and_headings_come_from_the_stage_jobs(self):
+        """Problem and suggestion cards: the stage's text literal, the names from the stage jobs' runs; the headings
+        say what each section holds and why a stage's section is not available."""
+        cfg, rec, _ = self._inputs("sc2")
+        fx = self._facts("P1", "S1", "S2")
+        fx["review"]["problems"][0]["what"] = "<img src=x>[[C1|x]]"
+        fx["suggestions"]["items"][0].update(corrected_by="architect.helper · agy/gemini-4-neon", correction="smaller")
+        fx["suggestions"]["items"][1].update(verdict=None, reason=None, verdict_by=None)
+        cd = lambda i, sec, item, refs=(): {"id": i, "kind": "comment", "section": sec, "item": item, "refs": list(refs),
+                                            "text": {"en": "plain [[C1:2|here]]", "uk": "просто"}}
+        src = self._src(cd("K1", "problems", "P1", ["C1:2"]), cd("K2", "suggestions", "S1"),
+                        cd("K3", "suggestions", "S2"))
+        docs = self._docs(cfg, rec, src, (), fx)
+        en, uk = docs["en"], docs["uk"]
+        k1 = self._b(en, "K1")
+        self.assertEqual(k1, {"id": "K1", "kind": "comment", "refs": ["C1:2"], "author": "a1", "badge": "minor · agreed",
+                              "label": "P1 · minor", "html":
+                              "<p><b>P1</b> <code>calc.py:2-2</code> &lt;img src=x&gt;&#91;&#91;C1|x&#93;&#93;</p>"
+                              "<p>why P1</p><p>plain [[C1:2|here]]</p><p><i>proposed by reviewer.main · "
+                              "codex/gpt-6.2-sol · agreed by reviewer.second · agy/gemini-4-neon: plausible</i></p>"})
+        self.assertEqual(en["authors"], {"reporter": {"name": "reporter"}, "a1": {"name": "reviewer.main · codex/gpt-6.2-sol"},
+                                         "a2": {"name": "architect.main · codex/gpt-6.3-astra"}})
+        self.assertIn("<p><i>запропонував reviewer.main · codex/gpt-6.2-sol · погодився reviewer.second · "
+                      "agy/gemini-4-neon: plausible</i></p>", self._b(uk, "K1")["html"])
+        k2, k3 = self._b(en, "K2"), self._b(en, "K3")
+        self.assertEqual((k2["author"], k2["badge"], k2["label"], k3["badge"]),
+                         ("a2", "small · disputed", "S1 · small", "small · not reviewed"))
+        self.assertTrue(k2["html"].startswith("<p><b>S1</b> <code>tests</code> what S1</p><p>why S1</p>"))
+        self.assertTrue(k2["html"].endswith(
+            "<p><i>proposed by architect.main · codex/gpt-6.3-astra · corrected by architect.helper · agy/gemini-4-neon: "
+            "smaller · disputed by reviewer.third · opencode/mai-code-2: not needed</i></p>"))
+        self.assertTrue(k3["html"].endswith("<p><i>proposed by architect.main · codex/gpt-6.3-astra · not reviewed</i></p>"))
+        heads = lambda doc: {b["id"]: (b["title"], b["html"]) for b in doc["blocks"] if b["id"][0] == "Z"}
+        self.assertEqual(heads(en), {
+            "Z1": ("PR description", "<p>What the PR changes and why, how it works, and the review tour.</p>"),
+            "Z2": ("Potential problems", "<p>The PR review pair found 1 potential problem(s); each card names who "
+                                         "proposed and who answered it.</p>"),
+            "Z3": ("Suggestions", "<p>2 suggestion(s) of the architect pair, each answered by a reviewer.</p>"),
+            "Z4": ("Tests", "<p>What covers which part, and what was run.</p>"),
+            "Z5": ("Appendix", "<p>Settled findings and the process.</p>")})
+        self.assertEqual([t for t, _ in heads(uk).values()], ["Опис PR", "Можливі проблеми", "Пропозиції", "Тести",
+                                                              "Додаток"])
+        self.assertTrue(all(set(b) == {"id", "kind", "title", "width", "html"} and b["kind"] == "explain"
+                            for b in en["blocks"] if b["id"][0] == "Z"))
+        failed = {"review": {"available": False, "why": "reviewer.main failed <b>"},
+                  "suggestions": {"available": False, "why": "the review is not available"}}
+        not_verified = {"id": "E2", "kind": "explain", "section": "problems", "text": {"en": "a", "uk": "б"}}
+        off = heads(self._docs(cfg, rec, self._src(not_verified), (), failed)["en"])  # an explain block is no problem
+        self.assertEqual((off["Z2"][1], off["Z3"][1]), (
+            "<p>The PR review is not available (reviewer.main failed &lt;b&gt;). No open problems.</p>",
+            "<p>Suggestions are not available (the review is not available).</p>"))
+        none = {"review": {"available": True, "problems": [], "notes": []}, "suggestions": {"available": True, "items": []}}
+        off = heads(self._docs(cfg, rec, self._src(), (), none)["uk"])
+        self.assertEqual((off["Z2"][1], off["Z3"][1]), (
+            "<p>Пара рецензентів знайшла можливих проблем: 0; на кожній картці — хто запропонував і хто відповів. "
+            "Відкритих проблем немає.</p>", "<p>Пропозицій немає.</p>"))
 
     def test_code_excerpts_come_only_from_regular_text_files_at_the_recorded_head(self):
         cfg, rec, g = self._inputs("in3")
@@ -4219,7 +4380,7 @@ class Reports(unittest.TestCase):
         with self.assertRaises(report.Refused) as cm:
             self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 62)] + [rest]})
         self.assertIn("blocks[60]: past the budget", str(cm.exception))
-        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs), rest]})["en"]["blocks"][0][
+        self.assertEqual(len(self._b(self._docs(cfg, rec, {"blocks": [code("big.py", runs), rest]})["en"], "C1")[
             "segments"]), 8)
         self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
         g("checkout", "-q", "--orphan", "other"); g("commit", "-qm", "unrelated")
@@ -4249,10 +4410,10 @@ class Reports(unittest.TestCase):
         text = json.dumps(docs, ensure_ascii=False)
         for p in {str(repo), os.path.realpath(repo), str(config.HOME), home}:
             self.assertNotIn(p, text)
-        en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
-        self.assertEqual((en[2]["segments"][0]["lines"][0]["text"], en[2]["note"]), ('ROOT = "<repo>/data"', "<hub>/logs"))
-        self.assertIn("fixed in abc1234 fix &lt;repo&gt;/calc.py", en[3]["html"])  # escaped inside html
-        self.assertIn("<p>див. ~/x</p>", uk[3]["html"])
+        c2, k1, uk1 = self._b(docs["en"], "C2"), self._b(docs["en"], "K1"), self._b(docs["uk"], "K1")
+        self.assertEqual((c2["segments"][0]["lines"][0]["text"], c2["note"]), ('ROOT = "<repo>/data"', "<hub>/logs"))
+        self.assertIn("fixed in abc1234 fix &lt;repo&gt;/calc.py", k1["html"])  # escaped inside html
+        self.assertIn("<p>див. ~/x</p>", uk1["html"])
         self._project("secretproj", self.d)
         try:
             config.LOCAL_FILE.write_text(json.dumps({"work": {"github_orgs": ["acme-corp"],
@@ -4270,7 +4431,7 @@ class Reports(unittest.TestCase):
                 self._docs(cfg, rec, {**src, "SecretProj": "hidden"}, [f])
             self.assertNotIn("SecretProj", str(cm.exception))
             src["blocks"][0]["text"]["en"] = "secretprojects and acme-corporate are other words"
-            self.assertIn("secretprojects", self._docs(cfg, rec, src, [f])["en"]["blocks"][0]["html"])
+            self.assertIn("secretprojects", self._b(self._docs(cfg, rec, src, [f])["en"], "E1")["html"])
             src["blocks"][0]["text"]["en"] = "about acme-corp today"
             config.LOCAL_FILE.write_text("{broken")  # the policy cannot be read now: nothing passes, retry once fixed
             with self.assertRaisesRegex(report.Refused, "local.json: cannot be read"):
@@ -4419,7 +4580,7 @@ class Reports(unittest.TestCase):
         c3 = card(3, "F3", ["C1"])
         docs = self._docs(cfg, rec, self._src(card(1, "F1", ["C1:2"]), card(2, "F2", label='"quoted"'), c3),
                           [f1, f2, f3])
-        k1, k2 = docs["en"]["blocks"][2:4]
+        k1, k2 = self._b(docs["en"], "K1"), self._b(docs["en"], "K2")
         self.assertEqual(k1, {"id": "K1", "kind": "comment", "refs": ["C1:2"], "author": "a1", "badge": "major · fixed",
                               "label": "F1 · major", "html":
                               "<p><b>F1</b> `calc.py:2` subtracts &lt;script&gt;alert(1)&lt;/script&gt;</p>"
@@ -4430,14 +4591,14 @@ class Reports(unittest.TestCase):
         self.assertEqual((k2["badge"], k2["label"], k2["author"]), ("minor · duplicate", '"quoted"', "a1"))
         self.assertIn(f"<i>ledger: duplicate · duplicate of {other} · commits of the fixing job: def5678</i>", k2["html"])
         self.assertIn(f"<i>реєстр: duplicate · дублікат {other} · коміти виправлення: def5678</i>",
-                      docs["uk"]["blocks"][3]["html"])
+                      self._b(docs["uk"], "K2")["html"])
         with self.assertRaisesRegex(report.Refused, r"en\.blocks\[3\]\.html: must be valid Unicode"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")), [f1, {**f2, "same_as": "\ud800"}])
         f2["outcome"] = "accepted"
-        self.assertIn(f"also raised as {other}", self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")),
-                                                            [f1, f2])["en"]["blocks"][3]["html"])
-        k3 = self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["C1"])),
-                        [f1, f2, f3])["en"]["blocks"][4]  # gone.py is not at head: any shown code or text block
+        self.assertIn(f"also raised as {other}", self._b(self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")),
+                                                            [f1, f2])["en"], "K2")["html"])
+        k3 = self._b(self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["C1"])),
+                        [f1, f2, f3])["en"], "K3")  # gone.py is not at head: any shown code or text block
         self.assertEqual(k3["badge"], "nit · open")
         t1 = {"id": "T1", "kind": "text", "content": "2 passed"}
         f3["text"] = "`gone.py:1` unused, `calc.py:9` too"  # every location counts; by path (calc.py has no line 9)
@@ -4502,11 +4663,11 @@ class Reports(unittest.TestCase):
         src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)), extra)
         docs = self._docs(cfg, rec, src(cards), fs)
         en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
-        self.assertEqual(len(en), 75)  # more than the old 60
-        self.assertEqual((en[-1]["html"], uk[-1]["html"]), ("<p>Not shown</p><ul><li><code>extra.py</code> a constant"
-                                                            "</li></ul>", "<p>Не показано</p><ul><li><code>extra.py"
-                                                            "</code> стала</li></ul>"))
-        k0, kf = en[2], en[2 + cards.index(fixed)]
+        self.assertEqual(len(en), 81)  # 75 of the source (more than the old 60), its tests block and 5 headings
+        self.assertEqual((self._b(docs["en"], "E2")["html"], self._b(docs["uk"], "E2")["html"]), (
+            "<p>Not shown</p><ul><li><code>extra.py</code> a constant</li></ul>",
+            "<p>Не показано</p><ul><li><code>extra.py</code> стала</li></ul>"))
+        k0, kf = self._b(docs["en"], "K0"), self._b(docs["en"], f"K{cards.index(fixed)}")
         self.assertEqual((k0["author"], k0["badge"], k0["label"]), ("a1", "major · fixed", "F1 · major +6"))
         self.assertEqual(docs["en"]["authors"]["a1"], {"name": "reviewer · codex/m"})
         self.assertEqual(k0["html"].split("</p>")[:3], [
@@ -4517,14 +4678,14 @@ class Reports(unittest.TestCase):
             f"<i>ledger: duplicate · duplicate of 20261224-000000-reviewer-ffff#F1 · attached to {r1(1)}</i>"])
         self.assertTrue(k0["html"].endswith(f"<i>ledger: duplicate · duplicate of {r1(1)}</i></p><p>why</p>"))
         self.assertIn(f"<p>також: <b>{r2(36)}</b> nit · reviewer · codex/m: `calc.py:2` finding F36 &lt;b&gt; "
-                      f"<i>реєстр: duplicate · приєднано до {r1(1)}</i></p>", uk[2]["html"])
+                      f"<i>реєстр: duplicate · приєднано до {r1(1)}</i></p>", self._b(docs["uk"], "K0")["html"])
         self.assertEqual((kf["author"], kf["badge"], kf["label"]), ("reporter", "fixed · 10 findings", "10 findings"))
         self.assertIn(f"<p><b>{r2(17)}</b> minor · reviewer · codex/m: `calc.py:2` finding F17 &lt;b&gt; "
                       "<i>ledger: fixed</i></p>", kf["html"])
         self.assertIn(f"<p>also raised: <b>{r2(31)}</b> minor · reviewer · codex/m: `calc.py:2` finding F31 &lt;b&gt; "
                       f"<i>ledger: duplicate · duplicate of {r2(16)}</i></p><p>also raised", kf["html"])
-        self.assertIn(f"<p>також: <b>{r2(31)}</b>", uk[2 + cards.index(fixed)]["html"])
-        self.assertEqual(en[3]["label"], "F2 · blocker +1")
+        self.assertIn(f"<p>також: <b>{r2(31)}</b>", self._b(docs["uk"], f"K{cards.index(fixed)}")["html"])
+        self.assertEqual(self._b(docs["en"], "K1")["label"], "F2 · blocker +1")
         self.assertEqual(set(re.findall(r"</?(\w+)", "".join(b.get("html", "") for b in en + uk))),
                          {"p", "b", "i", "code", "ul", "li"})  # code: the reporter's own `x` markup; the not_shown list
         move = lambda k, to: [[*c, k] if c is to else [x for x in c if x != k] for c in cards]  # to None: off every card
@@ -4539,7 +4700,7 @@ class Reports(unittest.TestCase):
                  ([*move(r2(31), None), [r2(31)]], f"{r2(31)} is a duplicate of {r2(16)}"),
                  (move(r2(33), deferred), f"{r2(33)} is a duplicate of {r2(18)}"),
                  ([[*cards[0], r1(1)], *cards[1:]], "blocks[2].finding: one finding id, or a list of different ids"),
-                 ([cards[0], [*cards[1], r1(1)], *cards[2:]], "a finding has more than one card"),
+                 ([cards[0], [*cards[1], r1(1)], *cards[2:]], "a finding, problem or suggestion has more than one card"),
                  ([cards[0][:-2] + cards[0][-1:], *cards[1:]], f"missing: {r2(40)}"),
                  ([[r1(1), "nope#F1"], *cards[1:]], "blocks[2].finding: is not a finding"),
                  ([[r1(1), 7], *cards[1:]], "blocks[2].finding: one finding id")]
@@ -4551,13 +4712,13 @@ class Reports(unittest.TestCase):
         for grouped, badge in (([cards[0] + cards[1], *cards[2:]], "fixed · 9 findings"),  # fixed major and blocker
                                ([cards[0] + cards[2], cards[1], *cards[3:]], "9 findings")):  # fixed and accepted
             with self.subTest(badge=badge):
-                k = self._docs(cfg, rec, src(grouped), fs)["en"]["blocks"][2]
+                k = self._b(self._docs(cfg, rec, src(grouped), fs)["en"], "K0")
                 self.assertEqual((k["author"], k["badge"], k["label"]), ("reporter", badge, "9 findings"))
         fs2 = [{**f, "same_as": r2(41)} if f"{f['job']}#{f['ref']}" == r2(36) else f for f in fs]  # dup of open F41
         with self.assertRaisesRegex(report.Refused, f"{r2(36)} is a duplicate of {r2(41)}"):
             self._docs(cfg, rec, src(cards), fs2)  # left on the first card
         on_open = helpers.canvas_cards([{"id": f"{f['job']}#{f['ref']}", **f} for f in fs2])
-        k = self._docs(cfg, rec, src(on_open), fs2)["en"]["blocks"][2 + on_open.index([r2(41), r2(36)])]
+        k = self._b(self._docs(cfg, rec, src(on_open), fs2)["en"], f"K{on_open.index([r2(41), r2(36)])}")
         self.assertEqual((k["badge"], k["label"]), ("minor · open", "F41 · minor +1"))  # on the open finding's card
         for k, i in ((r2(17), cards.index(fixed)), (r2(1), 0), (r2(37), 0)):  # every listed finding's files need refs
             fs2 = [{**f, "text": "`calc.py:2` and `extra.py:1`"} if f"{f['job']}#{f['ref']}" == k else f for f in fs]
@@ -4584,7 +4745,7 @@ class Reports(unittest.TestCase):
         card = lambda r, finding=None: {"id": "K1", "kind": "comment", "refs": r, "finding": finding or fold,
                                         "text": {"en": "why", "uk": "чому"}}
         src = lambda *b: self._src(*code, *b)
-        self.assertEqual(self._docs(cfg, rec, src(card(refs)), fs)["en"]["blocks"][-1]["refs"], refs)
+        self.assertEqual(self._b(self._docs(cfg, rec, src(card(refs)), fs)["en"], "K1")["refs"], refs)
         self._docs(cfg, rec, src(card(refs + ["C2:1"] * 39)), fs)  # 60
         e21 = {"id": "E2", "kind": "explain", "refs": refs, "text": {"en": "x", "uk": "x"}}
         for blocks, field in [((card(refs[:-1]),), f"blocks[23].refs: finding {k(21)} names a location"),
@@ -4729,7 +4890,7 @@ class Reports(unittest.TestCase):
         e2 = lambda d, **kw: {"id": "E2", "kind": "explain", "text": {"en": "Flow", "uk": "Потік"}, "diagram": d, **kw}
         docs = self._docs(cfg, rec, self._src(e2(spec)))
         for lang in ("en", "uk"):
-            b = docs[lang]["blocks"][2]
+            b = self._b(docs[lang], "E2")
             self.assertTrue(b["html"].startswith(f"<p>{'Flow' if lang == 'en' else 'Потік'}</p><svg width="))
             root = self._svg(b["html"])
             texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in root.iter("text")]
@@ -4742,7 +4903,7 @@ class Reports(unittest.TestCase):
         two = lambda label: self._spec(nodes=[{"id": "a", "label": label}, {"id": "b", "label": "b"}],
                                        edges=[{"from": "a", "to": "b"}])
         b = self._docs(cfg, rec, self._src(e2(two({"en": f"reads {cfg['repo']}/calc.py", "uk": "читає"}))))
-        self.assertIn("reads &lt;repo&gt;/calc.py", b["en"]["blocks"][2]["html"])  # scrubbed before it is wrapped
+        self.assertIn("reads &lt;repo&gt;/calc.py", self._b(b["en"], "E2")["html"])  # scrubbed before it is wrapped
         self._project("secretproj", self.d)
         self.addCleanup((config.PROJECTS / "secretproj.json").unlink)
         with self.assertRaises(report.Refused) as cm:  # checked whole, before wrapping could split the name
@@ -4795,12 +4956,12 @@ class Reports(unittest.TestCase):
         for width, ok in (("wide", need <= 900), (need, True), (need - 1, False), (2400, True)):
             with self.subTest(width=width):
                 if ok:
-                    self.assertEqual(self._docs(cfg, rec, self._src(e2(wide, width=width)))["en"]["blocks"][2]["width"],
+                    self.assertEqual(self._b(self._docs(cfg, rec, self._src(e2(wide, width=width)))["en"], "E2")["width"],
                                      width)
                 else:
                     with self.assertRaisesRegex(report.Refused, rf"blocks\[2\]\.width: the diagram needs at least {need}"):
                         self._docs(cfg, rec, self._src(e2(wide, width=width)))
-        self.assertEqual(self._docs(cfg, rec, self._src(e2(self._spec(2))))["en"]["blocks"][2]["width"], 560)
+        self.assertEqual(self._b(self._docs(cfg, rec, self._src(e2(self._spec(2))))["en"], "E2")["width"], 560)
 
     def test_the_skill_examples_pass_the_server_checks(self):
         cfg, rec, g = self._inputs("sk1")
@@ -4813,9 +4974,12 @@ class Reports(unittest.TestCase):
         for lang in ("en", "uk"):
             self._svg(report._diagram(diagram, "d", lang)[0])
         src = json.loads(re.search(r"## Example\n```json canvas-report\n(.*?)\n```", text, re.S)[1])
-        docs = self._docs(cfg, rec, src, [{**self._finding(outcome="fixed"), "job": "20261224-101500-reviewer-ab12"}])
-        self.assertEqual([b["id"] for b in docs["uk"]["blocks"]], ["E1", "E2", "C1", "E3", "T1", "K1", "E4"])
-        self.assertEqual(docs["uk"]["arrange"], {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]})
+        docs = self._docs(cfg, rec, src, [{**self._finding(outcome="fixed"), "job": "20261224-101500-reviewer-ab12"}],
+                          self._facts("P1", "S1"))
+        self.assertEqual([b["id"] for b in docs["uk"]["blocks"]],
+                         ["Z1", "E1", "E2", "C1", "Z2", "K2", "Z3", "K3", "Z4", "T1", "Z5", "K1", "E4"])
+        self.assertEqual(docs["uk"]["arrange"], {"columns": [["Z1", "E1", "E2", "C1"], ["Z2", "K2", "Z3", "K3", "Z4", "T1"],
+                                                             ["Z5", "K1", "E4"]]})
         self.assertEqual(docs["en"]["tours"][0]["id"], "review")
 
     def test_a_diagram_keeps_its_text_size_and_no_edge_or_label_crosses_a_node(self):
@@ -5187,7 +5351,8 @@ class Reports(unittest.TestCase):
                                                      "pair": pair_ids}))
         job = {"id": rid, "project": cfg["name"], "role": "reporter", "branch": rec["branch"], "repo": cfg["repo"]}
         d = self._job_dir(cfg["name"], rid, job, "running")
-        text = block if isinstance(block, str) else f"```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```"
+        text = block if isinstance(block, str) else \
+            f"```json canvas-report\n{json.dumps(self._v3(block), ensure_ascii=False)}\n```"
         (d / "result.md").write_text(f"Summary: report\n\n{text}\n\nSTATUS: done\n")
         return d, job
 
@@ -5281,14 +5446,14 @@ class Reports(unittest.TestCase):
                  ("not a reporter", "no provenance record"), ("bad head", "no provenance record"),
                  ("bad input", "canvas-report refused: blocks[0].kind"), ("two blocks", "exactly one"),
                  ("no block", "exactly one"), ("not json", "canvas-report refused"), ("no node", "node is not"),
-                 ("bad revs", "not an ancestor"), ("bad near", "canvas-report refused: arrange.near.C1: E1 is not in")]
+                 ("bad revs", "not an ancestor"), ("bad near", "canvas-report refused: arrange.near.C1: E9 is not in")]
         for i, (case, want) in enumerate(cases):
             with self.subTest(case=case):
                 rid = f"20261224-0000{i:02}-reporter-00e{i:x}"
                 block = {"bad input": {"blocks": [{"id": "E1", "kind": "html"}]}, "two blocks": "```json canvas-report\n"
                          "{}\n```\n```json canvas-report\n{}\n```", "no block": "no report",
                          "not json": "```json canvas-report\n{nope\n```",
-                         "bad near": self._src(arrange={"rows": [["E1"]], "near": {"C1": "E1"}})}.get(case, self._src())
+                         "bad near": self._src(arrange={"columns": [["E1"]], "near": {"C1": "E9"}})}.get(case, self._src())
                 r = {**rec, "head": "nope"} if case == "bad head" else \
                     {**rec, "base": rec["head"], "head": rec["base"]} if case == "bad revs" else rec
                 d, job = self._reporter(cfg, r, rid, block)
@@ -5695,7 +5860,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         (config.JOBS / "fm1" / rid2 / "status").write_text("cancelled")
         with contextlib.redirect_stdout(io.StringIO()):  # the format-1 version does not hold format 2's head
             cli.cmd_reply(argparse.Namespace(id=rid, message="again", inputs=[]))
-        (d / "result.md").write_text(f"Summary: r\n```json canvas-report\n{json.dumps(self._src())}\n```\nSTATUS: done\n")
+        (d / "result.md").write_text(f"Summary: r\n```json canvas-report\n{json.dumps(self._v3(self._src()))}\n```\n"
+                                     "STATUS: done\n")
         self.assertEqual(self._publish(d, jobs.load_job(d))[0], "done")
         self.assertEqual(again(), f"already published for {rec['head'][:12]}: {report.report_url('fm1', rid)}")
         self.assertEqual([v["id"] for v in report.report_versions("fm1", "feat/sum")["versions"]], [rid, old])
@@ -5882,31 +6048,45 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                              {"from": "build", "to": "page", "label": {"en": "renders", "uk": "будує"}},
                              {"from": "page", "to": "build", "label": "<foreignObject>"}]}
         title = lambda en, uk: {"en": f"{en} {x}", "uk": uk}
+        rid = "20261224-000000-reporter-00a6"
+        self._pair(cfg, rec, rid)  # P1, P2 in calc.py (P1's text tries a renderer link), P3 in README.md, S1–S3
+        item = lambda k, i, sec, refs=(): {"id": k, "kind": "comment", "section": sec, "item": i, "text": both,
+                                           "refs": list(refs)}
         src = {"title": x, "blocks": [
-            {"id": "E1", "kind": "explain", "title": x, "meta": x, "text": both, "refs": ["C1"]},
-            {"id": "E2", "kind": "explain", "title": title("How it fits", "Як це пов'язано"), "text": both,
-             "diagram": diagram},
-            {"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 2]], "title": x, "note": x},
-            {"id": "E3", "kind": "explain", "title": title("Risks", "Ризики"), "text": both, "refs": ["C1:2"]},
-            {"id": "T1", "kind": "text", "title": x, "content": x, "note": x},
-            {"id": "K1", "kind": "comment", "finding": f"{rv}#F1", "label": x, "text": both, "refs": ["C1:2"]},
-            {"id": "E4", "kind": "explain", "title": title("Process", "Процес"), "text": both,
+            {"id": "E1", "kind": "explain", "section": "description", "title": x, "meta": x, "text": both, "refs": ["C1"]},
+            {"id": "E2", "kind": "explain", "section": "description", "title": title("How it fits", "Як це пов'язано"),
+             "text": both, "diagram": diagram},
+            {"id": "C1", "kind": "code", "section": "description", "path": "calc.py", "lines": [[1, 2]], "title": x,
+             "note": x},
+            {"id": "E3", "kind": "explain", "section": "problems", "title": title("Not verified", "Не перевірено"),
+             "text": both, "refs": ["C1:2"]},
+            {"id": "K1", "kind": "comment", "section": "problems", "finding": f"{rv}#F1", "label": x, "text": both,
+             "refs": ["C1:2"]},
+            item("K2", "P1", "problems", ["C1:2"]), item("K3", "P2", "problems", ["C1"]), item("K4", "P3", "problems"),
+            item("K5", "S1", "suggestions"), item("K6", "S2", "suggestions"), item("K7", "S3", "suggestions"),
+            {"id": "T1", "kind": "text", "section": "tests", "title": x, "content": x, "note": x},
+            {"id": "E4", "kind": "explain", "section": "appendix", "title": title("Process", "Процес"), "text": both,
              "not_shown": [{"path": omitted_path, "why": f'{x} data-ref="E1" {repo}'}]}],
             "tours": [{"id": "review", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": [b]}
-                                                             for b in ("E1", "E2", "C1", "E3", "T1")]}],
-            "arrange": {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]}}
-        rid = "20261224-000000-reporter-00a6"
+                                                             for b in ("E1", "E2", "C1", "K2", "T1")]}],
+            "arrange": {"columns": [["E1", "E2", "C1"], ["E3", "K1", "K2", "K3", "K4"], ["K5", "K6", "K7", "T1"], ["E4"]]}}
         status, msg = self._publish(*self._reporter(cfg, rec, rid, src))
         self.assertEqual(status, "done", msg)
         for lang in ("en", "uk"):
             doc = json.loads((config.REPORTS / "pb6" / rid / lang / "review.json").read_text())
-            self.assertEqual([b["id"] for b in doc["blocks"]], ["E1", "E2", "C1", "E3", "T1", "K1", "E4"])
-            self.assertEqual([s["focus"] for s in doc["tours"][0]["steps"]], [["E1"], ["E2"], ["C1"], ["E3"], ["T1"]])
-            svg = self._svg(doc["blocks"][1]["html"])
+            self.assertEqual([b["id"] for b in doc["blocks"]], ["Z1", "E1", "E2", "C1", "Z2", "E3", "K1", "K2", "K3", "K4",
+                                                               "Z3", "K5", "K6", "K7", "Z4", "T1", "Z5", "E4"])
+            self.assertEqual([s["focus"] for s in doc["tours"][0]["steps"]], [["E1"], ["E2"], ["C1"], ["K2"], ["T1"]])
+            svg = self._svg(self._b(doc, "E2")["html"])
             texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in svg.iter("text")]  # a node's lines
             self.assertLessEqual({report._text(v, "", lang) for v in labels.values()} | {x, "<foreignObject>"},
                                  set(texts))
-            appendix = doc["blocks"][-1]["html"]
+            k2 = self._b(doc, "K2")  # the stage's text is literal; the names come from the stage jobs' runs
+            self.assertIn("sign &lt;b&gt;&#91;&#91;C1|x&#93;&#93;&lt;/b&gt;", k2["html"])
+            self.assertNotIn("[[", k2["html"])
+            self.assertEqual((doc["authors"][k2["author"]]["name"], k2["badge"]),
+                             ("reviewer.main · codex/gpt-6.2-sol", "major · agreed"))
+            appendix = self._b(doc, "E4")["html"]
             for raw in ("[[", 'data-ref="', x):
                 self.assertNotIn(raw, appendix)
             item = ET.fromstring(f"<root>{appendix}</root>").find("ul/li")
@@ -5922,9 +6102,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
             pos, auto = json.loads(r.stdout)  # the page's own layout, as the reader's browser runs it
-            column = src["arrange"]["columns"][0]
-            self.assertEqual((set(pos), {pos[b]["x"] for b in column}), (set(column), {0}))
-            self.assertEqual(sorted(column, key=lambda b: pos[b]["y"]), column)  # read top to bottom, in this order
+            cols = doc["arrange"]["columns"]
+            self.assertEqual(set(pos), {b for c in cols for b in c})
+            for c in cols:  # each column read top to bottom, in this order; the columns left to right
+                self.assertEqual((len({pos[b]["x"] for b in c}), sorted(c, key=lambda b: pos[b]["y"])), (1, c))
+            self.assertEqual(sorted(cols, key=lambda c: pos[c[0]]["x"]), cols)
             self.assertLess(auto["E4"]["y"], auto["C1"]["y"])  # without arrange: every explain block above the code
 
     # The page's frontend with its autoLayout exposed, run on the page's DATA with stand-in block sizes (a browser
