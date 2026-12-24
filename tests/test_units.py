@@ -3383,6 +3383,12 @@ class Reports(unittest.TestCase):
         with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 in its text"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["E1"])),
                        [f1, f2, f3])
+        (Path(cfg["repo"]) / "__init__.py").write_text("")
+        g("add", "__init__.py"); g("commit", "-qm", "empty file")
+        rec["head"] = g("rev-parse", "HEAD")
+        f3["text"] = "`__init__.py:1` was emptied by the fix"  # an empty file has no line to show: the same fallback
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+                   [f1, f2, f3])
 
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
         cfg, rec, g = self._inputs("in6")
