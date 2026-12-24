@@ -2168,7 +2168,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         old = server.change_size
         server.change_size = lambda w: (16, 500)
         try:  # a large change: four reviewer jobs, but only two models
-            self.assertIn("reviewed by 2 model(s); use review:triple", " ".join(server.pipeline_problems(P, "o")))
+            self.assertIn("reviewed by 2 model(s) of another family; use review:triple", " ".join(server.pipeline_problems(P, "o")))
             rv("r5", "opencode", "mai-code-2")
             self.assertEqual(server.pipeline_problems(P, "o"), [])
         finally:
@@ -2210,9 +2210,9 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         old = server.change_size
         server.change_size = lambda w: (16, 500)
         try:  # a large change: three reviewer jobs, two models (Opus twice, Sol)
-            self.assertIn("reviewed by 2 model(s); use review:triple", problems())
+            self.assertIn("reviewed by 2 model(s) of another family; use review:triple", problems())
             rv("r4", "opencode", "mai-code-2", self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50)))
-            self.assertIn("reviewed by 2 model(s); use review:triple", problems())  # routed as MAI, ran Sol
+            self.assertIn("reviewed by 2 model(s) of another family; use review:triple", problems())  # routed as MAI, ran Sol
             rv("r5", "opencode", "grok-4.7")  # names no model: counts as routed
             self.assertEqual(server.pipeline_problems(P, "o"), [])
         finally:
@@ -2262,6 +2262,128 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
         rv("c", "codex", "gpt-6.2-sol", [])
         self.assertEqual(server.pipeline_problems(P, "o"), [])
+
+    def _review_repo(self):
+        """A repo on branch feat/r and commit(path, lines) → new head (appends `lines` lines of code to path)."""
+        repo = self.d / "rrepo"
+        repo.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=str(self.d / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+                                      env=env).stdout.strip()
+        g("init", "-q", "-b", "main")
+        for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
+            g("config", k, v)
+
+        def commit(path, lines):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            with (repo / path).open("a") as f:
+                f.write("".join(f"v{i} = {i}\n" for i in range(lines)))
+            g("add", ".")
+            g("commit", "-qm", f"{path} +{lines}")
+            return g("rev-parse", "HEAD")
+        commit("lib/a.py", 1)
+        g("checkout", "-qb", "feat/r")
+        return repo, commit
+
+    def test_targeted_rereview_rule(self):
+        """AC2 / addendum C: after a fix, each reviewer whose blocker or major it fixed confirms it on the final head;
+        the others rerun only when the diff from the last head a foreign pair fully reviewed has more than 80 lines of
+        code or adds a path outside planned-paths.txt. Decided from runs (heads, scope) and git only."""
+        P = "rereview"
+        repo, commit = self._review_repo()
+        T = lambda m: f"2026-12-22T10:{m:02d}:00"
+        run = lambda turn, a, head, scope=None, status="done": {"turn": turn, "harness": "x", "started": T(a),
+                                                                "finished": T(a + 3), "status": status, "head": head,
+                                                                **({"scope": scope} if scope else {})}
+        led = config.JOBS / P / "o" / "outcomes.jsonl"
+        problems = lambda: server.pipeline_problems(P, "o")
+
+        def put(i, role, model, runs, st="done", results=None, **k):
+            d = config.JOBS / P / i
+            (d / "history").mkdir(parents=True, exist_ok=True)
+            last = runs[-1]
+            jobs.save_job(d, {"id": i, "project": P, "branch": "feat/r", "repo": str(repo), "parent": "o", "role": role,
+                              "harness": "x", "model": model, "turn": last["turn"], "started": last["started"],
+                              "finished": last["finished"], "runs": [dict(r, model=model) for r in runs], **k})
+            (d / "status").write_text(st)
+            for t, text in (results or {}).items():
+                (d / "history" / f"turn-{t}-result.md").write_text(text + "\nSTATUS: done\n")
+
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1, h2 = commit("lib/a.py", 40), commit("lib/a.py", 10)
+        writes = [run(1, 1, h1), run(2, 20, h2)]
+        put("w", "implementer", "gemini-4-neon-high", writes, results={2: "[F1] fixed in abc1234"})
+        r1 = [run(1, 6, h1)]
+        put("r1", "reviewer", "gpt-6.2-sol", r1, results={1: "- [F1] blocker `lib/a.py:3` — wrong"})
+        put("r2", "reviewer", "mai-code-2", [run(1, 6, h1)], results={1: "- [F1] minor — name"})
+        # unconfirmed: r1's blocker was fixed after its review; r2 has only a minor and is never asked
+        got = problems()
+        self.assertEqual(len(got), 2, got)
+        self.assertEqual(got[0], f"implementer w on feat/r has no successful review after its last turn (10 lines of "
+                                 f"code since the last fully reviewed head {h1[:7]})")
+        self.assertIn("reviewer r1 (gpt-6.2-sol) raised [F1] blocker and has no done turn after the last write; reply "
+                      "to it: verify the fix of F1 and the lines it touched (10 lines of code", got[1])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(2, 26, h2)])  # its verification turn on the final head
+        self.assertEqual(problems(), [])  # confirmed: r2 is not rerun
+        # cumulative fixes: 10 + 70 = 80 lines since h1 is still targeted; one more line is not
+        h3 = commit("lib/a.py", 70)
+        put("w", "implementer", "gemini-4-neon-high", writes := writes + [run(3, 30, h3)])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(3, 34, h3)])
+        self.assertEqual(problems(), [])
+        h4 = commit("lib/a.py", 1)
+        put("w", "implementer", "gemini-4-neon-high", writes := writes + [run(4, 40, h4)])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(4, 44, h4)])
+        self.assertEqual(problems(), [f"implementer w on feat/r needs a full re-review after the last write by at least "
+                                      f"2 models of another family than google (has 0): 81 lines of code since the last "
+                                      f"fully reviewed head {h1[:7]}; a targeted re-review (`agent reply`) allows 80 lines "
+                                      "of code and no added path outside planned-paths.txt"])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(5, 48, h4, "full")])
+        self.assertIn("(has 1)", " ".join(problems()))
+        put("r2", "reviewer", "mai-code-2", r2 := [run(1, 6, h1), run(2, 48, h4, "full")])
+        self.assertEqual(problems(), [])  # a fresh full pair at the same head
+        # a new path outside the plan forces a full pair even with one line; listed exactly, it does not
+        h5 = commit("tests/test_new.py", 1)
+        put("w", "implementer", "gemini-4-neon-high", writes := writes + [run(5, 52, h5)])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(6, 56, h5)])
+        self.assertIn(f"0 lines of code since the last fully reviewed head {h4[:7]}; added outside the plan: "
+                      "tests/test_new.py", " ".join(problems()))
+        (config.JOBS / P / "o" / "planned-paths.txt").write_text("tests/test_new\ntests/test_new.py\n")
+        self.assertEqual(problems(), [])
+        # a reviewer that ended blocked must be continued until it ends done
+        (config.JOBS / P / "r2" / "status").write_text("blocked")
+        self.assertEqual(problems(), ["implementer w on feat/r: reviewer r2 (mai-code-2) ended its last turn blocked; "
+                                      "continue it with `agent reply` until it ends done on the final head"])
+        (config.JOBS / P / "r2" / "status").write_text("done")
+        # (c): the final head is seen by a live reviewer of another family, not only by one of the writer's family
+        led.write_text(json.dumps({"ref": "r1#F1", "outcome": "rejected", "note": "x"}) + "\n")
+        put("r1", "reviewer", "gpt-6.2-sol", r1[:-1])
+        put("g", "reviewer", "gemini-4-hydrogen", [run(1, 56, h5)])
+        self.assertEqual(problems(), [f"implementer w on feat/r: no reviewer of another family than google has a done "
+                                      f"turn after the last write (0 lines of code since the last fully reviewed head "
+                                      f"{h4[:7]})"])
+        put("r1", "reviewer", "gpt-6.2-sol", r1)
+        self.assertEqual(problems(), [])
+        # duplicates confirm too, unless their target is rejected or deferred; deferred majors and minors never do
+        put("r2", "reviewer", "mai-code-2", r2, results={1: "- [F1] minor — name\n- [F2] major — same\n- [F3] major — x"})
+        led.write_text("".join(json.dumps(o) + "\n" for o in (
+            {"ref": "r1#F1", "outcome": "fixed"}, {"ref": "r2#F2", "outcome": "duplicate", "same_as": "r1#F1"},
+            {"ref": "r2#F3", "outcome": "deferred"})))
+        self.assertEqual(len(problems()), 1)
+        self.assertIn("reviewer r2 (mai-code-2) raised [F2] major and has no done turn", problems()[0])
+        led.write_text("".join(json.dumps(o) + "\n" for o in (
+            {"ref": "r1#F1", "outcome": "deferred"}, {"ref": "r2#F2", "outcome": "duplicate", "same_as": "r1#F1"},
+            {"ref": "r2#F3", "outcome": "deferred"})))
+        self.assertEqual(problems(), [])
+        # a large change needs three full reviews by models of another family over the branch (a fresh pair is
+        # enough after that); a third of the writer's family does not count
+        with patch.object(server, "change_size", lambda w: (16, 500)):
+            self.assertIn("is a large change (16 files, 500 lines) reviewed by 2 model(s) of another family; use "
+                          "review:triple (at least 3 of another family than google)", " ".join(problems()))
+            put("g", "reviewer", "gemini-4-hydrogen", [run(1, 56, h5)])
+            self.assertIn("is a large change", " ".join(problems()))
+            put("k", "reviewer", "kimi-k3.1-pro", [run(1, 9, h1)])
+            self.assertEqual(problems(), [])
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"
