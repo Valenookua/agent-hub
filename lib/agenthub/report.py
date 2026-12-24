@@ -292,7 +292,7 @@ def branch_findings(project, rec):
 
 
 def _check_blocks(blocks, known):
-    _need(isinstance(blocks, list) and 0 < len(blocks) <= 60, "blocks", "1 to 60 blocks")
+    _need(isinstance(blocks, list) and 0 < len(blocks) <= 120, "blocks", "1 to 120 blocks")
     for i, b in enumerate(blocks):
         at, refs = f"blocks[{i}]", b.get("refs", []) if isinstance(b, dict) else []
         kind = b.get("kind") if isinstance(b, dict) else None
@@ -331,7 +331,7 @@ def _code(blocks, repo, base, head):
         length = sum(z - a + 1 for a, z in rs)
         _need(length <= 200, f"{at}.lines", "at most 200 lines across the block's ranges")
         total += length
-        _need(len(code) < 30 and total <= 2000, "blocks", "at most 30 code blocks and 2000 code lines")
+        _need(len(code) < 60 and total <= 4000, at, "past the budget of 60 code blocks and 4000 code lines")
         added = added_lines(repo, base, head, p)
         code[b["id"]] = {"path": p, "segments": [{"start": a, "lines": [
             {"n": n, "text": lines[n - 1], "added": n in added} for n in range(a, z + 1)]} for a, z in rs]}
@@ -353,17 +353,21 @@ def _check_places(src):
                 isinstance(x, str) and TARGET.fullmatch(x) or isinstance(x, list) and len(x) == 3 and isinstance(x[0], str)
                 and ID.fullmatch(x[0]) and all(type(n) is int for n in x[1:]) and 0 < x[1] <= x[2] for x in fo),
                 f"tours[{i}].steps[{k}].focus", 'blocks or ranges: "E1", "C1:9-12"')
-    _need(isinstance(lay, dict) and len(lay) <= 60 and all(
+    _need(isinstance(lay, dict) and len(lay) <= 120 and all(
         ID.fullmatch(k) and isinstance(v, dict) and set(v) == {"x", "y"} and all(
             type(c) in (int, float) and abs(c) <= 100000 for c in v.values()) for k, v in lay.items()), "layout",
         'only positions such as {"C1": {"x": 0, "y": 0}}')
     _keys(arr, ("rows", "columns", "near"), "arrange")
-    _need(all(isinstance(arr.get(k, []), list) and len(arr.get(k, [])) <= 60 and all(
-        isinstance(r, list) and len(r) <= 60 and all(isinstance(x, str) and ID.fullmatch(x) for x in r)
+    _need(all(isinstance(arr.get(k, []), list) and len(arr.get(k, [])) <= 120 and all(
+        isinstance(r, list) and len(r) <= 120 and all(isinstance(x, str) and ID.fullmatch(x) for x in r)
         for r in arr.get(k, [])) for k in ("rows", "columns")), "arrange", "rows and columns are lists of block ids")
     near = arr.get("near", {})
     _need(isinstance(near, dict) and all(ID.fullmatch(k) and isinstance(v, str) and TARGET.fullmatch(v)
                                          for k, v in near.items()), "arrange.near", "block id → target")
+    columns = {x for c in arr.get("columns", []) for x in c}  # the renderer refuses any other target, after a run
+    for k, v in near.items():
+        t = TARGET.fullmatch(v)[1]
+        _need(t in columns, f"arrange.near.{k}", f"{t} is not in arrange.columns; near puts a block beside a column")
 
 
 def _block(b, i, lang, code, f, akeys, project, head):

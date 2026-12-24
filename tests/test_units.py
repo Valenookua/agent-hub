@@ -3182,7 +3182,7 @@ class Reports(unittest.TestCase):
         docs = self._docs(cfg, rec, self._src(
             {"id": "T1", "kind": "text", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
             tours=[{"id": "walk", "steps": [{"caption": {"en": "Here.", "uk": "Тут."}, "focus": ["C1:2", ["C1", 1, 2]]}]}],
-            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"rows": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
+            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"columns": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
         en, uk = docs["en"], docs["uk"]
         self.assertEqual((en["format"], en["id"], en["title"], uk["title"]),
                          ("canvas-review/1", f"report-{rec['head'][:12]}", "Sum fix", "Виправлення суми"))
@@ -3218,7 +3218,13 @@ class Reports(unittest.TestCase):
                  ({"blocks": [e1(text={"en": "a", "uk": "\ud800"})]}, "blocks[0].text.uk: must be valid Unicode"),
                  ({"blocks": [e1(text={"en": "a"})]}, "blocks[0].text"), ({"blocks": [e1(title=["x"])]}, ".title"),
                  ({"blocks": [e1(text={"en": "a", "uk": "x" * 8001})]}, "blocks[0].text.uk"),
-                 ({"blocks": [e1(id=f"E{i}") for i in range(61)]}, "blocks: 1 to 60"), ({"blocks": []}, "blocks"),
+                 ({"blocks": [e1(id=f"E{i}") for i in range(121)]}, "blocks: 1 to 120"), ({"blocks": []}, "blocks"),
+                 ({"layout": {f"E{i}": {"x": 0, "y": 0} for i in range(121)}}, "layout"),
+                 ({"arrange": {"columns": [["E1"]] * 121}}, "arrange: rows and columns"),
+                 ({"arrange": {"rows": [["E1"] * 121]}}, "arrange: rows and columns"),
+                 ({"arrange": {"rows": [["E1"]], "near": {"C1": "E1:2"}}},
+                  "arrange.near.C1: E1 is not in arrange.columns"),  # the server says so before any renderer run
+                 ({"arrange": {"columns": [["E1"]], "near": {"C1": "E9"}}}, "arrange.near.C1: E9 is not in"),
                  ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a"}, "focus": ["E1"]}]}]},
                   "tours[0].steps[0].caption"),
                  ({"tours": [{"id": "t", "steps": [{"caption": "a", "focus": ["E1"]}]}]}, "tours[0].steps[0].caption"),
@@ -3231,6 +3237,9 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, src)
                 self.assertIn(field, str(cm.exception))
+        ids = [f"E{i}" for i in range(120)]  # at the limits: 120 blocks, positions, columns and ids per column
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [e1(id=i) for i in ids], "layout": {
+            i: {"x": 0, "y": 0} for i in ids}, "arrange": {"columns": [ids] + [[i] for i in ids[1:]]}})["en"]["blocks"]), 120)
 
     def test_code_excerpts_come_only_from_regular_text_files_at_the_recorded_head(self):
         cfg, rec, g = self._inputs("in3")
@@ -3257,9 +3266,14 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, {"blocks": [block]})
                 self.assertIn(field, str(cm.exception))
+        self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 21)]})  # 20 × 200 = 4000 lines
         with self.assertRaises(report.Refused) as cm:
-            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 12)]})
-        self.assertIn("2000 code lines", str(cm.exception))
+            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 22)]})
+        self.assertIn("blocks[20]: past the budget of 60 code blocks and 4000 code lines", str(cm.exception))
+        self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 61)]})  # 60 code blocks
+        with self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 62)]})
+        self.assertIn("blocks[60]: past the budget", str(cm.exception))
         self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs)]})["en"]["blocks"][0]["segments"]), 8)
         self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
         g("checkout", "-q", "--orphan", "other"); g("commit", "-qm", "unrelated")
@@ -3531,13 +3545,14 @@ class Reports(unittest.TestCase):
                  ("not a reporter", "no provenance record"), ("bad head", "no provenance record"),
                  ("bad input", "canvas-report refused: blocks[0].kind"), ("two blocks", "exactly one"),
                  ("no block", "exactly one"), ("not json", "canvas-report refused"), ("no node", "node is not"),
-                 ("bad revs", "not an ancestor")]
+                 ("bad revs", "not an ancestor"), ("bad near", "canvas-report refused: arrange.near.C1: E1 is not in")]
         for i, (case, want) in enumerate(cases):
             with self.subTest(case=case):
-                rid = f"20261224-00000{i}-reporter-00e{i}"
+                rid = f"20261224-0000{i:02}-reporter-00e{i:x}"
                 block = {"bad input": {"blocks": [{"id": "E1", "kind": "html"}]}, "two blocks": "```json canvas-report\n"
                          "{}\n```\n```json canvas-report\n{}\n```", "no block": "no report",
-                         "not json": "```json canvas-report\n{nope\n```"}.get(case, self._src())
+                         "not json": "```json canvas-report\n{nope\n```",
+                         "bad near": self._src(arrange={"rows": [["E1"]], "near": {"C1": "E1"}})}.get(case, self._src())
                 r = {**rec, "head": "nope"} if case == "bad head" else \
                     {**rec, "base": rec["head"], "head": rec["base"]} if case == "bad revs" else rec
                 d, job = self._reporter(cfg, r, rid, block)
