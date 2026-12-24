@@ -3398,6 +3398,7 @@ class Reports(unittest.TestCase):
         before = {p: p.read_bytes() for p in first.rglob("*") if p.is_file()}
         for i, (flag, want, calls) in enumerate([("check-fail", "renderer check (en) failed", 2),
                                                  ("probe-bad", "sandbox probe (no build without", 1),
+                                                 ("old-node", "node lacks the stable --permission flag", 1),
                                                  ("leak", "a built page contains a local path", 5),
                                                  ("flood", "[killed: timeout, output over 64 KiB", 2)]):
             with self.subTest(flag=flag):
@@ -3512,6 +3513,76 @@ class Reports(unittest.TestCase):
         self.assertEqual(b.result, ("cancelled", "build cancelled"))
         self.assertFalse((config.REPORTS / "pb4" / "20261224-000000-reporter-00a4").exists())
         self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
+
+    # ------------------------------------------------------------ the Canvas route and /api guard
+
+    @staticmethod
+    def _get(path, *headers):
+        """(status, [(header, value)] as sent, body) of one GET through the UI handler on port 8765."""
+        raw = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n" + "".join(h + "\r\n" for h in headers)
+               + "Connection: close\r\n\r\n").encode()
+        out = io.BytesIO()
+
+        class Sock:
+            def makefile(self, mode, *a, **kw):
+                return io.BytesIO(raw) if "r" in mode else out
+
+            def sendall(self, data):
+                out.write(data)
+
+        web.make_ui_handler(8765)(Sock(), ("127.0.0.1", 0), None)
+        head, _, body = out.getvalue().partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").splitlines()
+        return int(lines[0].split()[1]), [tuple(x.strip() for x in l.split(":", 1)) for l in lines[1:]], body
+
+    def test_the_canvas_route_serves_only_published_pages_with_the_sandbox_headers(self):
+        self._renderer()
+        self._doubles()
+        cfg, rec, _ = self._inputs("cv1")
+        rid = "20261224-000000-reporter-00c1"
+        self.assertEqual(self._publish(*self._reporter(cfg, rec, rid, self._src()))[0], "done")
+        pub = config.REPORTS / "cv1" / rid
+        csp = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
+               "font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; worker-src 'none'; "
+               "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts")
+        for lang in ("en", "uk"):
+            code, headers, body = self._get(f"/canvas/cv1/{rid}/{lang}/index.html", "Origin: https://elsewhere.example")
+            self.assertEqual((code, body), (200, (pub / lang / "index.html").read_bytes()))
+            want = {"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(body)),
+                    "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
+            self.assertEqual([(k, v) for k, v in headers if k in want], list(want.items()))  # each exactly once
+        other = config.REPORTS / "cv1" / "20261224-000001-reporter-00c2"
+        other.symlink_to(pub)  # a symlinked version with a matching record
+        (config.REPORTS / "cv1" / "requests" / f"{other.name}.json").write_text(json.dumps(rec))
+        forged = config.JOBS / "cv1" / "20261224-000002-reporter-00c3"
+        shutil.copytree(pub, forged)
+        for path in [f"/canvas/cv1/{rid}/de/index.html", f"/canvas/cv1/{rid}/en/model.json",
+                     f"/canvas/cv1/{rid}/en/index.html/x", f"/canvas/cv1/{rid}/meta.json", f"/canvas/CV1/{rid}/en/index.html",
+                     "/canvas/cv1/%2e%2e/en/index.html", f"/canvas/cv1/../{rid}/en/index.html", "/canvas/../etc/passwd",
+                     f"/canvas/cv1/{other.name}/en/index.html", f"/canvas/cv1/{forged.name}/en/index.html",
+                     f"/canvas/cv1/{forged.name}/../{rid}/en/index.html", "/canvas/cv1/requests/x/index.html"]:
+            with self.subTest(path=path):
+                self.assertEqual(self._get(path)[0], 404)
+        reports = lambda q, *h: (lambda r: (r[0], json.loads(r[2]) if r[0] == 200 else None))(self._get(f"/api/reports?{q}", *h))
+        self.assertEqual(reports("project=cv1&branch=feat/sum"), (200, {"renderer": True, "versions": [
+            {"id": rid, "branch": "feat/sum", "head": rec["head"], "built": json.loads((pub / "meta.json").read_text())["built"]}]}))
+        for q in ("project=cv1&branch=main", "project=../cv1&branch=feat/sum", "project=cv1&branch=-x", "project=cv1"):
+            self.assertEqual(reports(q), (200, {"renderer": True, "versions": []}))
+        (config.REPORTS / "cv1" / "requests" / f"{rid}.json").unlink()  # the record decides: no record, no version
+        self.assertEqual(self._get(f"/canvas/cv1/{rid}/en/index.html")[0], 404)
+        self.assertEqual(reports("project=cv1&branch=feat/sum")[1]["versions"], [])
+        # every /api/ path refuses another origin or cross-site fetch metadata; no such headers (local clients) is fine
+        for headers, code in [((), 200), (("Origin: http://127.0.0.1:8765", "Sec-Fetch-Site: same-origin"), 200),
+                              (("Origin: http://localhost:8765",), 200), (("Sec-Fetch-Site: none",), 200),
+                              (("Origin: http://evil.example",), 403), (("Origin: null",), 403),
+                              (("Origin: http://127.0.0.1:9999",), 403), (("Sec-Fetch-Site: cross-site",), 403),
+                              (("Sec-Fetch-Site: same-site",), 403)]:
+            with self.subTest(headers=headers):
+                self.assertEqual(reports("project=cv1&branch=feat/sum", *headers)[0], code)
+        for path in ("/api/jobs", "/api/stream?project=cv1&id=x"):
+            self.assertEqual(self._get(path, "Origin: http://evil.example")[0], 403, path)
+        self.assertEqual(self._get("/", "Origin: http://evil.example", "Sec-Fetch-Site: cross-site")[0], 200)
 
     # ------------------------------------------------------------ the real node and renderer
 

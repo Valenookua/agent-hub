@@ -154,6 +154,9 @@ state = Path({STATE!r})
 with open(state / "calls.jsonl", "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")
 flag = lambda n: (state / n).exists()
+if flag("old-node"):  # a node without the stable --permission flag
+    print(sys.argv[0] + ": bad option: --permission")
+    sys.exit(9)
 a = sys.argv[5:]
 if a[0] == "-e":
     print("network allowed" if flag("probe-bad") else "probe-ok")

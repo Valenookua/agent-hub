@@ -558,8 +558,10 @@ def _build(st, docs, renderer, project, rid, rec, cfg, build):
             return "cancelled", "build cancelled"
         if code or args[0] == "-e" and out.strip() != "probe-ok":
             _diagnose(project, rid, log)
-            if args[0] == "-e":
-                what += " (no build without sandbox-exec's network denial and Node's --permission, Node ≥ 22.13)"
+            if args[0] == "-e":  # no older-Node fallback (--experimental-permission): refused
+                what = "node lacks the stable --permission flag (Node ≥ 22.13 or ≥ 23.5); the sandbox probe" \
+                    if "bad option: --permission" in out else \
+                    "sandbox probe (no build without sandbox-exec's network denial and Node's --permission)"
             return "blocked", f"{what} failed; nothing published:\n{log[-1][-1500:]}"
     try:
         files.update({f"{lang}/index.html": _read_regular(sd[lang] / "out" / lang / "index.html", 20 << 20, st)
@@ -580,6 +582,37 @@ def _build(st, docs, renderer, project, rid, rec, cfg, build):
         return "done", f"already published: {report_url(project, rid)}"
     pub.rename(REPORTS / project / rid)
     return "done", f"published the Canvas report of {rec['branch']}: {report_url(project, rid)} (also in its Canvas tab)"
+
+
+def _version(project, rid):
+    """A published version {id, branch, head, built}, or None: a matching record, real folders, a regular meta.json."""
+    rec = report_record(project, rid)
+    if not rec or not (REPORTS / project / rid).is_dir() or not _real(REPORTS / project / rid):
+        return None
+    try:
+        meta = json.loads(_read_regular(REPORTS / project / rid / "meta.json", 1 << 16, HOME))
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(meta, dict) and (meta.get("branch"), meta.get("head")) == (rec["branch"], rec["head"])
+    return {"id": rid, "branch": rec["branch"], "head": rec["head"], "built": meta.get("built")} if ok else None
+
+
+def report_versions(project, branch):
+    """/api/reports: whether the renderer is installed, and the branch's published versions, newest first."""
+    d = REPORTS / project if isinstance(project, str) and PROJ.fullmatch(project) and valid_branch(branch) else None
+    vs = [v for x in sorted(d.iterdir(), reverse=True) if RID.fullmatch(x.name) and (v := _version(project, x.name))
+          and v["branch"] == branch] if d and d.is_dir() else []
+    return {"renderer": verified_renderer()[1] is None, "versions": vs}
+
+
+def report_page(project, rid, lang):
+    """A published page's bytes for /canvas/<project>/<id>/<lang>/index.html, or None."""
+    if lang not in LANGS or not _version(project, rid):
+        return None
+    try:
+        return _read_regular(REPORTS / project / rid / lang / "index.html", 20 << 20, HOME)
+    except OSError:
+        return None
 
 
 class ReportBuild(threading.Thread):
