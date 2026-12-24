@@ -3394,6 +3394,8 @@ class Reports(unittest.TestCase):
             with self.subTest(word=word, url=url, more=more):  # the raw URL counts, never a rewritten one
                 self.assertFalse(names(word, url, *more))
         self.assertTrue(names("acme-corp", ok))
+        with patch.object(report, "_git", return_value=f"{ok}\r\n".encode()):
+            self.assertTrue(any(p.search("acme-corp") for p in report.private_names(cfg)))
         self.addCleanup((config.PROJECTS / "acme-corp.json").unlink, missing_ok=True)
         self._project("acme-corp", self.d / "acme")  # a registered project of that name: refused all the same
         self.assertFalse(names("acme-corp", ok))

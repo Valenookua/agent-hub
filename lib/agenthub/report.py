@@ -216,8 +216,9 @@ def _own_work(cfg, pol):
     if "work" not in project_tags(cfg, pol):
         return set(), []
     out = _git(cfg["repo"], ["config", "--local", "--get-all", "remote.origin.url"], 4096)
-    urls = out.decode("utf-8", "replace").splitlines() if out is not None else []
-    m = len(urls) == 1 and GH_ORIGIN.fullmatch(urls[0])
+    # Remove only Git's terminator. Multiple values leave a newline and cannot match a URL.
+    url = out.decode("utf-8", "replace").removesuffix("\n") if out is not None else ""
+    m = GH_ORIGIN.fullmatch(url)
     return {m[1].lower()} & {o.lower() for o in pol["orgs"]} if m else set(), [
         p for p in pol["paths"] if inside(cfg["repo"], p)]
 
