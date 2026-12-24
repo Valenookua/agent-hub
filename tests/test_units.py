@@ -3191,15 +3191,18 @@ class Reports(unittest.TestCase):
         e1 = lambda **kw: {"id": "E1", "kind": "explain", "text": {"en": "a", "uk": "б"}, **kw}
         cases = [({"layout": "layout.json"}, "layout"), ({"layout": {"en": {}, "uk": {}}}, "layout"),
                  ({"layout": {"C1": {"x": "1", "y": 0}}}, "layout"), ({"layout": {"C1": {"x": 1e9, "y": 0}}}, "layout"),
-                 ({"authors": {"x": {"color": "red"}}}, "top level: field 'authors'"), ({"sources": {}}, "top level"),
+                 ({"authors": {"x": {"color": "red"}}}, "top level: unexpected field"), ({"sources": {}}, "top level"),
                  ({"blocks": [e1(refs=[["E1", "<b>label</b>"]])]}, "blocks[0].refs"),
-                 ({"blocks": [e1(refs=["E1:0"])]}, "blocks[0].refs"), ({"blocks": [e1(html="<p>x</p>")]}, "'html'"),
-                 ({"blocks": [{"id": "T1", "kind": "text", "file": "x.md"}]}, "'file'"),
+                 ({"blocks": [e1(refs=["E1:0"])]}, "blocks[0].refs"), ({"blocks": [e1(html="<p>x</p>")]}, "unexpected field"),
+                 ({"blocks": [{"id": "T1", "kind": "text", "file": "x.md"}]}, "blocks[0]: unexpected field"),
                  ({"blocks": [{"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 1]], "content": "x"}]},
-                  "'content'"),
+                  "blocks[0]: unexpected field"),
                  ({"blocks": [e1(id="P1")]}, "blocks[0].id"), ({"blocks": [e1(), e1()]}, "used twice"),
+                 ({"blocks": [e1(id="E١")]}, "blocks[0].id"), ({"blocks": [e1(refs=["E1:1٢"])]}, "blocks[0].refs"),
                  ({"blocks": [e1(width=50)]}, "blocks[0].width"), ({"blocks": [{**e1(), "kind": "html"}]}, ".kind"),
+                 ({"blocks": [{**e1(), "kind": []}]}, "blocks[0].kind"),
                  ({"blocks": [e1(text="english only")]}, "blocks[0].text: must be"),
+                 ({"blocks": [e1(text={"en": "a", "uk": "\ud800"})]}, "blocks[0].text.uk: must be valid Unicode"),
                  ({"blocks": [e1(text={"en": "a"})]}, "blocks[0].text"), ({"blocks": [e1(title=["x"])]}, ".title"),
                  ({"blocks": [e1(text={"en": "a", "uk": "x" * 8001})]}, "blocks[0].text.uk"),
                  ({"blocks": [e1(id=f"E{i}") for i in range(61)]}, "blocks: 1 to 60"), ({"blocks": []}, "blocks"),
@@ -3227,12 +3230,13 @@ class Reports(unittest.TestCase):
         g("commit", "-qm", "more")
         rec["head"] = g("rev-parse", "HEAD")
         code = lambda path, lines, i=1: {"id": f"C{i}", "kind": "code", "path": path, "lines": lines}
-        runs = [[a, a + 149] for a in range(1, 1201, 150)]
+        runs = [[a, a + 24] for a in range(1, 201, 25)]
         cases = [(code("../calc.py", [[1, 1]]), "blocks[0].path"), (code("/etc/passwd", [[1, 1]]), "blocks[0].path"),
                  (code("missing.py", [[1, 1]]), "regular UTF-8"), (code("link", [[1, 1]]), "regular UTF-8"),
                  (code("mod", [[1, 1]]), "regular UTF-8"), (code("bin.dat", [[1, 1]]), "regular UTF-8"),
                  (code("latin.txt", [[1, 1]]), "regular UTF-8"), (code("calc.py", [[1, 3]]), "past the end"),
                  (code("big.py", [[1, 201]]), "blocks[0].lines"), (code("big.py", [[5, 6], [1, 2]]), "blocks[0].lines"),
+                 (code("big.py", [[1, 150], [151, 201]]), "at most 200 lines across"),
                  (code("big.py", [[i, i] for i in range(1, 10)]), "blocks[0].lines"),
                  (code("big.py", [[0, 1]]), "blocks[0].lines")]
         for block, field in cases:
@@ -3241,7 +3245,7 @@ class Reports(unittest.TestCase):
                     self._docs(cfg, rec, {"blocks": [block]})
                 self.assertIn(field, str(cm.exception))
         with self.assertRaises(report.Refused) as cm:
-            self._docs(cfg, rec, {"blocks": [code("big.py", runs), code("big.py", runs, 2)]})
+            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 12)]})
         self.assertIn("2000 code lines", str(cm.exception))
         self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs)]})["en"]["blocks"][0]["segments"]), 8)
         self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
@@ -3279,15 +3283,19 @@ class Reports(unittest.TestCase):
         self._project("secretproj", self.d)
         try:
             config.LOCAL_FILE.write_text(json.dumps({"work": {"github_orgs": ["acme-corp"],
-                                                              "paths": [str(self.d / "clientwork")]}}))
+                                                              "paths": [str(self.d / "clientwork"), str(self.d / "R&D")]}}))
             for word, field in [("SecretProj", "en.blocks[0].html"), ("acme-corp", "en.blocks[0].html"),
-                                ("clientwork", "en.blocks[0].html"), (str(self.d / "clientwork"), "en.blocks[0].html")]:
+                                ("clientwork", "en.blocks[0].html"), (str(self.d / "clientwork"), "en.blocks[0].html"),
+                                ("R&D", "en.blocks[0].html")]:
                 with self.subTest(word=word):
                     src["blocks"][0]["text"]["en"] = f"about {word} today"
                     with self.assertRaises(report.Refused) as cm:
                         self._docs(cfg, rec, src, [f])
                     self.assertIn(field, str(cm.exception))
                     self.assertNotIn(word.lower(), str(cm.exception).lower())
+            with self.assertRaises(report.Refused) as cm:
+                self._docs(cfg, rec, {**src, "SecretProj": "hidden"}, [f])
+            self.assertNotIn("SecretProj", str(cm.exception))
             src["blocks"][0]["text"]["en"] = "secretprojects and acme-corporate are other words"
             self.assertIn("secretprojects", self._docs(cfg, rec, src, [f])["en"]["blocks"][0]["html"])
         finally:

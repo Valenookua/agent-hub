@@ -32,8 +32,8 @@ from .web import _git_capped, _is_partial_clone
 
 RENDERER, LANGS = "canvas-build.mjs", ("en", "uk")
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-ID = re.compile(r"[A-OQ-Z]\d{1,4}")  # renderer block ids; P is the reader's pins
-TARGET = re.compile(r"([A-OQ-Z]\d{1,4})(?::[1-9]\d{0,6}(?:-[1-9]\d{0,6})?)?")
+ID = re.compile(r"[A-OQ-Z]\d{1,4}", re.ASCII)  # renderer block ids; P is the reader's pins
+TARGET = re.compile(r"([A-OQ-Z]\d{1,4})(?::[1-9]\d{0,6}(?:-[1-9]\d{0,6})?)?", re.ASCII)
 LOC = re.compile(r"`([A-Za-z0-9_.+@/-]+):\d+")  # a finding's `path:line`
 OUTCOMES = ("fixed", "accepted", "rejected", "deferred", "duplicate")
 # The reporter's fields per block kind, from the renderer audit (step 0): file-backed fields (file, sources, string
@@ -223,8 +223,7 @@ def _need(ok, at, what):
 
 def _keys(v, allowed, at):
     _need(isinstance(v, dict), at, "must be an object")
-    extra = sorted(set(v) - set(allowed))
-    _need(not extra, at, f"field {extra[0][:40]!r} is not allowed (allowed: {', '.join(sorted(allowed))})" if extra else "")
+    _need(not set(v).difference(allowed), at, f"unexpected field (allowed: {', '.join(sorted(allowed))})")
 
 
 def _text(v, at, lang, both=False, limit=2000):
@@ -234,6 +233,7 @@ def _text(v, at, lang, both=False, limit=2000):
     else:
         _need(not both, at, 'must be {"en": …, "uk": …}')
     _need(isinstance(v, str) and v.strip() and len(v) <= limit, at, f"must be a text of 1 to {limit} characters")
+    _need(not re.search(r"[\ud800-\udfff]", v), at, "must be valid Unicode text")
     return v
 
 
@@ -249,7 +249,8 @@ def _clean(v, at, forms, private, is_html=False):
     project, organisation or folder — the message names the field only."""
     if isinstance(v, str):
         v = scrub(v, [(html.escape(p), html.escape(r)) for p, r in forms] if is_html else forms)
-        _need(not any(p.search(v) for p in private), at, "names another project, a work organisation or a work folder")
+        plain = html.unescape(v) if is_html else v
+        _need(not any(p.search(plain) for p in private), at, "names another project, a work organisation or a work folder")
         return v
     if isinstance(v, list):
         return [_clean(x, f"{at}[{i}]", forms, private) for i, x in enumerate(v)]
@@ -293,8 +294,9 @@ def _check_blocks(blocks, known):
     _need(isinstance(blocks, list) and 0 < len(blocks) <= 60, "blocks", "1 to 60 blocks")
     for i, b in enumerate(blocks):
         at, refs = f"blocks[{i}]", b.get("refs", []) if isinstance(b, dict) else []
-        _need(isinstance(b, dict) and b.get("kind") in FIELDS, f"{at}.kind", "explain, comment, code or text")
-        _keys(b, FIELDS[b["kind"]], at)
+        kind = b.get("kind") if isinstance(b, dict) else None
+        _need(isinstance(kind, str) and kind in FIELDS, f"{at}.kind", "explain, comment, code or text")
+        _keys(b, FIELDS[kind], at)
         _need(isinstance(b.get("id"), str) and ID.fullmatch(b["id"]), f"{at}.id", "a capital letter (not P) and a number")
         _need(b.get("width", "wide") == "wide" or type(b["width"]) is int and 200 <= b["width"] <= 2400, f"{at}.width",
               '"wide" or 200 to 2400')
@@ -325,11 +327,13 @@ def _code(blocks, repo, base, head):
             for r in rs) and all(x[1] < y[0] for x, y in zip(rs, rs[1:], strict=False)), f"{at}.lines",
             "1 to 8 ranges [from, to], top to bottom, at most 200 lines each")
         _need(rs[-1][1] <= len(lines), f"{at}.lines", f"past the end of the file ({len(lines)} lines at {head[:12]})")
-        total += sum(z - a + 1 for a, z in rs)
+        length = sum(z - a + 1 for a, z in rs)
+        _need(length <= 200, f"{at}.lines", "at most 200 lines across the block's ranges")
+        total += length
+        _need(len(code) < 30 and total <= 2000, "blocks", "at most 30 code blocks and 2000 code lines")
         added = added_lines(repo, base, head, p)
         code[b["id"]] = {"path": p, "segments": [{"start": a, "lines": [
             {"n": n, "text": lines[n - 1], "added": n in added} for n in range(a, z + 1)]} for a, z in rs]}
-    _need(len(code) <= 30 and total <= 2000, "blocks", "at most 30 code blocks and 2000 code lines")
     return code
 
 
