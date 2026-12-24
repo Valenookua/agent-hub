@@ -24,6 +24,7 @@ Commands:
 Only the Python standard library is used.
 """
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import json
@@ -31,6 +32,7 @@ import os
 import plistlib
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -42,6 +44,7 @@ from .jobs import *  # noqa: F401,F403
 from .live import *  # noqa: F401,F403
 from .projects import *  # noqa: F401,F403
 from .prompts import *  # noqa: F401,F403
+from .report import _real
 from .routing import *  # noqa: F401,F403
 from .server import *  # noqa: F401,F403
 from .stats import *  # noqa: F401,F403
@@ -284,16 +287,24 @@ def cmd_wait(a):
         sys.exit(2)
 
 
+@contextlib.contextmanager
 def request_lock(p):
     """The project's report request lock (`with request_lock(p):`), held from a head check to the job's `queued` by
     every `agent report` and reporter reply; no lock, no request."""
-    try:
-        (REPORTS / p / "requests").mkdir(parents=True, exist_ok=True)
-        lock = open(REPORTS / p / "requests" / ".lock", "a")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    except OSError as e:
-        sys.exit(f"refused: the request lock failed ({e})")
-    return lock
+    reqs = REPORTS / p / "requests"
+    with contextlib.ExitStack() as cleanup:
+        try:
+            if not PROJ.fullmatch(p) or not _real(reqs):
+                raise OSError("invalid project or requests folder reached through a symlink")
+            reqs.mkdir(parents=True, exist_ok=True)
+            lock = os.open(reqs / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            cleanup.callback(os.close, lock)
+            if not stat.S_ISREG(os.fstat(lock).st_mode):
+                raise OSError("the request lock is not a regular file")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as e:
+            sys.exit(f"refused: the request lock failed ({e})")
+        yield
 
 
 def head_owner(p, branch, head, skip=None):

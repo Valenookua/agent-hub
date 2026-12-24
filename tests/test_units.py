@@ -3670,6 +3670,20 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             again()
         self.assertIn("the request lock failed", str(cm.exception))
         self.assertEqual(len(list(reqs.glob("*.json"))), 4)
+        (reqs / ".lock").rmdir()
+        outside = self.d / "outside-requests"
+        outside.mkdir()
+        saved = reqs.rename(reqs.with_name("saved-requests"))
+        reqs.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(SystemExit, "reached through a symlink"):
+            again()
+        self.assertEqual(list(outside.iterdir()), [])
+        reqs.unlink()
+        saved.rename(reqs)
+        (reqs / ".lock").symlink_to(outside / "lock")
+        with self.assertRaisesRegex(SystemExit, "request lock failed"):
+            again()
+        self.assertEqual(list(outside.iterdir()), [])
 
     def test_a_cancel_kills_the_build_and_publishes_nothing(self):
         self._renderer()
