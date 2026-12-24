@@ -4378,6 +4378,21 @@ class Reports(unittest.TestCase):
                         self._docs(cfg, rec, self._src(e2(wide, width=width)))
         self.assertEqual(self._docs(cfg, rec, self._src(e2(self._spec(2))))["en"]["blocks"][2]["width"], 560)
 
+    def test_the_skill_examples_pass_the_server_checks(self):
+        cfg, rec, g = self._inputs("sk1")
+        (Path(cfg["repo"]) / "docs").mkdir()
+        (Path(cfg["repo"]) / "docs" / "calc.md").write_text("Sum.\n")
+        g("add", "."); g("commit", "-qm", "docs")
+        rec["head"] = g("rev-parse", "HEAD")
+        text = (Path(__file__).resolve().parents[1] / "config" / "skills" / "canvas-report.md").read_text()
+        diagram = json.loads(re.search(r"## Diagrams.*?```json\n(.*?)\n```", text, re.S)[1])
+        for lang in ("en", "uk"):
+            self._svg(report._diagram(diagram, "d", lang)[0])
+        src = json.loads(re.search(r"## Example\n```json canvas-report\n(.*?)\n```", text, re.S)[1])
+        docs = self._docs(cfg, rec, src, [{**self._finding(outcome="fixed"), "job": "20261224-101500-reviewer-ab12"}])
+        self.assertEqual([b["id"] for b in docs["uk"]["blocks"]], ["E1", "E2", "C1", "E3", "T1", "K1", "E4"])
+        self.assertEqual(docs["en"]["tours"][0]["id"], "review")
+
     def test_a_diagram_keeps_its_text_size_and_no_edge_or_label_crosses_a_node(self):
         """LR and TB, a chain, branching, a cycle, an edge skipping ranks, groups and long Ukrainian labels: text stays
         13 and 11 px (the viewBox is the size), boxes hold their lines, everything lies inside the drawing, and no edge
