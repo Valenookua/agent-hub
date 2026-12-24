@@ -3618,6 +3618,84 @@ class Reports(unittest.TestCase):
             cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
         self.assertEqual(out.getvalue().strip(), rid)
 
+    def test_task_paths_stay_in_the_projects_tasks_folder(self):
+        tasks, other = config.LOGS / "tp1" / "tasks", config.LOGS / "tp2" / "tasks"
+        for t in (tasks, other):  # a folder and links named *.md would trouble the other suites' task lists
+            self.addCleanup(shutil.rmtree, t.parent, ignore_errors=True)
+        for t in (tasks, other, self.d / "logs" / "tp1" / "tasks", tasks / "sub.md"):
+            t.mkdir(parents=True)
+        for f in (tasks / "a.md", other / "b.md", self.d / "logs" / "tp1" / "tasks" / "a.md", tasks / "real.txt"):
+            f.write_text("# t\n")
+        (tasks / "link.md").symlink_to(tasks / "a.md")
+        (tasks / "out.md").symlink_to(other / "b.md")
+        canon = str(tasks / "a.md")
+        with patch.dict(os.environ, {"HOME": str(config.HOME.parent)}):
+            for p, want in [("tasks/a.md", canon), (canon, canon), (os.path.realpath(canon), canon),
+                            ("~/hub/logs/tp1/tasks/a.md", canon), ("tasks/missing.md", None),
+                            (str(other / "b.md"), None), ("tasks/b.md", None),  # another project's task
+                            (str(self.d / "logs" / "tp1" / "tasks" / "a.md"), None),  # the same suffix elsewhere
+                            (f"{tasks}/../tasks/a.md", None), ("tasks/../tasks/a.md", None), ("tasks/x/a.md", None),
+                            ("tasks/link.md", None), (str(tasks / "out.md"), None), ("tasks/sub.md", None),
+                            ("tasks/real.txt", None), ("a.md", None), ("logs/tp1/tasks/a.md", None), (None, None)]:
+                with self.subTest(p=p):
+                    self.assertEqual(jobs.project_task_file("tp1", p), want)
+        self.assertEqual(jobs.task_refs("Brief: `tasks/a.md`. Also (/x/tasks/b.md), '~/t/c.md', \"tasks/d.md\"! "
+                                        "[tasks/e.md]; tasks/f.md/notes.txt tasks/g.mdx mytasks/h.md see tasks/i.md:"),
+                         ["tasks/a.md", "/x/tasks/b.md", "~/t/c.md", "tasks/d.md", "tasks/e.md", "tasks/i.md"])
+        self.assertEqual(jobs.task_refs(None), [])
+
+    def test_saves_keep_the_inputs_on_disk(self):
+        d = self.d / "job"
+        d.mkdir()
+        jobs.save_job(d, {"id": "j", "inputs": ["/a.md"], "turn": 1})  # a new job: written as given
+        stale = jobs.load_job(d)
+        (d / "job.json").write_text(json.dumps({**stale, "inputs": ["/a.md", "/edited.md"]}))  # a hand edit
+        for turn in (2, 3):  # the server's in-memory copy is stale, save after save
+            stale["turn"] = turn
+            jobs.save_job(d, stale)
+            self.assertEqual(jobs.load_job(d), {"id": "j", "inputs": ["/a.md", "/edited.md"], "turn": turn})
+        (d / "job.json").write_text(json.dumps({**stale, "inputs": "not a list"}))
+        jobs.save_job(d, {**stale, "inputs": ["/a.md"]})  # unusable inputs on disk: the caller's are written
+        self.assertEqual(jobs.load_job(d)["inputs"], ["/a.md"])
+
+    def test_reporters_get_the_task_files_of_the_branch_orchestrators(self):
+        cfg, rec, _ = self._inputs("rt1")
+        tasks = config.LOGS / "rt1" / "tasks"
+        tasks.mkdir(parents=True)
+        for n in ("a.md", "b.md", "c.md", "d.md"):
+            (tasks / n).write_text("# t\n")
+        (config.LOGS / "rt9" / "tasks").mkdir(parents=True)
+        (config.LOGS / "rt9" / "tasks" / "x.md").write_text("# t\n")
+        o1, o2, o3, imp, rv = ("20261224-000000-orchestrator-0a01", "20261224-000001-orchestrator-0a02",
+                               "20261224-000002-orchestrator-0a03", "20261224-000100-implementer-0a01",
+                               "20261224-000200-reviewer-0a01")
+        common = {"project": "rt1", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        t = lambda n: str(tasks / n)
+        self._job_dir("rt1", o1, {"id": o1, "role": "orchestrator", "branch": "feat/other", "inputs": [
+            t("b.md"), str(self.d / "brief.md"), t("missing.md"), t("a.md"), t("b.md")], **common}, "done")
+        self._job_dir("rt1", o2, {"id": o2, "role": "orchestrator", "branch": "feat/other", "inputs": [t("c.md")],
+                                  **common}, "done")  # neither on the branch nor a parent of a branch job
+        self._job_dir("rt1", o3, {"id": o3, "role": "orchestrator", "branch": "feat/sum", "inputs": [
+            t("d.md"), str(config.LOGS / "rt9" / "tasks" / "x.md")], **common}, "done")
+        self._job_dir("rt1", imp, {"id": imp, "role": "implementer", "parent": o1, "branch": "feat/sum", **common}, "done")
+        self._job_dir("rt1", rv, {"id": rv, "role": "reviewer", "parent": "20261224-000000-orchestrator-ffff",
+                                  "branch": "feat/sum", **common}, "done")  # a forged parent: no such job here
+        pairs = report.branch_jobs("rt1", rec)
+        self.assertEqual(report.report_tasks("rt1", pairs), [t("b.md"), t("a.md"), t("d.md")])
+        self.assertEqual(report.report_tasks("rt1", pairs, o1), [t("b.md"), t("a.md")])
+        self.assertEqual(report.report_tasks("rt1", pairs, imp), [])  # not an orchestrator
+        self._renderer()
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(argparse.Namespace(target=o3))
+        d = config.JOBS / "rt1" / out.getvalue().strip()
+        job = jobs.load_job(d)
+        self.assertEqual((job["inputs"], job["parent"]), ([str(d / "facts.json"), t("d.md")], None))
+        self.assertEqual((jobs.job_summary(d, job)["task_file"], jobs.job_summary(d, job)["task_files"]), ("d.md", ["d.md"]))
+        self.assertTrue(job["task"].startswith("Canvas report of feat/sum at "))
+        self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [t("d.md")])
+
     def test_concurrent_agent_reports_queue_one_job_and_rejected_or_incomplete_requests_retry(self):
         """Every `agent report` of a project holds the request lock from the duplicate check to `queued`: two processes
         started while it is held both wait, then print the same job. A rejected reporter and a request that stopped

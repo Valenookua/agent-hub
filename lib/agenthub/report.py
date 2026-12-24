@@ -286,6 +286,17 @@ def branch_jobs(project, rec):
     return [(JOBS / project / i, jobs[i]) for i in sorted(jobs) if job_branch(project, jobs[i]) == rec["branch"]]
 
 
+def report_tasks(project, pairs, root=None):
+    """A reporter's task inputs: the task files of orchestrator `root`, or of the orchestrators among the branch jobs
+    (pairs) and their parents; jobs of this project only, each file in input order and checked (project_task_file)."""
+    jobs = _load(project)
+    ids = [root] if root else sorted({i for x, j in pairs if j.get("role") != "reporter"
+                                      for i in (x.name, j.get("parent")) if isinstance(i, str)})
+    orchs = [jobs[i] for i in ids if (jobs.get(i) or {}).get("role") == "orchestrator"]
+    return list(dict.fromkeys(f for j in orchs for t in (j["inputs"] if isinstance(j.get("inputs"), list) else [])
+                              if (f := project_task_file(project, t))))
+
+
 def branch_findings(project, rec):
     """Numbered findings of those jobs with their ledger outcomes (stats.task_findings)."""
     return task_findings(project, branch_jobs(project, rec))

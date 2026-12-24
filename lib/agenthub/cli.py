@@ -218,6 +218,13 @@ def cmd_delegate(a):
     if isinstance(inherited, dict):  # the task's setting reaches every child; a kind given here replaces it
         families = {**inherited, **families}
     job_id = f"{now():%Y%m%d-%H%M%S}-{a.role}-{secrets.token_hex(2)}"
+    inputs = [str(Path(p).expanduser().resolve()) for p in a.inputs]
+    if a.role == "orchestrator" and not any(project_task_file(cfg["name"], i) for i in inputs):
+        found = list(dict.fromkeys(f for t in task_refs(a.task) if (f := project_task_file(cfg["name"], t))))
+        inputs += found  # the task file named in --task: the orchestrator then shows in its task
+        if not found:
+            print(f"warning: no task file of {cfg['name']} in --inputs or named in --task (tasks/<name>.md); "
+                  "the orchestrator will not show in a task", file=sys.stderr)
     # --slot with a forced model: that slot's identity and routing rules, no fallback (route.forced)
     route = {"slot": slot, "forced": True} if a.harness and a.slot else \
         None if a.harness else {"slot": slot, "tried": [], "fallbacks": []}
@@ -225,8 +232,7 @@ def cmd_delegate(a):
         "id": job_id, "project": cfg["name"], "role": a.role, "harness": a.harness or "auto",
         "model": a.model or f"{a.role}.{slot}", "effort": a.effort, "route": route, "repo": cfg["repo"],
         "track": preset if pipeline else None, "pipeline": pipeline, "design_approval": a.design_approval, "branch": a.branch, "task": a.task,
-        "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs],
-        "parent": parent, "created": now().isoformat(timespec="seconds"),
+        "inputs": inputs, "parent": parent, "created": now().isoformat(timespec="seconds"),
         "turn": 0, "session": None, "workdir": None, "families": families or None,
     }
     clash = route and route.get("forced") and route_problems(job, {"harness": a.harness, "model": a.model})
@@ -404,14 +410,16 @@ def cmd_report(a):
         (d / "facts.json").write_text(json.dumps({**rec, "findings": [
             {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
                                                                   "commits", "commits_exact")}} for f in task_findings(p, pairs)],
-            "tasks": sorted({str(LOGS / p / "tasks" / t) for _, j in pairs for t in job_task_files(p, j)}),
+            "tasks": sorted({f for _, j in pairs for t in job_task_files(p, j) if (f := project_task_file(p, f"tasks/{t}"))}),
             "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
             indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
         write_atomic(reqs / f"{rid}.json", json.dumps(rec))
         (d / "job.json").write_text(json.dumps({
             "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
-            "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch, "inputs": [str(d / "facts.json")],
-            "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); your only input is facts.json.",
+            "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch,
+            "inputs": [str(d / "facts.json"), *report_tasks(p, pairs, a.target if root else None)],
+            "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); read facts.json first: it lists the "
+                    "task files and results.",
             "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
         write_atomic(d / "status", "queued")
         print(rid)

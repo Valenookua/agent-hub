@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 from .config import *  # noqa: F401,F403
@@ -28,6 +29,40 @@ def job_task_files(project, job):
     tasks_dir = LOGS / project / "tasks"
     return list(dict.fromkeys(Path(i).name for i in job.get("inputs") or []
                               if isinstance(i, str) and Path(i).parent == tasks_dir))
+
+
+def project_task_file(project, p):
+    """str(LOGS/<project>/tasks/<name>) when p names a task file of this project, else None: `tasks/<name>`, or an
+    absolute or ~ path without `..` that really is <real tasks folder>/<name>; a regular file, not a symlink."""
+    tasks = LOGS / project / "tasks"
+    if not isinstance(p, str):
+        return None
+    if p.startswith("tasks/") and p.count("/") == 1:
+        name = p[6:]
+    elif p.startswith(("/", "~")) and ".." not in Path(p).parts:
+        name = Path(p).name
+        if os.path.realpath(Path(p).expanduser()) != os.path.join(os.path.realpath(tasks), name):
+            return None
+    else:
+        return None
+    try:
+        ok = TASK_NAME.match(name) and stat.S_ISREG(os.lstat(tasks / name).st_mode)
+    except OSError:
+        return None
+    return str(tasks / name) if ok else None
+
+
+def task_refs(text):
+    """Whole tokens of a text that may name a task file (tasks/…, /… or ~/… ending in .md), with quotes, backticks,
+    brackets and trailing sentence punctuation trimmed."""
+    out = []
+    for tok in (text or "").split():
+        prev = None
+        while prev != tok:
+            prev, tok = tok, tok.strip("\"'`()[]{}<>").rstrip(".,;:!?")
+        if tok.startswith(("tasks/", "/", "~/")) and tok.endswith(".md"):
+            out.append(tok)
+    return out
 
 
 def task_branch(project, job):
@@ -278,4 +313,9 @@ def load_job(d):
 
 
 def save_job(d, job):
+    """Write job.json from `job`, except `inputs`: a list of strings already on disk wins (a hand edit made while a
+    turn runs survives it; `agent reply --inputs` stay in that turn's request). Callers cannot change inputs here."""
+    disk = (load_job(d) or {}).get("inputs")
+    if isinstance(disk, list) and all(isinstance(x, str) for x in disk):
+        job["inputs"] = disk
     write_atomic(d / "job.json", json.dumps(job, indent=2))
