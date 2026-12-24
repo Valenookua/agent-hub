@@ -4335,6 +4335,16 @@ class Reports(unittest.TestCase):
             self._docs(cfg, rec, self._src(e2(two("aaaaaaaaaaaaaaaaa/SecretProj"))))  # lines …/Se, cretProj
         self.assertEqual(str(cm.exception), "blocks[2].diagram.nodes[0].label: names another project, a work "
                                             "organisation or a work folder")
+        for name in ("svg", "path", "text", "tspan", "rect", "polygon", "fill", "none", "currentcolor"):  # SVG words
+            self._project(name, self.d)
+            self.addCleanup((config.PROJECTS / f"{name}.json").unlink)
+        self._docs(cfg, rec, self._src(e2(two("b"))))  # the fixed markup names no project
+        refused = [(e2(two("draw a path")), "blocks[2].diagram.nodes[0].label"),  # the text still does
+                   ({**e2(two("b")), "text": {"en": "a text", "uk": "б"}}, "en.blocks[2].html"),
+                   ({**e2(two("b")), "title": "a rect"}, "en.blocks[2].title")]
+        for b, field in refused:
+            with self.subTest(field=field), self.assertRaisesRegex(report.Refused, rf"^{re.escape(field)}: names"):
+                self._docs(cfg, rec, self._src(b))
         n = lambda i, **kw: {"id": f"n{i}", "label": f"node {i}", **kw}
         long = {"direction": "LR", "nodes": [n(i, label="x" * 20 + " " + "y" * 19) for i in range(12)],
                 "edges": [{"from": f"n{i}", "to": f"n{i + 1}"} for i in range(11)]}
@@ -4391,12 +4401,13 @@ class Reports(unittest.TestCase):
         src = json.loads(re.search(r"## Example\n```json canvas-report\n(.*?)\n```", text, re.S)[1])
         docs = self._docs(cfg, rec, src, [{**self._finding(outcome="fixed"), "job": "20261224-101500-reviewer-ab12"}])
         self.assertEqual([b["id"] for b in docs["uk"]["blocks"]], ["E1", "E2", "C1", "E3", "T1", "K1", "E4"])
+        self.assertEqual(docs["uk"]["arrange"], {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]})
         self.assertEqual(docs["en"]["tours"][0]["id"], "review")
 
     def test_a_diagram_keeps_its_text_size_and_no_edge_or_label_crosses_a_node(self):
-        """LR and TB, a chain, branching, a cycle, an edge skipping ranks, groups and long Ukrainian labels: text stays
-        13 and 11 px (the viewBox is the size), boxes hold their lines, everything lies inside the drawing, and no edge
-        segment or edge label overlaps a node box."""
+        """LR and TB, a chain, branching, a cycle, an edge skipping ranks, groups, crossing edges and long Ukrainian
+        labels: text stays 13 and 11 px (the viewBox is the size), boxes hold their lines, everything lies inside the
+        drawing, no edge segment or edge label overlaps a node box, and no two edge labels overlap."""
         uk = "Перевірка покриття змінених файлів гілки"
         n = lambda i, label=None, **kw: {"id": f"n{i}", "label": label or f"node {i}", **kw}
         e = lambda a, b, label=None: {"from": f"n{a}", "to": f"n{b}", **({"label": label} if label else {})}
@@ -4411,7 +4422,13 @@ class Reports(unittest.TestCase):
                             "uk": "сервер на цій машині"}), n(3, "Зібрати сторінку в пісочниці без мережі", group={"en": "server",
                             "uk": "сервер на цій машині"}), n(4)], "edges": [
                      e(0, 1, "пише facts.json"), e(1, 2), e(2, 3, "перевіряє"), e(3, 4), e(4, 1, "відповідь"),
-                     e(0, 4, "інколи")]}}
+                     e(0, 4, "інколи")]},
+                 "crossing": {"nodes": [n(i, c) for i, c in enumerate("abcd")], "edges": [e(0, 3, "a to d"),
+                                                                                       e(1, 2, "b to c")]},
+                 "all pairs": {"nodes": [n(i) for i in range(4)], "edges": [
+                     e(a, b, f"{a} to {b}, a long label") for a in (0, 1) for b in (2, 3)]},
+                 "long return on two nodes": {"nodes": [n(0, "a"), n(1, "b", group="g")], "edges": [
+                     e(0, 1), e(1, 0, "W" * 24)]}}
 
         def box(el):
             x, y = float(el.get("x")), float(el.get("y"))
@@ -4441,6 +4458,7 @@ class Reports(unittest.TestCase):
                         for i, a in enumerate(nodes):
                             self.assertTrue(0 <= a[0] and 0 <= a[1] and a[2] <= W and a[3] <= H, a)
                             self.assertFalse(any(meets(a, b) for b in nodes[i + 1:]))
+                        labels = []
                         for t in root.iter("text"):
                             for s in t.iter("tspan"):  # a node's lines fit its box with room for wide glyphs
                                 box_ = next(b for b in nodes if b[0] <= float(s.get("x")) <= b[2]
@@ -4452,6 +4470,8 @@ class Reports(unittest.TestCase):
                                 lab = (x0, y - 10, x0 + w, y + 2)
                                 self.assertTrue(0 <= lab[0] and lab[2] <= W and 0 <= lab[1] and lab[3] <= H, t.text)
                                 self.assertFalse(any(meets(lab, b) for b in nodes), t.text)
+                                self.assertFalse([x for x, b in labels if meets(lab, b)], t.text)
+                                labels.append((t.text, lab))
                         for p in root.iter("path"):
                             pts = [tuple(map(float, m)) for m in re.findall(r"([-\d.]+) ([-\d.]+)", p.get("d"))]
                             self.assertTrue(all(0 <= x <= W and 0 <= y <= H for x, y in pts))
@@ -5194,7 +5214,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             {"id": "E4", "kind": "explain", "title": title("Process", "Процес"), "text": both,
              "not_shown": [{"path": omitted_path, "why": f'{x} data-ref="E1" {repo}'}]}],
             "tours": [{"id": "review", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": [b]}
-                                                             for b in ("E1", "E2", "C1", "E3", "T1")]}]}
+                                                             for b in ("E1", "E2", "C1", "E3", "T1")]}],
+            "arrange": {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]}}
         rid = "20261224-000000-reporter-00a6"
         status, msg = self._publish(*self._reporter(cfg, rec, rid, src))
         self.assertEqual(status, "done", msg)
@@ -5218,6 +5239,28 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertRegex(page, r"(\\u003c|<)svg width=")
             self.assertIn("&#91;&#91;C1|literal&#93;&#93;.txt", page)
             self.assertFalse(report.page_leaks(page, report.path_forms(cfg)))
+            r = subprocess.run([node, "-e", self.LAYOUT, str(config.REPORTS / "pb6" / rid / lang / "index.html")],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            pos, auto = json.loads(r.stdout)  # the page's own layout, as the reader's browser runs it
+            column = src["arrange"]["columns"][0]
+            self.assertEqual((set(pos), {pos[b]["x"] for b in column}), (set(column), {0}))
+            self.assertEqual(sorted(column, key=lambda b: pos[b]["y"]), column)  # read top to bottom, in this order
+            self.assertLess(auto["E4"]["y"], auto["C1"]["y"])  # without arrange: every explain block above the code
+
+    # The page's frontend with its autoLayout exposed, run on the page's DATA with stand-in block sizes (a browser
+    # measures them); prints the positions with the page's arrange, then without it.
+    LAYOUT = r"""
+const page = require("fs").readFileSync(process.argv[1], "utf8");
+const at = page.indexOf("const DATA = ") + 13, js = page.indexOf('"use strict";\n(() => {');
+const DATA = JSON.parse(page.slice(at, page.indexOf(";\n</script>", at)));
+try { new Function(page.slice(js, page.indexOf("</script>", js)).replace("(() => {",
+  "(() => { globalThis.layout = autoLayout;"))(); } catch (e) { /* the page's start needs a document */ }
+const ids = DATA.blocks.map((b) => b.id);
+const input = {blocks: DATA.blocks, targets: [], groups: DATA.groups || {}, live: new Set(ids),
+  metrics: Object.fromEntries(ids.map((id, i) => [id, {w: 480 + 60 * i, h: 360 - 30 * i}]))};
+console.log(JSON.stringify([globalThis.layout({...input, arrange: DATA.arrange}), globalThis.layout(input)]));
+"""
 
     def test_host_sandbox_exec_denies_the_network(self):
         """Host selftest of the owner's decision: the real sandbox-exec profile and the real probe. Inside an agent

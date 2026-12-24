@@ -23,6 +23,8 @@ Put the blocks in this reading order:
 5. **Tests** — what covers which part, and what was run (as the jobs reported it).
 6. **Appendix** — the findings: open and deferred ones on cards of their own, fixed, accepted and rejected ones grouped by code area; then the process (tasks, decisions, commits) in one short explain block at the end.
 
+The canvas does not follow the order of `blocks`: without `arrange` the renderer puts every explain block in a top row, the code and text blocks below it and the cards beside them. Set the reading order with one column that lists every block, top to bottom: `"arrange": {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]}`. A long PR may split it into several columns, read left to right. A block left out is laid out automatically below the arranged ones.
+
 Tours: a tour `review`, titled "Review this PR" / "Перегляд PR", walks the description in reading order: entry points → core → edges → tests. Add others (such as the open findings) only when they help.
 
 ## Return
@@ -30,7 +32,7 @@ Your result holds exactly one block, then `STATUS: done`:
 
 ````
 ```json canvas-report
-{ "title": {"en": "…", "uk": "…"}, "blocks": [ … ], "tours": [ … ] }
+{ "title": {"en": "…", "uk": "…"}, "blocks": [ … ], "arrange": {"columns": [[ … ]]}, "tours": [ … ] }
 ```
 ````
 
@@ -93,6 +95,7 @@ Never write machine paths, secrets, tokens, names of other projects or links to 
   {"id": "T1", "kind": "text", "title": {"en": "Tests", "uk": "Тести"}, "content": "test_calc: 12 passed"},
   {"id": "K1", "kind": "comment", "finding": "20261224-101500-reviewer-ab12#F1", "text": {"en": "The reviewer found the wrong sign; fixed.", "uk": "Рецензент знайшов хибний знак; виправлено."}, "refs": ["C1:2"]},
   {"id": "E4", "kind": "explain", "title": {"en": "Process", "uk": "Процес"}, "text": {"en": "One implementation round, one review, one fix.", "uk": "Один цикл реалізації, одне рецензування, одне виправлення."}, "not_shown": [{"path": "docs/calc.md", "why": {"en": "a wording fix", "uk": "правка формулювання"}}]}],
+ "arrange": {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]},
  "tours": [{"id": "review", "title": {"en": "Review this PR", "uk": "Перегляд PR"}, "steps": [
   {"caption": {"en": "What changes and why.", "uk": "Що змінюється і чому."}, "focus": ["E1"]},
   {"caption": {"en": "Who calls it.", "uk": "Хто це викликає."}, "focus": ["E2"]},

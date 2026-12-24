@@ -306,15 +306,19 @@ def _lit(s):
     return html.escape(s).replace("[", "&#91;").replace("]", "&#93;")
 
 
+SVG_TAG = re.compile(r"</?(?:svg|rect|text|tspan|path|polygon)\b[^>]*>")  # _diagram's fixed markup; text is escaped
+
+
 def _clean(v, at, forms, private, is_html=False):
     """Every string scrubbed of local paths (escaped placeholders inside html); refused when it names a private
-    project, organisation or folder — the message names the field only."""
+    project, organisation or folder — the message names the field only. In html the diagrams' fixed SVG tags are not
+    scanned (their labels were checked whole before layout); every text between them is."""
     if isinstance(v, str):
         _need(not SURROGATE.search(v), at, "must be valid Unicode text")
         if is_html:
             forms = [(encode(p), encode(r)) for p, r in forms for encode in (_lit, html.escape)]
         v = scrub(v, forms)
-        plain = html.unescape(v) if is_html else v
+        plain = html.unescape(SVG_TAG.sub(" ", v)) if is_html else v
         _need(not any(p.search(plain) for p in private), at, "names another project, a work organisation or a work folder")
         return v
     if isinstance(v, list):
@@ -619,17 +623,30 @@ def _diagram(d, at, lang):
         legs[rank[edges[k][0]]].append(("out", k))
         legs[rank[edges[k][1]] - 1].append(("in", k))
     gap = {g: max(40 if 0 <= g < R - 1 else 12, 12 + 8 * len(ls)) for g, ls in legs.items()}
+    mid = {}  # a labelled edge to the next rank → its label's place along the gap (unset: the gap's middle)
+    for g in range(R - 1):
+        ks = [k for k, (s, _, x) in enumerate(edges) if x and kind[k] == "next" and rank[s] == g]
+        m = [((center[edges[k][0]] + center[edges[k][1]]) / 2, lw(edges[k][2])) for k in ks]  # line at the middle
+        iv = [(c + 6, c + 6 + w) if tb else (c - 17, c) for c, w in m]  # each label's cross extent there
+        if any(a < d and c < b for i, (a, b) in enumerate(iv) for c, d in iv[i + 1:]):  # would overlap: one slot each
+            off = 12 + 8 * len(legs[g])  # past the channels' legs
+            for k, (_, w) in zip(ks, m, strict=True):
+                mid[k], off = off + (16 if tb else w + 12) / 2, off + (16 if tb else w + 12)
+            gap[g] = max(gap[g], off + 12)
+        elif ks:
+            gap[g] = max(gap[g], max(14 if tb else w for _, w in m) + 24)
     for k, (s, t, x) in enumerate(edges):
-        if kind[k] == "next" and x:
-            gap[rank[s]] = max(gap[rank[s]], (14 if tb else lw(x)) + 24)
-            if tb:
-                cross = max(cross, (center[s] + center[t]) / 2 + 6 + lw(x))
+        if tb and x and kind[k] == "next":  # a label beside its line, at its place along the gap
+            fr = mid.get(k, gap[rank[s]] / 2) / gap[rank[s]]
+            cross = max(cross, center[s] + (center[t] - center[s]) * fr + 6 + lw(x))
     at_r, gap_at = [], {-1: (24 if tb else max(lw(v) for v in groups.values()) + 12) if groups else 0}  # group names
     r0 = gap_at[-1] + gap[-1]
     for r in range(R):
         at_r.append(r0)
         gap_at[r] = r0 + band[r]
         r0 += band[r] + gap[r]
+    if not tb:  # a channel's label runs along the drawing, centred over its channel and kept inside
+        r0 = max([r0] + [lw(x) + 12 for k, (_, _, x) in enumerate(edges) if x and kind[k] != "next"])
     W, H = math.ceil(cross if tb else r0), math.ceil(r0 if tb else cross)
     P = lambda r, c: (c, r) if tb else (r, c)  # (rank, cross) → (x, y)
     f = lambda *v: " ".join(f"{z:.1f}" for z in v)
@@ -646,7 +663,8 @@ def _diagram(d, at, lang):
     for k, (s, t, x) in enumerate(edges):
         a, b = (at_r[rank[s]] + band[rank[s]], center[s]), (at_r[rank[t]], center[t])
         if kind[k] == "next":
-            pts, lp = [a, b], ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            r = a[0] + mid.get(k, (b[0] - a[0]) / 2)
+            pts, lp = [a, b], (r, a[1] + (b[1] - a[1]) * (r - a[0]) / (b[0] - a[0]))
         else:
             (line, side), x1, x2 = chan[k], legx["out", k], legx["in", k]
             pts = [a, (x1, a[1]), (x1, line), (x2, line), (x2, b[1]), b]
