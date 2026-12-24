@@ -3510,6 +3510,8 @@ class Reports(unittest.TestCase):
         common = {"project": "ar1", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
         self._job_dir("ar1", orch, {"id": orch, "role": "orchestrator", **common}, "done")
         self._job_dir("ar1", imp, {"id": imp, "role": "implementer", "parent": orch, "branch": "feat/sum", **common}, "done")
+        rv = "20261224-000200-reviewer-00b7"
+        self._job_dir("ar1", rv, {"id": rv, "role": "reviewer", "parent": orch, "branch": "feat/other", **common}, "done")
         a = argparse.Namespace(target=orch)
         self._pin()
         with self.assertRaises(SystemExit) as cm:
@@ -3535,6 +3537,13 @@ class Reports(unittest.TestCase):
         self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
             cli.cmd_report(argparse.Namespace(target="feat/sum"))  # the same head, still queued: the same job
+        self.assertEqual(out.getvalue().strip(), rid)
+        root = jobs.load_job(config.JOBS / "ar1" / orch)
+        jobs.save_job(config.JOBS / "ar1" / orch, {**root, "branch": "feat/sum"})
+        child = jobs.load_job(config.JOBS / "ar1" / imp)
+        jobs.save_job(config.JOBS / "ar1" / imp, {**child, "branch": "feat/other"})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
         self.assertEqual(out.getvalue().strip(), rid)
 
     def test_a_cancel_kills_the_build_and_publishes_nothing(self):
