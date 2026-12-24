@@ -2700,6 +2700,23 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertIn("## License\n\nMIT — see [LICENSE](LICENSE).", text("README.md"))
         self.assertTrue(text("LICENSE").startswith("MIT License"))
 
+    def test_the_architect_helper_prompt_is_blind(self):
+        """AC4: in design:pair the helper's first turn writes its own pitch from the spec and the exploration; the main
+        plan reaches it only later, through `agent reply`. Other helpers still check the main agent's work."""
+        base = {"id": "a", "project": "u", "branch": None, "parent": "o", "task": "design it", "inputs": ["/x/spec.md"],
+                "repo": str(self.d)}
+        prompt = lambda role, slot: server.build_prompt({**base, "role": role, "route": {"slot": slot}}, self.d, self.d)
+        helper = prompt("architect", "helper")
+        self.assertIn("independent half of a design pair. In this first turn, using only the spec and the exploration, "
+                      "write a short design pitch (20–30 lines)", helper)
+        self.assertIn("Do not read the main architect's options or plan", helper)
+        self.assertNotIn("check and correct the main agent's work", helper)
+        self.assertIn("check and correct the main agent's work", prompt("implementer", "helper"))
+        self.assertNotIn("# Pair helper", prompt("architect", "main"))
+        orch = prompt("orchestrator", "main")
+        self.assertIn("the helper with the spec and the exploration only (it writes a blind pitch first)", orch)
+        self.assertIn("upgrade: <reason>", orch)
+
     def test_reply_flags_travel_and_merge_with_a_held_message(self):
         jobs.save_job(self.d, {"id": "j", "project": "u", "role": "reviewer", "session": "s"})
         pending = lambda: json.loads((self.d / "pending_reply.json").read_text())

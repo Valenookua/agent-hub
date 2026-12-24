@@ -67,7 +67,13 @@ def build_prompt(job, d, workdir):
     if job["role"] in ("implementer", "researcher"):
         parts.append("# Fixes\nWhen you fix numbered findings or corrections ([F1], [C1]), list each with the commit that "
                      "fixed it: `[F1] fixed in <short sha>` (one line each; several commits: `fixed in <sha>, <sha>`).")
-    if (job.get("route") or {}).get("slot") == "helper":
+    if (job.get("route") or {}).get("slot") == "helper" and job["role"] == "architect":
+        parts.append("# Pair helper\nYou are the independent half of a design pair. In this first turn, using only the spec "
+                     "and the exploration, write a short design pitch (20–30 lines): the architecture you would choose, its "
+                     "key invariant and the 3 main risks. Do not read the main architect's options or plan, even where you "
+                     "could find them. The orchestrator then sends you the main plan with `agent reply`: compare it with "
+                     "your pitch and number every difference, missing option or risk `[C1] <blocker|major|minor|nit> …`.")
+    elif (job.get("route") or {}).get("slot") == "helper":
         parts.append("# Pair helper\nYou are the second half of a pair: check and correct the main agent's work. Number every "
                      "correction `[C1] <blocker|major|minor|nit> …` (also the ones you fixed yourself: add `fixed in <commit>`).")
     if job["role"] == "orchestrator":
@@ -79,9 +85,12 @@ def build_prompt(job, d, workdir):
             "Not forced. If the task file has a `Pipeline:` (or `Track:`) line in the brief, it is forced: run it. "
             "Otherwise compose one for this task from the blocks below, smallest that meets the brief. Before the first "
             "delegation append to the task file `### Pipeline` with a line `Pipeline: <blocks>` and one sentence why. "
-            "Later you may add blocks: append a new `Pipeline:` line with the reason; never drop a rule.") +
+            "Later you may add blocks: append a new `Pipeline:` line with the reason; never drop a rule. A `Pipeline hint:` "
+            "line in the brief is advice: run it or something smaller; for anything heavier append one line "
+            "`HH:MM upgrade: <reason>` to progress.md (the server flags it otherwise).") +
             "\nBlocks and presets (rules: implement / research are followed by review; conform comes after "
-            "implement, before its review; at most 3 fix rounds):\n"
+            "implement, before its review; at most 3 fix rounds; a fix round is a review → writer cycle, owner work "
+            "forwarded with `reply --owner` does not count):\n"
             + pipeline_help())
         cfg_p = load_project(job["project"]) or {}
         # precedence: this job, then the brief (task file), then the project default, then auto
@@ -104,11 +113,12 @@ def build_prompt(job, d, workdir):
             "# How to delegate\n"
             f"Run roles with the agent command `{SELF}`. Do not pass --harness/--model: the server picks them from "
             f"{active_routing_file()} (priority lists per role and slot, availability, quota fallback). Pairs, always both: architect "
-            "main + `--slot helper` (corrects the options; main answers each correction), implementer main then "
+            "main + `--slot helper` together, the helper with the spec and the exploration only (it writes a blind pitch "
+            "first); then `reply` the helper with the main plan for corrections `[C…]`, main answers each; implementer main then "
             "`--slot helper` on the same branch (checks and corrects the commits; main fixes the rest), researcher the same "
             "for document deliverables (analysis, research, plans), reviewer main + "
             "`--slot second`; `--slot third` reviewer on risky changes and always on large ones (from "
-            f"{LARGE_CHANGE_FILES} files or {LARGE_CHANGE_LINES} changed lines: at least {LARGE_CHANGE_REVIEWERS} reviewers, the server checks it). Pass --harness/--model only if the project-owner asked for a specific one.\n"
+            f"{LARGE_CHANGE_FILES} files or {LARGE_CHANGE_LINES} changed lines: at least {LARGE_CHANGE_REVIEWERS} reviewers of another family than the writer, the server checks it). Pass --harness/--model only if the project-owner asked for a specific one.\n"
             "```\n"
             f"{SELF} delegate <role> --repo {job['repo']} [--branch <type/slug>] [--slot <slot>] --task \"...\" "
             "[--inputs file ...]\n"
@@ -122,17 +132,23 @@ def build_prompt(job, d, workdir):
             "- You may write the task file and files in your job folder. You never edit code yourself.\n"
             f"- To continue a finished or blocked job **with its context** (answer its question, send review findings "
             f"to the same implementer, ask a reviewer to re-check), run `{SELF} reply <id> \"message\" [--inputs file ...]` "
-            "and then wait on the same id. Prefer this to a new job when the agent's earlier context matters.\n\n"
+            "and then wait on the same id. Prefer this to a new job when the agent's earlier context matters. A reply to "
+            "a reviewer is a verification of its findings unless you add `--full` (a full re-review); add `--owner` when "
+            "you forward the project-owner's work.\n"
+            f"- Before `implement`, write the paths the approved plan adds, one per line, to {d / 'planned-paths.txt'}: "
+            "after a fix, the server accepts a targeted re-review only without other added paths (`feature-dev`).\n\n"
             f"# Outcomes\nFor every numbered finding `[F…]` / correction `[C…]` of your jobs, append one JSON line to "
-            f"{d / 'outcomes.jsonl'} when it is settled (format in `feature-dev`, Outcomes ledger). Role statistics are built "
-            "from it.\n\n"
+            f"{d / 'outcomes.jsonl'} as soon as it is settled, after each triage and before `agent check` (format in "
+            "`feature-dev`, Outcomes ledger). Role statistics and the re-review check are built from it.\n\n"
             "# Progress\n"
             f"After every stage (and every review/fix round) append one line to {d / 'progress.md'}: "
             "`HH:MM <stage> — <outcome in one sentence>`, e.g. `14:05 explore — 2 briefs, audio_manager.gd owns pools`. "
             "The project-owner and the UI read this while you run. Do not write global_log.md.\n\n"
             "# Final report\n"
             f"Before it, run `{SELF} check {job['id']}`: it prints the pipeline-rule problems the server will flag on "
-            "your result (missing reviews, a branch over the task file's `Size:` budget). Fix them; a size-budget flag "
+            "your result (missing reviews or fix confirmations, more fix rounds than the pipeline's fix:N, a pipeline "
+            "heavier than the brief's hint without `upgrade:`, a branch over the task file's `Size:` budget). Fix them; "
+            "a size-budget or fix-round flag "
             "is escalated to the project-owner, never reported as done.\n"
             "Your final message is the report the project-owner accepts or rejects; also append it under `## Report` "
             "in the task file. Use exactly this structure, keep each section short, write `none` where empty:\n"

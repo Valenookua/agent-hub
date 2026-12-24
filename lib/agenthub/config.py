@@ -245,7 +245,7 @@ REPORT_TEMPLATE = """```
 - `<command>` → <passed/failed counts>
 
 ### Review
-- <reviewers harness/model, rounds>; fixed: <…>; left (minor): <…>
+- <reviewers harness/model, rounds>; fixed: <…>; deferred (outcome `deferred`): <refs, one line each>; rejected: <…>
 
 ### Decisions
 - <decision> — <why>

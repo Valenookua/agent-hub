@@ -949,8 +949,8 @@ def main():
     s = sub.add_parser("usage", help="resources a task used: tokens and cost per provider, time per role and model")
     s.add_argument("target", nargs="?", help="orchestrator (or any root) job id, or a task file name")
     s.add_argument("--project"); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_usage)
-    s = sub.add_parser("check", help="pipeline rules the server checks when an orchestrator finishes (reviews, size "
-                       "budget); exit 1 if one is broken")
+    s = sub.add_parser("check", help="pipeline rules the server checks when an orchestrator finishes (reviews and fix "
+                       "confirmations, fix rounds, pipeline hint, size budget); exit 1 if one is broken")
     s.add_argument("id", help="orchestrator job id"); s.set_defaults(fn=cmd_check)
     s = sub.add_parser("stats", help="role statistics: findings that held up, success rates, rework, cost")
     s.add_argument("--project"); s.add_argument("--days", type=int); s.add_argument("--json", action="store_true")
