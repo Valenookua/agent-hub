@@ -27,6 +27,7 @@ os.environ["AGENT_HUB"] = str(TMP / "hub")
 (TMP / "hub" / "local.json").write_text("{}")  # no work repositories (without the file nothing may start)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
+import agenthub.pair as pair  # noqa: E402
 import helpers  # noqa: E402
 from agenthub import cli, config, jobs, live, pipeline, projects, quota, report, routing, server, stats, usage, web  # noqa: E402
 
@@ -4932,6 +4933,146 @@ class Reports(unittest.TestCase):
     def _calls(st, name="calls.jsonl"):
         f = st / name
         return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    # ------------------------------------------------------------ the review and suggestion pairs (pair.py)
+
+    PAIR_RUNS = (("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon"), ("claude-code", "claude-opus-5-5"),
+                 ("codex", "gpt-6.3-astra"), ("opencode", "mai-code-2"))
+
+    @staticmethod
+    def _pair_blocks():
+        """A valid canvas-pair block per stage; the texts claim other models, which must never become a name."""
+        return [{"problems": [{"path": "calc.py", "lines": [2, 2], "severity": "major", "what": "sign <b>[[C1|x]]</b>",
+                               "why": "by claude-opus"},
+                              {"path": "calc.py", "severity": "minor", "what": "name", "why": "unclear"}],
+                 "notes": ["look at add"]},
+                {"verdicts": [{"id": "P1", "verdict": "agree", "reason": "yes"},
+                              {"id": "P2", "verdict": "dispute", "reason": "fine\nas is"}],
+                 "problems": [{"path": "README.md", "severity": "nit", "what": "typo", "why": "reads badly"}],
+                 "notes": ["docs too"]},
+                {"suggestions": [{"area": "calc", "what": "type hints", "why": "clarity", "effort": "small"},
+                                 {"area": "docs", "what": "examples", "why": "onboarding", "effort": "large"}]},
+                {"corrections": [{"id": "S2", "effort": "medium", "note": "one example is enough"}],
+                 "suggestions": [{"area": "tests", "what": "a property test", "why": "signs", "effort": "small"}]},
+                {"verdicts": [{"id": i, "verdict": v, "reason": f"because {i}"} for i, v in
+                              (("S1", "agree"), ("S2", "dispute"), ("S3", "agree"), ("P3", "dispute"))]}]
+
+    def _pair(self, cfg, rec, rid, blocks=None, status=("done",) * 5, runs=PAIR_RUNS):
+        """The five finished stage jobs of request rid (pair.pair_jobs), each with a run and a result; rec gets the
+        pair list. blocks[k] is a dict, a raw result text, or None for a result without a block."""
+        children = pair.pair_jobs(cfg["name"], rid, rec, cfg["repo"], "2026-12-24T00:00:00")
+        rec["pair"] = [i for i, _ in children]
+        for k, ((i, job), (h, m)) in enumerate(zip(children, runs, strict=True)):
+            started = "2026-12-24T00:00:00"
+            job.update(harness=h, model=m, turn=1, started=started, runs=[
+                {"turn": 1, "harness": h, "model": m, "effort": None, "status": "done", "started": started,
+                 "provider": usage.model_key(h, m)[1]}])
+            d = self._job_dir(cfg["name"], i, job, status[k])
+            b = (blocks or self._pair_blocks())[k]
+            text = b if isinstance(b, str) or b is None else f"```json canvas-pair\n{json.dumps(b)}\n```"
+            (d / "result.md").write_text(f"Summary: stage\n{text or ''}\nSTATUS: done\n")
+        return [i for i, _ in children]
+
+    def test_stage_jobs_are_named_from_their_runs_and_their_results_merge(self):
+        cfg, rec, _ = self._inputs("pr1")
+        rid = "20261224-000000-reporter-0f01"
+        ids = self._pair(cfg, rec, rid)
+        self.assertEqual([i[:15] for i in ids], [rid[:15]] * 5)
+        self.assertEqual([jobs.load_job(config.JOBS / "pr1" / i)["report_step"] for i in ids],
+                         ["review", "recheck", "suggest", "correct", "verdicts"])
+        facts = pair.pair_facts("pr1", rid, rec, cfg)
+        names = ["reviewer.main · codex/gpt-6.2-sol", "reviewer.second · agy/gemini-4-neon",
+                 "architect.main · claude-code/claude-opus-5.5", "architect.helper · codex/gpt-6.3-astra",
+                 "reviewer.third · opencode/mai-code-2"]
+        r = facts["review"]
+        self.assertTrue(r["available"])
+        self.assertEqual([(p["id"], p["proposed_by"], p["verdict"], p["verdict_by"]) for p in r["problems"]],
+                         [("P1", names[0], "agree", names[1]), ("P2", names[0], "dispute", names[1]),
+                          ("P3", names[1], "dispute", names[4])])
+        self.assertEqual((r["problems"][0]["what"], r["problems"][1]["lines"], r["problems"][1]["reason"]),
+                         ("sign <b>[[C1|x]]</b>", None, "fine\nas is"))  # escaped only where shown
+        self.assertEqual(r["notes"], [{"text": "look at add", "by": names[0]}, {"text": "docs too", "by": names[1]}])
+        s = facts["suggestions"]
+        self.assertEqual([(x["id"], x["effort"], x["proposed_by"], x.get("corrected_by"), x["verdict"], x["verdict_by"])
+                          for x in s["items"]],
+                         [("S1", "small", names[2], None, "agree", names[4]),
+                          ("S2", "medium", names[2], names[3], "dispute", names[4]),
+                          ("S3", "small", names[3], None, "agree", names[4])])
+        self.assertEqual(s["items"][1]["correction"], "one example is enough")
+        st = pair.stages("pr1", rid, rec, cfg)
+        inputs = [pair.stage_input(k, st, rec) for k in range(5)]
+        self.assertEqual((inputs[1]["answer"], inputs[2]["review"], inputs[4]["answer"]),
+                         (["P1", "P2"], "checked", ["S1", "S2", "S3", "P3"]))
+        self.assertNotIn("codex", json.dumps(inputs))  # no model names reach the stage inputs
+        self.assertEqual([x["id"] for x in inputs[3]["suggestions"]], ["S1", "S2"])
+
+    def test_stage_results_are_checked_strictly_and_a_failure_stays_in_its_section(self):
+        cfg, rec, _ = self._inputs("pr2")
+        base = self._pair_blocks()
+        swap = lambda k, b: [b if j == k else x for j, x in enumerate(base)]
+        r2 = lambda vs: swap(1, {**base[1], "verdicts": vs})
+        agree = lambda i: {"id": i, "verdict": "agree", "reason": "ok"}
+        # (blocks, statuses, runs, review available, suggestions available, a word of the reason)
+        cases = [("r2 misses P2", r2([agree("P1")]), None, None, False, False, "answers every listed id"),
+                 ("r2 twice", r2([agree("P1"), agree("P1"), agree("P2")]), None, None, False, False, "exactly once"),
+                 ("r2 unknown", r2([agree("P1"), agree("P2"), agree("P9")]), None, None, False, False, "exactly once"),
+                 ("r2 lenient", r2([agree("P1"), {"id": "P2", "verdict": "maybe", "reason": "x"}]), None, None, False,
+                  False, "agree or dispute"),
+                 ("r2 empty reason", r2([agree("P1"), {**agree("P2"), "reason": " "}]), None, None, False, False,
+                  "reason"),
+                 ("r1 two blocks", swap(0, "```json canvas-pair\n{}\n```\n```json canvas-pair\n{}\n```"), None, None,
+                  False, False, "exactly one"),
+                 ("r1 not json", swap(0, "```json canvas-pair\n{x\n```"), None, None, False, False, "not JSON"),
+                 ("r1 no block", swap(0, None), None, None, False, False, "exactly one"),
+                 ("r1 hidden", swap(0, {"problems": [{**base[0]["problems"][0], "why": "a\u202eb"}]}), None, None,
+                  False, False, "hidden"),
+                 ("r1 private", swap(0, {"problems": [{**base[0]["problems"][0], "why": "see pr1-other"}]}), None,
+                  None, False, False, "names another project"),
+                 ("r1 too many", swap(0, {"problems": [base[0]["problems"][1]] * 16}), None, None, False, False,
+                  "at most 15"),
+                 ("r1 failed", None, ("failed", "cancelled", "done", "done", "done"), None, False, True,
+                  "reviewer.main failed"),
+                 ("r2 same model", None, None, [self.PAIR_RUNS[0]] * 2 + list(self.PAIR_RUNS[2:]), False, False,
+                  "model of reviewer.main"),
+                 ("h same family", None, None, list(self.PAIR_RUNS[:3]) + [("claude-code", "claude-sonnet-5-5"),
+                                                                           self.PAIR_RUNS[4]], True, False,
+                  "family of architect.main"),
+                 ("v same model", None, None, list(self.PAIR_RUNS[:4]) + [("agy", "gemini-4-neon")], True, False,
+                  "model of reviewer.second"),
+                 ("h unknown id", swap(3, {"corrections": [{"id": "S7", "note": "x"}]}), None, None, True, False,
+                  "each names one"),
+                 ("v fails", None, ("done",) * 4 + ("failed",), None, True, False, "reviewer.third failed"),
+                 ("a fails", None, ("done", "done", "failed", "cancelled", "done"), None, True, False,
+                  "architect.main failed")]
+        projects.save_project({"name": "pr1-other", "repo": str(self.d), "tags": [], **config.PROJECT_DEFAULTS})
+        for n, (name, blocks, status, runs, review, sugg, why) in enumerate(cases):
+            with self.subTest(name):
+                rid = f"20261224-0000{n:02d}-reporter-0f02"
+                if name in ("a fails", "r1 failed"):  # job 5 then answers only P3, or only the suggestions
+                    blocks = swap(4, {"verdicts": [agree(i) for i in (("P3",) if name == "a fails" else ("S1", "S2", "S3"))]})
+                self._pair(cfg, rec, rid, blocks, status or ("done",) * 5, runs or self.PAIR_RUNS)
+                facts = pair.pair_facts("pr2", rid, rec, cfg)
+                self.assertEqual((facts["review"]["available"], facts["suggestions"]["available"]), (review, sugg))
+                self.assertIn(why, facts["review"].get("why") or facts["suggestions"].get("why") or "")
+                if name == "v fails":  # R2's addition shows, not reviewed, with no reviewer
+                    self.assertEqual([(p["id"], p["verdict"], p["verdict_by"]) for p in facts["review"]["problems"]][2:],
+                                     [("P3", None, None)])
+                if name == "a fails":
+                    self.assertEqual(facts["review"]["problems"][2]["verdict"], "agree")
+                if name == "r1 failed":  # the suggestions still come, with no problem list
+                    st = pair.stages("pr2", rid, rec, cfg)
+                    self.assertEqual((pair.stage_input(2, st, rec)["review"], pair.stage_input(2, st, rec)["problems"]),
+                                     ("not available", []))
+        rid = "20261224-000099-reporter-0f02"  # the review unchecked: the suggestions get its list, unverified
+        self._pair(cfg, rec, rid, r2([agree("P1")]))
+        st = pair.stages("pr2", rid, rec, cfg)
+        self.assertEqual((pair.stage_input(2, st, rec)["review"], len(pair.stage_input(3, st, rec)["problems"])),
+                         ("unverified", 2))
+        self.assertEqual(pair.stage_input(4, st, rec)["answer"], ["S1", "S2", "S3"])
+        with open(config.JOBS / "pr2" / rec["pair"][0] / "job.json", "r+") as f:  # a child that does not match
+            job = json.load(f)
+            f.seek(0); f.truncate(); json.dump({**job, "parent": "20261224-000000-reporter-ffff"}, f)
+        self.assertEqual(pair.stages("pr2", rid, rec, cfg)[0]["status"], "failed")
 
     def _reporter(self, cfg, rec, rid, block):
         """A finished reporter job of rec's branch with its provenance record: (dir, job)."""
