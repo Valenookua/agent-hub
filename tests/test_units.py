@@ -1044,6 +1044,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
   pending.get(url)(body);pending.delete(url);await settle()};
  const tFind=(e,f)=>f(e)?e:(e.children||[]).filter(c=>c&&typeof c==='object').map(c=>tFind(c,f)).find(Boolean)||null;
  const frame=()=>tFind($('#detail'),e=>e.className==='canvas');
+ const link=()=>tFind($('#detail'),e=>e.text==='Open in new window');
  const V=(n,head)=>({id:'20261224-10000'+n+'-reporter-000'+n,branch:'A',head:head.repeat(40),built:'2026-12-24T10:00:0'+n});
  const OV={tasks:{total:0,done:0,rejected:0,open:0},usage:{}};
  data={projects:[{name:'p'}],jobs:[],tasks:[]};F.branch.p='A';sel={project:'p',overview:true};
@@ -1054,17 +1055,20 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
  const f=frame();
  assert.deepEqual(Object.entries(f.attrs),[['sandbox','allow-scripts'],['referrerpolicy','no-referrer'],['allow','fullscreen'],
   ['src','/canvas/p/20261224-100001-reporter-0001/en/index.html']]);  // sandbox first, src last
+ assert.deepEqual(Object.entries(link().attrs),[['target','_blank'],['rel','noopener noreferrer'],['href',f.attrs.src]]);
  assert.match($('#detail').textContent,/report of aaaaaaaaaaaa · built 2026-12-24T10:00:01 · 1 of 1/);
  await loadDetail();assert(![...pending.keys()].some(u=>u.startsWith('/api/reports')));  // within 30 s: no refetch
- CV.at=0;loadDetail();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
+ const l1=link();CV.at=0;loadDetail();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
  assert.equal(frame(),f);assert.match(f.attrs.src,/reporter-0001/);  // the version being read stays
+ assert.equal(link(),l1);assert.equal(l1.attrs.href,f.attrs.src);  // and so does its link
  const newest=tFind($('#detail'),e=>e.text==='open newest');assert(newest);assert.match($('#detail').textContent,/newer: bbbbbbbbbbbb/);
  newest.onclick();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
- assert.notEqual(frame(),f);assert.match(frame().attrs.src,/reporter-0002\/en\//);
+ assert.notEqual(frame(),f);assert.match(frame().attrs.src,/reporter-0002\/en\//);assert.equal(link().attrs.href,frame().attrs.src);
  const ls=tFind($('#detail'),e=>e.value==='en'&&e.onchange);ls.value='uk';ls.onchange();
  assert.match(frame().attrs.src,/reporter-0002\/uk\/index.html$/);assert.equal(store['agenthub.canvaslang'],'uk');
+ assert.equal(link().attrs.href,frame().attrs.src);assert.equal(link().attrs.rel,'noopener noreferrer');
  F.branch.p='B';loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:true,versions:[]});
- assert.match($('#detail').textContent,/agent report B/);assert.equal(frame(),null);
+ assert.match($('#detail').textContent,/agent report B/);assert.equal(frame(),null);assert.equal(link(),null);
  loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:false,versions:[]});
  assert.match($('#detail').textContent,/run bin\/install.sh/);
  tFind($('#detail'),e=>e.text==='Overview').onclick();await answer('/api/overview?project=p&days=&branch=B',OV);

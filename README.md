@@ -170,6 +170,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 - Reading:
   - in the web panel, a branch's overview has a **Canvas** tab next to Overview. It shows the newest version in an iframe with `sandbox="allow-scripts"`, `referrerpolicy="no-referrer"` and no messages in or out;
   - the tab keeps the version you are reading: a newer one only adds an "open newest" button. The language (en / uk) is remembered;
+  - "Open in new window" next to the en / uk switch opens the page the frame shows (same version and language, the same `/canvas/…` URL) in a new tab with `target="_blank"` and `rel="noopener noreferrer"`. The page keeps its own headers there, so it is still sandboxed with an opaque origin; no new route, and no tour step is carried over (the panel cannot read the frame);
   - without a report it says how to make one, or that the renderer is not installed.
 - Serving:
   - `/canvas/<project>/<reporter-id>/<en|uk>/index.html` serves only published versions with a matching provenance record, through real folders and regular files; anything else is 404;

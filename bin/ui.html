@@ -589,9 +589,11 @@ async function loadCanvas(p,b,pj,force,request){const k='c'+p+'|'+b;
   'The Canvas renderer is not installed; run bin/install.sh'));
  CV.id=v.id;const src=()=>'/canvas/'+encodeURIComponent(p)+'/'+v.id+'/'+CV.lang+'/index.html',ls=el('select'),info=el('div','statsbar');
  for(const l of ['en','uk'])ls.append(new Option(l,l));ls.value=CV.lang;
- ls.onchange=()=>{CV.lang=ls.value;localStorage.setItem('agenthub.canvaslang',CV.lang);CV.frame.setAttribute('src',src())};
+ // the same served page in a tab of its own: it keeps its sandbox CSP; no tour step is known here (the frame is opaque)
+ const open=el('a','','Open in new window');for(const [a,x] of [['target','_blank'],['rel','noopener noreferrer'],['href',src()]])open.setAttribute(a,x);
+ ls.onchange=()=>{CV.lang=ls.value;localStorage.setItem('agenthub.canvaslang',CV.lang);CV.frame.setAttribute('src',src());open.setAttribute('href',src())};
  CV.note=el('span');if(newer)CV.note.append(...newerNote(newer));
- info.append(el('span','','report of '+v.head.slice(0,12)+' · built '+(v.built||'?')+' · '+(vs.indexOf(v)+1)+' of '+vs.length),ls,CV.note);
+ info.append(el('span','','report of '+v.head.slice(0,12)+' · built '+(v.built||'?')+' · '+(vs.indexOf(v)+1)+' of '+vs.length),ls,open,CV.note);
  const f=CV.frame=el('iframe','canvas');for(const [a,x] of [['sandbox','allow-scripts'],['referrerpolicy','no-referrer'],['allow','fullscreen'],['src',src()]])f.setAttribute(a,x);
  D.append(info,f)}
 function newerNote(n){const x=el('button','','open newest');x.onclick=()=>{CV.id=n.id;loadDetail(true)};return [el('span','','newer: '+n.head.slice(0,12)),x]}
