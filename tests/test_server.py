@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1943,6 +1944,36 @@ class ServerTest(unittest.TestCase):
         self.h.agent("cancel", rid2)
         self.assertTrue(self.h.wait_status(rid2, "cancelled", 15), self.h.status(rid2))
         self.assertFalse((self.h.hub / "state" / "reports" / "repo" / rid2).exists())
+
+    def test_a_reload_waits_for_the_cancelled_build_so_no_node_outlives_the_server(self):
+        """`agent server reload` while a build has started node but not yet recorded it (held open here by a slow
+        Timer, test only): the server joins the build, which then kills node, before it exits."""
+        _, st = self._report_setup()
+        self.h.stop()
+        mark = self.h.tmp / "window"
+        hold = ("; import threading as T, types, time, pathlib; n = [0]; r.threading = types.SimpleNamespace(Timer="
+                f"lambda *a: (n.append(1), len(n) == 3 and (pathlib.Path({str(mark)!r}).touch(), time.sleep(3)), "
+                "T.Timer(*a))[-1])")  # the second node run (the check, after the probe)
+        (st / "sleep").write_text("30")
+        self.h.start(pre=self.pre + hold)
+        self._report()
+        calls = lambda: [json.loads(l) for l in (st / "calls.jsonl").read_text().splitlines()] \
+            if (st / "calls.jsonl").exists() else []
+        end = time.time() + 30
+        while not (mark.exists() and len(calls()) >= 2) and time.time() < end:
+            time.sleep(0.05)
+        pid = calls()[-1]["pid"]
+        try:
+            self.h.server.send_signal(signal.SIGHUP)
+            self.assertEqual(self.h.server.wait(timeout=30), 3)
+            self.h.server = None
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        finally:
+            try:
+                os.killpg(pid, signal.SIGKILL)  # a node that outlived the server
+            except OSError:
+                pass
 
     def test_agent_report_with_the_real_renderer(self):
         if not os.environ.get("AGENT_CANVAS_ZIP") or not shutil.which("node"):

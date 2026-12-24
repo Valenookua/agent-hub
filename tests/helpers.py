@@ -153,7 +153,7 @@ from pathlib import Path
 from urllib.parse import quote
 state = Path({STATE!r})
 with open(state / "calls.jsonl", "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")
+    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ), "pid": os.getpid()}) + "\\n")
 flag = lambda n: (state / n).exists()
 if flag("old-node"):  # a node without the stable --permission flag
     print(sys.argv[0] + ": bad option: --permission")

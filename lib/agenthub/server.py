@@ -745,8 +745,8 @@ def serve():
         for r in running:
             for f in r["files"]:
                 f.close()
-            if r.get("build"):  # status stays running: the next server builds again
-                r["build"].cancel()
+            if r.get("build"):  # status stays running: the next server builds again; join: no node outlives it
+                r["build"].cancel(); r["build"].join(5)
         PIDFILE.unlink(missing_ok=True)
         log(f"reload: exiting, {len(running)} running job(s) left for the next server to adopt")
         sys.exit(3)  # non-zero: launchd (KeepAlive SuccessfulExit=false) starts the new code at once
