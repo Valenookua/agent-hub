@@ -1992,9 +1992,23 @@ class ServerTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", str(tdir / bad))
                 self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md"), str(tdir / bad)])
+        z = tdir / "2026-12-24-z.md"
+        (tdir / "link.md").symlink_to(z)
+        for bad in (tdir / "link.md", tdir / ".." / "tasks" / z.name):
+            with self.subTest(bad=bad):
+                r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", bad)
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md"), str(z)])
         self.assertIn(f"Families: prefer anthropic — orchestrator {o}", (tdir / "2026-12-24-x.md").read_text())
         r = orch("Deliver tasks/2026-12-24-z.md", "--inputs", str(tdir / "2026-12-24-x.md"))  # given: kept as given
         self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md")])
+        alias = self.h.tmp / "linked-hub"
+        alias.symlink_to(self.h.hub, target_is_directory=True)
+        self.h.env["AGENT_HUB"] = str(alias)
+        try:
+            r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", z)
+            self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(alias / z.relative_to(self.h.hub))])
+        finally:
+            self.h.env["AGENT_HUB"] = str(self.h.hub)
         for task in (f"Deliver {other / '2026-12-24-y.md'}", "Deliver tasks/2026-12-24-y.md", "Deliver it"):
             with self.subTest(task=task):
                 r = orch(task)

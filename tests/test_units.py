@@ -3766,7 +3766,8 @@ class Reports(unittest.TestCase):
             self.addCleanup(shutil.rmtree, t.parent, ignore_errors=True)
         for t in (tasks, other, self.d / "logs" / "tp1" / "tasks", tasks / "sub.md"):
             t.mkdir(parents=True)
-        for f in (tasks / "a.md", other / "b.md", self.d / "logs" / "tp1" / "tasks" / "a.md", tasks / "real.txt"):
+        for f in (tasks / "a.md", other / "b.md", self.d / "logs" / "tp1" / "tasks" / "a.md", tasks / "real.txt",
+                  tasks / "odd.md\n"):
             f.write_text("# t\n")
         (tasks / "link.md").symlink_to(tasks / "a.md")
         (tasks / "out.md").symlink_to(other / "b.md")
@@ -3779,7 +3780,8 @@ class Reports(unittest.TestCase):
                             (f"{tasks}/../tasks/a.md", None), ("tasks/../tasks/a.md", None), ("tasks/x/a.md", None),
                             ("tasks/link.md", None), (str(tasks / "out.md"), None), ("tasks/sub.md", None),
                             ("tasks/real.txt", None), ("a.md", None), ("logs/tp1/tasks/a.md", None), (None, None),
-                            ("~nobody-here/a.md", None), (f"{tasks}/a\x00.md", None), ("tasks/a\x00.md", None)]:
+                            ("~nobody-here/a.md", None), (f"{tasks}/a\x00.md", None), ("tasks/a\x00.md", None),
+                            ("tasks/odd.md\n", None)]:
                 with self.subTest(p=p):
                     self.assertEqual(jobs.project_task_file("tp1", p), want)
         self.assertEqual(jobs.task_refs("Brief: `tasks/a.md`. Also (/x/tasks/b.md), '~/t/c.md', \"tasks/d.md\"! "
@@ -3819,7 +3821,7 @@ class Reports(unittest.TestCase):
         self._job_dir("rt1", o2, {"id": o2, "role": "orchestrator", "branch": "feat/other", "inputs": [t("c.md")],
                                   **common}, "done")  # neither on the branch nor a parent of a branch job
         self._job_dir("rt1", o3, {"id": o3, "role": "orchestrator", "branch": "feat/sum", "inputs": [
-            t("d.md"), str(config.LOGS / "rt9" / "tasks" / "x.md")], **common}, "done")
+            "tasks/d.md", str(config.LOGS / "rt9" / "tasks" / "x.md")], **common}, "done")
         self._job_dir("rt1", imp, {"id": imp, "role": "implementer", "parent": o1, "branch": "feat/sum", **common}, "done")
         self._job_dir("rt1", rv, {"id": rv, "role": "reviewer", "parent": "20261224-000000-orchestrator-ffff",
                                   "branch": "feat/sum", **common}, "done")  # a forged parent: no such job here

@@ -46,10 +46,16 @@ def project_task_file(project, p):
                 return None
         else:
             return None
-        ok = TASK_NAME.match(name) and stat.S_ISREG(os.lstat(tasks / name).st_mode)
+        ok = TASK_NAME.fullmatch(name) and stat.S_ISREG(os.lstat(tasks / name).st_mode)
     except (OSError, ValueError):
         return None
     return str(tasks / name) if ok else None
+
+
+def project_job_tasks(project, job):
+    """Validated task paths in the job's input order."""
+    inputs = job.get("inputs")
+    return [f for p in inputs if (f := project_task_file(project, p))] if isinstance(inputs, list) else []
 
 
 def task_refs(text):

@@ -314,8 +314,7 @@ def report_tasks(project, pairs, root=None):
     ids = [root] if root else sorted({i for x, j in pairs if j.get("role") != "reporter"
                                       for i in (x.name, j.get("parent")) if isinstance(i, str)})
     orchs = [jobs[i] for i in ids if (jobs.get(i) or {}).get("role") == "orchestrator"]
-    return list(dict.fromkeys(f for j in orchs for t in (j["inputs"] if isinstance(j.get("inputs"), list) else [])
-                              if (f := project_task_file(project, t))))
+    return list(dict.fromkeys(f for j in orchs for f in project_job_tasks(project, j)))
 
 
 def branch_findings(project, rec):
