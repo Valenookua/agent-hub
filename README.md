@@ -136,7 +136,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 
 - `agent ui` — web panel at http://127.0.0.1:8765/ (read-only, local only): the job tree per project with status, model, duration and cost; per job the result, turns, prompt and a live activity log; a Branches view lists the branches jobs ran on with their tasks, time, cost and local git state (open · ahead N · signed / unsigned / mixed — signed = signature present, not verified; gone; rejected). Port: `AGENT_UI_PORT`, `0` turns it off.
   Hierarchy: project → task (brief from `logs/<project>/tasks/`, a click shows the file) → orchestrator → steps by role. Several attempts of one role (other harnesses, retries) fold into one row like `implementer ×4` with a chip per attempt. A job continued with `agent reply` appears once per turn, where that turn ran. Jobs without a brief go to "Other jobs".
-  Task view: pipeline progress, flow graph, findings, resources; needs-attention panel, search and filters, browser notifications, role statistics, quota bar. Per project a branch filter shows only the tasks and jobs on a branch (a job records one branch when it first starts: `--branch`, else the checkout; its later turns and fallbacks stay on it; older jobs fall back to their worktree or task file, else "unknown"), and a click on the project's name opens its overview: totals over its tasks for a period as `agent usage` counts them, per model and per role, with the findings table of `agent stats --project`, optionally for one branch. Markdown in results, turns and prompts ("raw text" shows the plain text). The page is `bin/ui.html`, read on every request: panel edits need no restart.
+  Task view: pipeline progress, flow graph, findings, resources; needs-attention panel, search and filters, browser notifications, role statistics, quota bar. Per project a branch filter shows only the tasks and jobs on a branch (a job records one branch when it first starts: `--branch`, else the checkout; its later turns and fallbacks stay on it; older jobs fall back to their worktree or task file, else "unknown"), and a click on the project's name opens its overview: totals over its tasks for a period as `agent usage` counts them, per model and per role, with the findings table of `agent stats --project`, optionally for one branch. With a branch picked, the overview's **Canvas** tab shows the branch's report (see Canvas reports). Markdown in results, turns and prompts ("raw text" shows the plain text). The page is `bin/ui.html`, read on every request: panel edits need no restart.
 - The **Live** tab — the harness's live stream (SSE): commands, their output, model messages, edits, errors; "follow" keeps the scroll at the bottom.
 - `agent tail <id>` — the same in the terminal, in colour (`--new` only new lines, `--no-color`); exits when the job ends.
 - `agent wait <id>` for an orchestrator shows its `progress.md` and child jobs.
@@ -156,7 +156,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
   - names of other projects and of work organisations or folders are refused, naming only the field.
 - Build:
   - the renderer pinned in `config/canvas.json` is checked against its digest before every run;
-  - it runs under `/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)'` and Node's permission model (`--permission`, Node ≥ 22.13; tested with 24.10): it may read the renderer and its staging folder and write only that folder; no child processes or workers;
+  - it runs under `/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)'` and Node's permission model (the stable `--permission` flag: Node ≥ 22.13 or ≥ 23.5, tested with 24.10; an older node refuses the build, there is no `--experimental-permission` fallback): it may read the renderer and its staging folder and write only that folder; no child processes or workers;
   - a probe under the same sandbox checks both before every build. If `sandbox-exec` is missing or cannot apply its profile, or the probe fails, the build is refused; there is no unsandboxed fallback;
   - the environment is minimal; each run has 60 s and 64 KiB of output, the whole build 150 s;
   - the build runs in a server thread, so other jobs go on meanwhile.
@@ -164,6 +164,15 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
   - one rename into `state/reports/<project>/<reporter-id>/` (`meta.json`, `en|uk/review.json`, `en|uk/index.html`), never replaced;
   - a failed build keeps earlier versions; the job ends `blocked` with a short, scrubbed excerpt, and the full capped output goes to `diagnostics/<id>.log`;
   - `agent reply <id> "…"` lets the reporter fix its block, and the server rebuilds under the same id.
+- Reading:
+  - in the web panel, a branch's overview has a **Canvas** tab next to Overview. It shows the newest version in an iframe with `sandbox="allow-scripts"`, `referrerpolicy="no-referrer"` and no messages in or out;
+  - the tab keeps the version you are reading: a newer one only adds an "open newest" button. The language (en / uk) is remembered;
+  - without a report it says how to make one, or that the renderer is not installed.
+- Serving:
+  - `/canvas/<project>/<reporter-id>/<en|uk>/index.html` serves only published versions with a matching provenance record, through real folders and regular files; anything else is 404;
+  - those pages get their own headers: a `Content-Security-Policy` that allows only inline script and style, no connections or frames, `frame-ancestors 'self'` and `sandbox allow-scripts`, plus `nosniff`, `no-referrer` and `no-store`;
+  - `/api/reports?project=&branch=` lists a branch's versions;
+  - every `/api/` request with a foreign `Origin` (also `null`) or cross-site `Sec-Fetch-Site` is refused; local clients without these headers still work.
 - The renderer is installed by `bin/install.sh`: download, ZIP and renderer digests, plain members only. Offline or with a mismatching ZIP it only warns, and an installed good version is kept.
 
 ## Restarts and recovery
