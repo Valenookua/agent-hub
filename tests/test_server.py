@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 
 import memory_challenge as mc
-from helpers import AGENT, Hub, write_doubles
+from helpers import AGENT, LONG_RV, Hub, seed_long_branch, write_doubles
 
 HARNESSES = ["codex", "agy", "opencode"]
 
@@ -1975,16 +1975,142 @@ class ServerTest(unittest.TestCase):
             except OSError:
                 pass
 
-    def test_agent_report_with_the_real_renderer(self):
-        if not os.environ.get("AGENT_CANVAS_ZIP") or not shutil.which("node"):
-            self.skipTest("needs AGENT_CANVAS_ZIP (the real renderer ZIP) and node")
-        self._report_setup(real=True)
+    def test_orchestrators_get_the_task_file_their_task_names(self):
+        tdir, other = self.h.hub / "logs" / "repo" / "tasks", self.h.hub / "logs" / "elsewhere" / "tasks"
+        for t, n in ((tdir, "2026-12-24-x.md"), (tdir, "2026-12-24-z.md"), (other, "2026-12-24-y.md")):
+            t.mkdir(parents=True, exist_ok=True)
+            (t / n).write_text("# T\n")
+        orch = lambda task, *extra: self.h.agent("delegate", "orchestrator", "--repo", self.h.repo, "--harness", "codex",
+                                                 "--model", "m", "--task", task, *extra)
+        calc = str(self.h.repo / "calc.py")  # an unrelated explicit input does not stop the inference
+        r = orch("Deliver `tasks/2026-12-24-x.md`.", "--inputs", calc, "--prefer", "claude")
+        o = r.stdout.strip()
+        self.assertEqual(self.h.job(o)["inputs"], [str(tdir / "2026-12-24-x.md"), calc])
+        self.assertNotIn("no task file", r.stderr)
+        (tdir / "dir.md").mkdir()
+        for bad in ("missing.md", "dir.md"):  # an invalid entry in the tasks folder: the named task comes first
+            with self.subTest(bad=bad):
+                r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", str(tdir / bad))
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md"), str(tdir / bad)])
+        z = tdir / "2026-12-24-z.md"
+        (tdir / "link.md").symlink_to(z)
+        for bad in (tdir / "link.md", tdir / ".." / "tasks" / z.name):
+            with self.subTest(bad=bad):
+                r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", bad)
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md"), str(z)])
+        self.assertIn(f"Families: prefer anthropic — orchestrator {o}", (tdir / "2026-12-24-x.md").read_text())
+        r = orch("Deliver tasks/2026-12-24-z.md", "--inputs", str(tdir / "2026-12-24-x.md"))  # given: kept as given
+        self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(tdir / "2026-12-24-x.md")])
+        alias = self.h.tmp / "linked-hub"
+        alias.symlink_to(self.h.hub, target_is_directory=True)
+        self.h.env["AGENT_HUB"] = str(alias)
+        try:
+            r = orch("Deliver tasks/2026-12-24-x.md", "--inputs", z)
+            self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [str(alias / z.relative_to(self.h.hub))])
+        finally:
+            self.h.env["AGENT_HUB"] = str(self.h.hub)
+        for task in (f"Deliver {other / '2026-12-24-y.md'}", "Deliver tasks/2026-12-24-y.md", "Deliver it"):
+            with self.subTest(task=task):
+                r = orch(task)
+                self.assertIn("warning: no task file of repo in --inputs or named in --task", r.stderr)
+                self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [])
+        r = self.h.agent("delegate", "explorer", "--repo", self.h.repo, "--harness", "codex", "--model", "m",
+                         "--task", "Map tasks/2026-12-24-x.md")  # other roles: unchanged
+        self.assertEqual(self.h.job(r.stdout.strip())["inputs"], [])
+        self.assertNotIn("no task file", r.stderr)
+
+    def test_inputs_edited_during_a_turn_survive_it_and_a_reply(self):
+        self.h.env["FAKE_SLOW"] = "2"
+        self.h.start()
+        i = self.h.delegate("explorer", "codex", "m", "SLOWME look")
+        self.assertTrue(self.h.wait_status(i, "running"))
+        f, tmp = self.h.job_dir(i) / "job.json", self.h.tmp / "job.json"
+        tmp.write_text(json.dumps({**json.loads(f.read_text()), "inputs": ["/hand/edited.md"]}))
+        os.replace(tmp, f)  # a hand edit while the turn runs
+        self.h.wait(i)
+        self.assertEqual((self.h.status(i), self.h.job(i)["inputs"]), ("done", ["/hand/edited.md"]))
+        note = self.h.tmp / "note.md"
+        note.write_text("x")
+        self.h.agent("reply", i, "go on", "--inputs", note)
+        self.h.wait(i)
+        self.assertEqual((self.h.status(i), self.h.job(i)["turn"], self.h.job(i)["inputs"]), ("done", 2, ["/hand/edited.md"]))
+        self.assertIn(f"- {note}", (self.h.job_dir(i) / "history" / "turn-2-request.md").read_text())
+        self.assertNotIn(str(note), (self.h.job_dir(i) / "prompt.md").read_text())
+
+    def test_reporters_show_in_the_tasks_of_the_branch_orchestrators(self):
+        import socket
+        import urllib.request
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
+        self.h.env["AGENT_UI_PORT"] = str(port)
+        g, _ = self._report_setup()
+        tdir, jdir = self.h.hub / "logs" / "repo" / "tasks", self.h.hub / "state" / "jobs"
+        tdir.mkdir(parents=True)
+        (self.h.hub / "logs" / "else" / "tasks").mkdir(parents=True)
+        for f in (tdir / "a.md", tdir / "b.md", tdir / "c.md", self.h.hub / "logs" / "else" / "tasks" / "e.md"):
+            f.write_text("# T\n")
+        o1, o2, imp, rv, forged = ("20261224-000000-orchestrator-0b01", "20261224-000001-orchestrator-0b02",
+                                   "20261224-000100-implementer-0b01", "20261224-000200-reviewer-0b01",
+                                   "20261224-000000-orchestrator-0b09")
+        common = {"repo": str(self.h.repo), "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        for p, i, job in [("repo", o1, {"role": "orchestrator", "branch": "feat/sum", "inputs": [
+                              str(tdir / "a.md"), str(tdir / "b.md")]}),
+                          ("repo", o2, {"role": "orchestrator", "branch": "feat/other", "inputs": [str(tdir / "c.md")]}),
+                          ("repo", imp, {"role": "implementer", "parent": o1, "branch": "feat/sum"}),
+                          ("repo", rv, {"role": "reviewer", "parent": forged, "branch": "feat/sum"}),
+                          ("else", forged, {"role": "orchestrator", "branch": "feat/sum", "inputs": [
+                              str(self.h.hub / "logs" / "else" / "tasks" / "e.md")]})]:  # another project's job
+            (jdir / p / i).mkdir(parents=True)
+            (jdir / p / i / "job.json").write_text(json.dumps({"id": i, "project": p, **common, **job}))
+            (jdir / p / i / "status").write_text("done")
+        rid = self._report()  # the branch form
+        self.assertTrue(self.h.wait_status(rid, "done", 30), self.h.result(rid))
+        g("checkout", "-q", "feat/sum")
+        (self.h.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        g("commit", "-qam", "fix: order")
+        g("checkout", "-q", "-")
+        rid2 = self.h.agent("report", o1).stdout.strip()  # the orchestrator form, for the new head
+        self.assertTrue(self.h.wait_status(rid2, "done", 30), self.h.result(rid2))
+        for _ in range(50):
+            try:
+                api = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs", timeout=1).read())
+                break
+            except OSError:
+                time.sleep(0.1)
+        by = {j["id"]: j for j in api["jobs"]}
+        for r in (rid, rid2):
+            with self.subTest(reporter=r):
+                self.assertEqual((by[r]["task_file"], by[r]["task_files"], by[r]["parent"]), ("a.md", ["a.md", "b.md"], None))
+                self.assertEqual([Path(x).name for x in self.h.job(r)["inputs"]], ["facts.json", "a.md", "b.md"])
+
+    def _long_report(self, real=False):
+        """A branch with 100 settled findings (helpers.seed_long_branch) reported and published within the limits:
+        duplicates folded and minor findings grouped by the reporter (the fake's canvas_cards), hostile text escaped."""
+        self._report_setup(real)
+        seed_long_branch(self.h.hub / "state" / "jobs" / "repo", "repo")
         rid = self._report()
-        self.assertTrue(self.h.wait_status(rid, "done", 60), self.h.result(rid))
+        self.assertTrue(self.h.wait_status(rid, "done", 120), self.h.result(rid))
+        facts = json.loads((self.h.job_dir(rid) / "facts.json").read_text())
+        self.assertEqual((len(facts["findings"]), sum(f["outcome"] is not None for f in facts["findings"])), (103, 100))
+        r1, r2 = LONG_RV
         for lang in ("en", "uk"):
+            doc = json.loads((self.h.hub / "state" / "reports" / "repo" / rid / lang / "review.json").read_text())
+            self.assertGreater(len(doc["blocks"]), 60)
+            cards = "".join(b["html"] for b in doc["blocks"] if b["kind"] == "comment")
+            for k in (f"{r1}#F1", f"{r2}#F1", f"{r2}#F36", f"{r2}#F16", f"{r2}#F17", f"{r2}#F31", f"{r2}#F35"):
+                self.assertIn(f"<b>{k}</b>", cards)  # folded, attached and grouped findings each have a line
             page = (self.h.hub / "state" / "reports" / "repo" / rid / lang / "index.html").read_text()
             self.assertNotIn("<script>alert(1)", page)
             self.assertIn("\\u003cscript>alert(1)", page)
+
+    def test_agent_report_of_a_long_branch(self):
+        self._long_report()
+
+    def test_agent_report_with_the_real_renderer(self):
+        if not os.environ.get("AGENT_CANVAS_ZIP"):
+            self.skipTest("needs AGENT_CANVAS_ZIP (the real renderer ZIP)")
+        self.assertTrue(shutil.which("node"), "AGENT_CANVAS_ZIP is set, but node is not on PATH")
+        self._long_report(real=True)
 
 
 if __name__ == "__main__":

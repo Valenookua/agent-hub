@@ -1044,6 +1044,7 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
   pending.get(url)(body);pending.delete(url);await settle()};
  const tFind=(e,f)=>f(e)?e:(e.children||[]).filter(c=>c&&typeof c==='object').map(c=>tFind(c,f)).find(Boolean)||null;
  const frame=()=>tFind($('#detail'),e=>e.className==='canvas');
+ const link=()=>tFind($('#detail'),e=>e.text==='Open in new window');
  const V=(n,head)=>({id:'20261224-10000'+n+'-reporter-000'+n,branch:'A',head:head.repeat(40),built:'2026-12-24T10:00:0'+n});
  const OV={tasks:{total:0,done:0,rejected:0,open:0},usage:{}};
  data={projects:[{name:'p'}],jobs:[],tasks:[]};F.branch.p='A';sel={project:'p',overview:true};
@@ -1054,17 +1055,20 @@ class EventSource {constructor(url){this.url=url;sources.push(this)} addEventLis
  const f=frame();
  assert.deepEqual(Object.entries(f.attrs),[['sandbox','allow-scripts'],['referrerpolicy','no-referrer'],['allow','fullscreen'],
   ['src','/canvas/p/20261224-100001-reporter-0001/en/index.html']]);  // sandbox first, src last
+ assert.deepEqual(Object.entries(link().attrs),[['target','_blank'],['rel','noopener noreferrer'],['href',f.attrs.src]]);
  assert.match($('#detail').textContent,/report of aaaaaaaaaaaa · built 2026-12-24T10:00:01 · 1 of 1/);
  await loadDetail();assert(![...pending.keys()].some(u=>u.startsWith('/api/reports')));  // within 30 s: no refetch
- CV.at=0;loadDetail();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
+ const l1=link();CV.at=0;loadDetail();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
  assert.equal(frame(),f);assert.match(f.attrs.src,/reporter-0001/);  // the version being read stays
+ assert.equal(link(),l1);assert.equal(l1.attrs.href,f.attrs.src);  // and so does its link
  const newest=tFind($('#detail'),e=>e.text==='open newest');assert(newest);assert.match($('#detail').textContent,/newer: bbbbbbbbbbbb/);
  newest.onclick();await answer('/api/reports?project=p&branch=A',{renderer:true,versions:[V(2,'b'),V(1,'a')]});
- assert.notEqual(frame(),f);assert.match(frame().attrs.src,/reporter-0002\/en\//);
+ assert.notEqual(frame(),f);assert.match(frame().attrs.src,/reporter-0002\/en\//);assert.equal(link().attrs.href,frame().attrs.src);
  const ls=tFind($('#detail'),e=>e.value==='en'&&e.onchange);ls.value='uk';ls.onchange();
  assert.match(frame().attrs.src,/reporter-0002\/uk\/index.html$/);assert.equal(store['agenthub.canvaslang'],'uk');
+ assert.equal(link().attrs.href,frame().attrs.src);assert.equal(link().attrs.rel,'noopener noreferrer');
  F.branch.p='B';loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:true,versions:[]});
- assert.match($('#detail').textContent,/agent report B/);assert.equal(frame(),null);
+ assert.match($('#detail').textContent,/agent report B/);assert.equal(frame(),null);assert.equal(link(),null);
  loadDetail(true);await answer('/api/reports?project=p&branch=B',{renderer:false,versions:[]});
  assert.match($('#detail').textContent,/run bin\/install.sh/);
  tFind($('#detail'),e=>e.text==='Overview').onclick();await answer('/api/overview?project=p&days=&branch=B',OV);
@@ -3182,7 +3186,7 @@ class Reports(unittest.TestCase):
         docs = self._docs(cfg, rec, self._src(
             {"id": "T1", "kind": "text", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
             tours=[{"id": "walk", "steps": [{"caption": {"en": "Here.", "uk": "Тут."}, "focus": ["C1:2", ["C1", 1, 2]]}]}],
-            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"rows": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
+            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"columns": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
         en, uk = docs["en"], docs["uk"]
         self.assertEqual((en["format"], en["id"], en["title"], uk["title"]),
                          ("canvas-review/1", f"report-{rec['head'][:12]}", "Sum fix", "Виправлення суми"))
@@ -3218,7 +3222,13 @@ class Reports(unittest.TestCase):
                  ({"blocks": [e1(text={"en": "a", "uk": "\ud800"})]}, "blocks[0].text.uk: must be valid Unicode"),
                  ({"blocks": [e1(text={"en": "a"})]}, "blocks[0].text"), ({"blocks": [e1(title=["x"])]}, ".title"),
                  ({"blocks": [e1(text={"en": "a", "uk": "x" * 8001})]}, "blocks[0].text.uk"),
-                 ({"blocks": [e1(id=f"E{i}") for i in range(61)]}, "blocks: 1 to 60"), ({"blocks": []}, "blocks"),
+                 ({"blocks": [e1(id=f"E{i}") for i in range(121)]}, "blocks: 1 to 120"), ({"blocks": []}, "blocks"),
+                 ({"layout": {f"E{i}": {"x": 0, "y": 0} for i in range(121)}}, "layout"),
+                 ({"arrange": {"columns": [["E1"]] * 121}}, "arrange: rows and columns"),
+                 ({"arrange": {"rows": [["E1"] * 121]}}, "arrange: rows and columns"),
+                 ({"arrange": {"rows": [["E1"]], "near": {"C1": "E1:2"}}},
+                  "arrange.near.C1: E1 is not in arrange.columns"),  # the server says so before any renderer run
+                 ({"arrange": {"columns": [["E1"]], "near": {"C1": "E9"}}}, "arrange.near.C1: E9 is not in"),
                  ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a"}, "focus": ["E1"]}]}]},
                   "tours[0].steps[0].caption"),
                  ({"tours": [{"id": "t", "steps": [{"caption": "a", "focus": ["E1"]}]}]}, "tours[0].steps[0].caption"),
@@ -3231,6 +3241,9 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, src)
                 self.assertIn(field, str(cm.exception))
+        ids = [f"E{i}" for i in range(120)]  # at the limits: 120 blocks, positions, columns and ids per column
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [e1(id=i) for i in ids], "layout": {
+            i: {"x": 0, "y": 0} for i in ids}, "arrange": {"columns": [ids] + [[i] for i in ids[1:]]}})["en"]["blocks"]), 120)
 
     def test_code_excerpts_come_only_from_regular_text_files_at_the_recorded_head(self):
         cfg, rec, g = self._inputs("in3")
@@ -3257,9 +3270,14 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, {"blocks": [block]})
                 self.assertIn(field, str(cm.exception))
+        self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 21)]})  # 20 × 200 = 4000 lines
         with self.assertRaises(report.Refused) as cm:
-            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 12)]})
-        self.assertIn("2000 code lines", str(cm.exception))
+            self._docs(cfg, rec, {"blocks": [code("big.py", runs, i) for i in range(1, 22)]})
+        self.assertIn("blocks[20]: past the budget of 60 code blocks and 4000 code lines", str(cm.exception))
+        self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 61)]})  # 60 code blocks
+        with self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 62)]})
+        self.assertIn("blocks[60]: past the budget", str(cm.exception))
         self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs)]})["en"]["blocks"][0]["segments"]), 8)
         self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
         g("checkout", "-q", "--orphan", "other"); g("commit", "-qm", "unrelated")
@@ -3318,6 +3336,74 @@ class Reports(unittest.TestCase):
         finally:
             config.LOCAL_FILE.write_text("{}")
             (config.PROJECTS / "secretproj.json").unlink()
+
+    def test_a_work_project_may_name_its_own_organisation_and_folder(self):
+        own = self.d / "clientwork"
+        own.mkdir()
+        repo, base, head, g = self._repo("clientwork/app")
+        (repo / "names.py").write_text('ORG = "acme-corp"  # clientwork\n')
+        g("add", "."); g("commit", "-qm", "names")
+        rec = {"branch": "feat/sum", "base": base, "head": g("rev-parse", "HEAD")}
+        cfg = self._project("pv1", repo, tags=("work",))
+        self._project("secretproj", self.d)
+        self.addCleanup((config.PROJECTS / "secretproj.json").unlink)
+        self.addCleanup(config.LOCAL_FILE.write_text, "{}")
+        policy = lambda *paths: config.LOCAL_FILE.write_text(json.dumps({"work": {
+            "github_orgs": ["ACME-corp", "rival-org"], "paths": [str(own), str(self.d / "rivalwork"), *paths]}}))
+        policy()
+        f = self._finding(outcome="fixed", text="`calc.py:2` acme-corp code in clientwork")
+        src = lambda word: self._src({"id": "C2", "kind": "code", "path": "names.py", "lines": [[1, 1]]},
+                                     {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1", "refs": ["C1"],
+                                      "text": {"en": f"about {word} today", "uk": "так"}})
+
+        def names(word, url=None, *more):  # True if the report may name `word` with this origin
+            for r in ("origin", "upstream"):
+                with contextlib.suppress(subprocess.CalledProcessError):
+                    g("remote", "remove", r)
+            if url:
+                g("remote", "add", "origin", url)
+            for a in more:
+                g(*a)
+            try:
+                return bool(self._docs(cfg, rec, src(word), [f]))
+            except report.Refused as e:
+                self.assertNotIn(word.lower(), str(e).lower())
+                self.assertRegex(str(e), "names another project, a work organisation or a work folder|local.json: cannot")
+                return False
+        ok = "git@github.com:acme-corp/app.git"
+        for word in ("acme-corp", "clientwork", str(own), f"{own}/notes"):  # code, ledger and the reporter's text
+            with self.subTest(word=word):
+                self.assertTrue(names(word, ok))
+        for url in ("git@github.com:acme-corp/app", "ssh://git@github.com:22/acme-corp/app.git",
+                    "ssh://git@github.com/Acme-Corp/app/", "https://github.com/acme-corp/app",
+                    "https://x-token:secret@github.com/acme-corp/app.git/"):
+            with self.subTest(url=url):
+                self.assertTrue(names("acme-corp", url))
+        for word, url, *more in [("rival-org", ok), ("rivalwork", ok), ("SecretProj", ok),
+                                 ("rival-org", ok, ["remote", "add", "upstream", "https://github.com/rival-org/app"]),
+                                 ("rival-org", ok, ["config", "remote.origin.pushurl", "git@github.com:rival-org/app"]),
+                                 ("acme-corp", ok, ["config", "--add", "remote.origin.url", "git@github.com:acme-corp/x"]),
+                                 ("acme-corp", "git@github.com.evil.example:acme-corp/x.git"),
+                                 ("acme-corp", "https://evilgithub.com/acme-corp/x"),
+                                 ("acme-corp", "https://github.com.evil.example/acme-corp/x"),
+                                 ("acme-corp", "https://evil.example?@github.com/acme-corp/x"),
+                                 ("acme-corp", "https://evil.example#@github.com/acme-corp/x"),
+                                 ("acme-corp", "https://evil.example\\@github.com/acme-corp/x"),
+                                 ("acme-corp", "https://gitlab.com/acme-corp/x"), ("acme-corp", None),
+                                 ("acme-corp", "gh:acme-corp/x", ["config", "url.git@github.com:.insteadOf", "gh:"])]:
+            with self.subTest(word=word, url=url, more=more):  # the raw URL counts, never a rewritten one
+                self.assertFalse(names(word, url, *more))
+        self.assertTrue(names("acme-corp", ok))
+        with patch.object(report, "_git", return_value=f"{ok}\r\n".encode()):
+            self.assertTrue(any(p.search("acme-corp") for p in report.private_names(cfg)))
+        self.addCleanup((config.PROJECTS / "acme-corp.json").unlink, missing_ok=True)
+        self._project("acme-corp", self.d / "acme")  # a registered project of that name: refused all the same
+        self.assertFalse(names("acme-corp", ok))
+        (config.PROJECTS / "acme-corp.json").unlink()
+        policy(str(self.d / "elsewhere" / "clientwork"))  # another work folder with the same name
+        self.assertFalse(names("clientwork", ok))
+        config.LOCAL_FILE.write_text("{broken")
+        self.assertFalse(names("acme-corp", ok))
 
     def test_finding_cards_follow_the_ledger(self):
         cfg, rec, g = self._inputs("in5")
@@ -3389,6 +3475,78 @@ class Reports(unittest.TestCase):
         f3["text"] = "`__init__.py:1` was emptied by the fix"  # an empty file has no line to show: the same fallback
         self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
                    [f1, f2, f3])
+
+    def test_a_long_branch_folds_duplicates_and_groups_minor_findings(self):
+        cfg, rec, g = self._inputs("lb1")
+        (Path(cfg["repo"]) / "extra.py").write_text("x = 1\n")  # at head, shown by no code block
+        g("add", "extra.py"); g("commit", "-qm", "extra")
+        rec["head"] = g("rev-parse", "HEAD")
+        helpers.seed_long_branch(config.JOBS / "lb1", "lb1")
+        fs = report.branch_findings("lb1", rec)
+        self.assertEqual((len(fs), sum(f["outcome"] is not None for f in fs)), (103, 100))
+        cards = helpers.canvas_cards([{"id": f"{f['job']}#{f['ref']}", **f} for f in fs])
+        r1, r2 = (lambda n: f"{helpers.LONG_RV[0]}#F{n}"), (lambda n: f"{helpers.LONG_RV[1]}#F{n}")
+        fixed, deferred = next(c for c in cards if c[0] == r2(16)), next(c for c in cards if c[0] == r2(23))
+        self.assertEqual((len(cards), cards[0], cards[1], fixed, deferred),
+                         (62, [r1(1), *map(r2, (36, 37, 38, 39, 40, 1))], [r1(2), r2(2)],
+                          [*map(r2, (16, 17, 18, 19, 20, 21, 22, 31, 32, 33))], [*map(r2, range(23, 31)), r2(34), r2(35)]))
+        card = lambda i, ids: {"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0],
+                               "refs": ["C1"], "text": {"en": "why", "uk": "чому"}}
+        src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)))
+        docs = self._docs(cfg, rec, src(cards), fs)
+        en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
+        self.assertEqual(len(en), 64)  # more than the old 60
+        k0, kf = en[2], en[2 + cards.index(fixed)]
+        self.assertEqual((k0["author"], k0["badge"], k0["label"]), ("a1", "major · fixed", "F1 · major +6"))
+        self.assertEqual(docs["en"]["authors"]["a1"], {"name": "reviewer · codex/m"})
+        self.assertEqual(k0["html"].split("</p>")[:3], [
+            f"<p><b>{r1(1)}</b> major · reviewer · codex/m: `calc.py:2` finding F1 &lt;b&gt; <i>ledger: fixed</i>",
+            f"<p>also raised: <b>{r2(36)}</b> nit · reviewer · codex/m: `calc.py:2` finding F36 &lt;b&gt; "
+            f"<i>ledger: duplicate · attached to {r1(1)}</i>",
+            f"<p>also raised: <b>{r2(37)}</b> nit · reviewer · codex/m: `calc.py:2` finding F37 &lt;b&gt; "
+            f"<i>ledger: duplicate · duplicate of 20261224-000000-reviewer-ffff#F1 · attached to {r1(1)}</i>"])
+        self.assertTrue(k0["html"].endswith(f"<i>ledger: duplicate · duplicate of {r1(1)}</i></p><p>why</p>"))
+        self.assertIn(f"<p>також: <b>{r2(36)}</b> nit · reviewer · codex/m: `calc.py:2` finding F36 &lt;b&gt; "
+                      f"<i>реєстр: duplicate · приєднано до {r1(1)}</i></p>", uk[2]["html"])
+        self.assertEqual((kf["author"], kf["badge"], kf["label"]), ("reporter", "fixed · 10 findings", "10 findings"))
+        self.assertIn(f"<p><b>{r2(17)}</b> minor · reviewer · codex/m: `calc.py:2` finding F17 &lt;b&gt; "
+                      "<i>ledger: fixed</i></p>", kf["html"])
+        self.assertIn(f"<p>also raised: <b>{r2(31)}</b> minor · reviewer · codex/m: `calc.py:2` finding F31 &lt;b&gt; "
+                      f"<i>ledger: duplicate · duplicate of {r2(16)}</i></p><p>also raised", kf["html"])
+        self.assertIn(f"<p>також: <b>{r2(31)}</b>", uk[2 + cards.index(fixed)]["html"])
+        self.assertEqual(en[3]["label"], "F2 · blocker +1")
+        self.assertEqual(set(re.findall(r"</?(\w+)", "".join(b.get("html", "") for b in en + uk))),
+                         {"p", "b", "i", "code"})  # code: the reporter's own `x` markup
+        move = lambda k, to: [[*c, k] if c is to else [x for x in c if x != k] for c in cards]  # to None: off every card
+        loose = [r2(n) for n in range(36, 41)]
+        cases = [([[cards[0][-1], *cards[0][:-1]], *cards[1:]], "blocks[2].finding: a card with several findings starts"),
+                 ([[r1(1), r2(1)], loose, *cards[1:]], "blocks[3].finding: a card with several findings starts"),
+                 ([c + cards[1] if c is fixed else c for c in cards if c is not cards[1]], "blocker and major findings"),
+                 ([c + deferred if c is fixed else c for c in cards if c is not deferred], "with one outcome"),
+                 (move(r2(2), cards[2]), f"blocks[4].finding: {r2(2)} is a duplicate of {r1(2)}: list it"),
+                 ([*move(r2(31), None), [r2(31)]], f"{r2(31)} is a duplicate of {r2(16)}"),
+                 (move(r2(33), deferred), f"{r2(33)} is a duplicate of {r2(18)}"),
+                 ([[*cards[0], r1(1)], *cards[1:]], "blocks[2].finding: one finding id, or a list of different ids"),
+                 ([cards[0], [*cards[1], r1(1)], *cards[2:]], "a finding has more than one card"),
+                 ([cards[0][:-2] + cards[0][-1:], *cards[1:]], f"missing: {r2(40)}"),
+                 ([[r1(1), "nope#F1"], *cards[1:]], "blocks[2].finding: is not a finding"),
+                 ([[r1(1), 7], *cards[1:]], "blocks[2].finding: one finding id")]
+        for cs, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, src(cs), fs)
+                self.assertIn(field, str(cm.exception))
+        for k in (r2(36), r2(41)):  # duplicates of an open finding: that finding needs a card, the duplicate on it
+            fs2 = [{**f, "same_as": r2(41)} if f"{f['job']}#{f['ref']}" == r2(36) else f for f in fs]
+            with self.subTest(open=k), self.assertRaisesRegex(report.Refused, f"{r2(36)} is a duplicate of {r2(41)}"):
+                self._docs(cfg, rec, src(cards if k == r2(36) else [*cards, [r2(41)]]), fs2)
+        self._docs(cfg, rec, src([[x for x in c if x != r2(36)] for c in cards] + [[r2(41), r2(36)]]), fs2)  # on its card
+        for k, i in ((r2(17), cards.index(fixed)), (r2(1), 0), (r2(37), 0)):  # every listed finding's files need refs
+            fs2 = [{**f, "text": "`calc.py:2` and `extra.py:1`"} if f"{f['job']}#{f['ref']}" == k else f for f in fs]
+            with self.subTest(second_file=k):
+                with self.assertRaisesRegex(report.Refused, re.escape(f"blocks[{2 + i}].refs: finding {k} names a "
+                                                                      "location (file 2 in its text)")):
+                    self._docs(cfg, rec, src(cards), fs2)
 
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
         cfg, rec, g = self._inputs("in6")
@@ -3531,13 +3689,14 @@ class Reports(unittest.TestCase):
                  ("not a reporter", "no provenance record"), ("bad head", "no provenance record"),
                  ("bad input", "canvas-report refused: blocks[0].kind"), ("two blocks", "exactly one"),
                  ("no block", "exactly one"), ("not json", "canvas-report refused"), ("no node", "node is not"),
-                 ("bad revs", "not an ancestor")]
+                 ("bad revs", "not an ancestor"), ("bad near", "canvas-report refused: arrange.near.C1: E1 is not in")]
         for i, (case, want) in enumerate(cases):
             with self.subTest(case=case):
-                rid = f"20261224-00000{i}-reporter-00e{i}"
+                rid = f"20261224-0000{i:02}-reporter-00e{i:x}"
                 block = {"bad input": {"blocks": [{"id": "E1", "kind": "html"}]}, "two blocks": "```json canvas-report\n"
                          "{}\n```\n```json canvas-report\n{}\n```", "no block": "no report",
-                         "not json": "```json canvas-report\n{nope\n```"}.get(case, self._src())
+                         "not json": "```json canvas-report\n{nope\n```",
+                         "bad near": self._src(arrange={"rows": [["E1"]], "near": {"C1": "E1"}})}.get(case, self._src())
                 r = {**rec, "head": "nope"} if case == "bad head" else \
                     {**rec, "base": rec["head"], "head": rec["base"]} if case == "bad revs" else rec
                 d, job = self._reporter(cfg, r, rid, block)
@@ -3602,6 +3761,87 @@ class Reports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
         self.assertEqual(out.getvalue().strip(), rid)
+
+    def test_task_paths_stay_in_the_projects_tasks_folder(self):
+        tasks, other = config.LOGS / "tp1" / "tasks", config.LOGS / "tp2" / "tasks"
+        for t in (tasks, other):  # a folder and links named *.md would trouble the other suites' task lists
+            self.addCleanup(shutil.rmtree, t.parent, ignore_errors=True)
+        for t in (tasks, other, self.d / "logs" / "tp1" / "tasks", tasks / "sub.md"):
+            t.mkdir(parents=True)
+        for f in (tasks / "a.md", other / "b.md", self.d / "logs" / "tp1" / "tasks" / "a.md", tasks / "real.txt",
+                  tasks / "odd.md\n"):
+            f.write_text("# t\n")
+        (tasks / "link.md").symlink_to(tasks / "a.md")
+        (tasks / "out.md").symlink_to(other / "b.md")
+        canon = str(tasks / "a.md")
+        with patch.dict(os.environ, {"HOME": str(config.HOME.parent)}):
+            for p, want in [("tasks/a.md", canon), (canon, canon), (os.path.realpath(canon), canon),
+                            ("~/hub/logs/tp1/tasks/a.md", canon), ("tasks/missing.md", None),
+                            (str(other / "b.md"), None), ("tasks/b.md", None),  # another project's task
+                            (str(self.d / "logs" / "tp1" / "tasks" / "a.md"), None),  # the same suffix elsewhere
+                            (f"{tasks}/../tasks/a.md", None), ("tasks/../tasks/a.md", None), ("tasks/x/a.md", None),
+                            ("tasks/link.md", None), (str(tasks / "out.md"), None), ("tasks/sub.md", None),
+                            ("tasks/real.txt", None), ("a.md", None), ("logs/tp1/tasks/a.md", None), (None, None),
+                            ("~nobody-here/a.md", None), (f"{tasks}/a\x00.md", None), ("tasks/a\x00.md", None),
+                            ("tasks/odd.md\n", None)]:
+                with self.subTest(p=p):
+                    self.assertEqual(jobs.project_task_file("tp1", p), want)
+        self.assertEqual(jobs.task_refs("Brief: `tasks/a.md`. Also (/x/tasks/b.md), '~/t/c.md', \"tasks/d.md\"! "
+                                        "[tasks/e.md]; tasks/f.md/notes.txt tasks/g.mdx mytasks/h.md see tasks/i.md:"),
+                         ["tasks/a.md", "/x/tasks/b.md", "~/t/c.md", "tasks/d.md", "tasks/e.md", "tasks/i.md"])
+        self.assertEqual(jobs.task_refs(None), [])
+
+    def test_saves_keep_the_inputs_on_disk(self):
+        d = self.d / "job"
+        d.mkdir()
+        jobs.save_job(d, {"id": "j", "inputs": ["/a.md"], "turn": 1})  # a new job: written as given
+        stale = jobs.load_job(d)
+        (d / "job.json").write_text(json.dumps({**stale, "inputs": ["/a.md", "/edited.md"]}))  # a hand edit
+        for turn in (2, 3):  # the server's in-memory copy is stale, save after save
+            stale["turn"] = turn
+            jobs.save_job(d, stale)
+            self.assertEqual(jobs.load_job(d), {"id": "j", "inputs": ["/a.md", "/edited.md"], "turn": turn})
+        (d / "job.json").write_text(json.dumps({**stale, "inputs": "not a list"}))
+        jobs.save_job(d, {**stale, "inputs": ["/a.md"]})  # unusable inputs on disk: the caller's are written
+        self.assertEqual(jobs.load_job(d)["inputs"], ["/a.md"])
+
+    def test_reporters_get_the_task_files_of_the_branch_orchestrators(self):
+        cfg, rec, _ = self._inputs("rt1")
+        tasks = config.LOGS / "rt1" / "tasks"
+        tasks.mkdir(parents=True)
+        for n in ("a.md", "b.md", "c.md", "d.md"):
+            (tasks / n).write_text("# t\n")
+        (config.LOGS / "rt9" / "tasks").mkdir(parents=True)
+        (config.LOGS / "rt9" / "tasks" / "x.md").write_text("# t\n")
+        o1, o2, o3, imp, rv = ("20261224-000000-orchestrator-0a01", "20261224-000001-orchestrator-0a02",
+                               "20261224-000002-orchestrator-0a03", "20261224-000100-implementer-0a01",
+                               "20261224-000200-reviewer-0a01")
+        common = {"project": "rt1", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        t = lambda n: str(tasks / n)
+        self._job_dir("rt1", o1, {"id": o1, "role": "orchestrator", "branch": "feat/other", "inputs": [
+            t("b.md"), str(self.d / "brief.md"), t("missing.md"), t("a.md"), t("b.md")], **common}, "done")
+        self._job_dir("rt1", o2, {"id": o2, "role": "orchestrator", "branch": "feat/other", "inputs": [t("c.md")],
+                                  **common}, "done")  # neither on the branch nor a parent of a branch job
+        self._job_dir("rt1", o3, {"id": o3, "role": "orchestrator", "branch": "feat/sum", "inputs": [
+            "tasks/d.md", str(config.LOGS / "rt9" / "tasks" / "x.md")], **common}, "done")
+        self._job_dir("rt1", imp, {"id": imp, "role": "implementer", "parent": o1, "branch": "feat/sum", **common}, "done")
+        self._job_dir("rt1", rv, {"id": rv, "role": "reviewer", "parent": "20261224-000000-orchestrator-ffff",
+                                  "branch": "feat/sum", **common}, "done")  # a forged parent: no such job here
+        pairs = report.branch_jobs("rt1", rec)
+        self.assertEqual(report.report_tasks("rt1", pairs), [t("b.md"), t("a.md"), t("d.md")])
+        self.assertEqual(report.report_tasks("rt1", pairs, o1), [t("b.md"), t("a.md")])
+        self.assertEqual(report.report_tasks("rt1", pairs, imp), [])  # not an orchestrator
+        self._renderer()
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(argparse.Namespace(target=o3))
+        d = config.JOBS / "rt1" / out.getvalue().strip()
+        job = jobs.load_job(d)
+        self.assertEqual((job["inputs"], job["parent"]), ([str(d / "facts.json"), t("d.md")], None))
+        self.assertEqual((jobs.job_summary(d, job)["task_file"], jobs.job_summary(d, job)["task_files"]), ("d.md", ["d.md"]))
+        self.assertTrue(job["task"].startswith("Canvas report of feat/sum at "))
+        self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [t("d.md")])
 
     def test_concurrent_agent_reports_queue_one_job_and_rejected_or_incomplete_requests_retry(self):
         """Every `agent report` of a project holds the request lock from the duplicate check to `queued`: two processes

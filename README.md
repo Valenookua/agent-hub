@@ -126,6 +126,8 @@ $EDITOR ~/agent-hub/local.json && bin/install.sh   # first time only: replace th
 agent server install       # the login service (launchd), runs bin/agent from this repository
 ```
 
+Optional, for Canvas reports: Node ≥ 22.13 (or ≥ 23.5) on `PATH` and macOS `sandbox-exec` (built in). install.sh downloads the pinned [context-canvas](https://github.com/progerzua/context-canvas) renderer (see [Canvas reports](#canvas-reports)); without network it only warns, and everything else works.
+
 The first run creates `~/agent-hub` (or `$AGENT_HUB`) and copies `local.example.json` to `local.json` there; later runs leave it alone and stop if it is not valid JSON.
 
 New skill: add `config/skills/<name>.md` with `name` and `description` frontmatter, run `bin/install.sh`.
@@ -135,7 +137,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 ## Watching the agents
 
 - `agent ui` — web panel at http://127.0.0.1:8765/ (read-only, local only): the job tree per project with status, model, duration and cost; per job the result, turns, prompt and a live activity log; a Branches view lists the branches jobs ran on with their tasks, time, cost and local git state (open · ahead N · signed / unsigned / mixed — signed = signature present, not verified; gone; rejected). Port: `AGENT_UI_PORT`, `0` turns it off.
-  Hierarchy: project → task (brief from `logs/<project>/tasks/`, a click shows the file) → orchestrator → steps by role. Several attempts of one role (other harnesses, retries) fold into one row like `implementer ×4` with a chip per attempt. A job continued with `agent reply` appears once per turn, where that turn ran. Jobs without a brief go to "Other jobs".
+  Hierarchy: project → task (brief from `logs/<project>/tasks/`, a click shows the file) → orchestrator → steps by role. Several attempts of one role (other harnesses, retries) fold into one row like `implementer ×4` with a chip per attempt. A job continued with `agent reply` appears once per turn, where that turn ran. Jobs without a brief go to "Other jobs". A job belongs to a task through a task file of the project in its inputs: an orchestrator delegated without one gets the task file its `--task` text names (`tasks/<name>.md`, or that file's full path) as its first input, else `agent delegate` warns; a reporter gets the task files of the orchestrators it reports on. Inputs edited in `job.json` while a job runs survive its later turns; `agent reply --inputs` belong to that turn only.
   Task view: pipeline progress, flow graph, findings, resources; needs-attention panel, search and filters, browser notifications, role statistics, quota bar. Per project a branch filter shows only the tasks and jobs on a branch (a job records one branch when it first starts: `--branch`, else the checkout; its later turns and fallbacks stay on it; older jobs fall back to their worktree or task file, else "unknown"), and a click on the project's name opens its overview: totals over its tasks for a period as `agent usage` counts them, per model and per role, with the findings table of `agent stats --project`, optionally for one branch. With a branch picked, the overview's **Canvas** tab shows the branch's report (see Canvas reports). Markdown in results, turns and prompts ("raw text" shows the plain text). The page is `bin/ui.html`, read on every request: panel edits need no restart.
 - The **Live** tab — the harness's live stream (SSE): commands, their output, model messages, edits, errors; "follow" keeps the scroll at the bottom.
 - `agent tail <id>` — the same in the terminal, in colour (`--new` only new lines, `--no-color`); exits when the job ends.
@@ -146,14 +148,19 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 
 ## Canvas reports
 
+A finished branch can be presented as an interactive one-file report built with [context-canvas](https://github.com/progerzua/context-canvas) (MIT): explanations, code excerpts frozen at the branch head, test output, one card per settled finding and short tours, in English and Ukrainian.
+
+**Pinned version.** `config/canvas.json` fixes the renderer release: currently `v0.1.0-beta.3`, its ZIP URL, the ZIP's `sha256` and the `renderer_sha256` of `canvas-build.mjs`. `bin/install.sh` downloads that ZIP, checks both digests and unpacks it into `~/agent-hub/vendor/context-canvas/<tag>/`; nothing is vendored into this repository and npm is not used. To upgrade, change `tag`, `url` and both digests together (take them from the release's `SHA256SUMS.txt`), run `AGENT_CANVAS_ZIP=<zip> bin/selftest` and `bin/install.sh`. context-canvas is in beta: read its release notes before moving to a newer tag.
+
 `agent report <orchestrator-id|branch>` (the project-owner, after accepting a branch; the branch form uses the project of the current folder) queues a **reporter** for the branch's current head and prints its id. There is one version per head: asking again prints the published URL, or the id of the reporter already queued, running or blocked for it. A reporter that failed, was cancelled, timed out or was rejected, or a request that stopped before it was queued, is requested anew. Requests of a project run one at a time (a lock in `state/reports/<project>/requests/`); without that lock nothing is queued. `agent reply` to a reporter takes the same lock and is refused while another request holds that head (published or still active).
 
-- The reporter is read-only. Its only input is `facts.json` (branch, base, head, findings with their ledger outcomes, task and result files), and it returns one ```` ```json canvas-report ```` block (format: `config/skills/canvas-report.md`). It writes no files.
+- The reporter is read-only. Its inputs are `facts.json` (branch, base, head, findings with their ledger outcomes, task and result files) and the task files of the orchestrator given, or of the branch's orchestrators (its jobs' and their parents', this project's only), so it shows in their task with no parent job. It returns one ```` ```json canvas-report ```` block (format: `config/skills/canvas-report.md`). It writes no files.
 - The server rebuilds each language's page input from that block through an allowlist, before any renderer process starts:
   - code excerpts are read from git at the recorded head (regular UTF-8 files only), with the lines the branch added marked;
-  - finding cards get their badge, author and ledger line from the ledger, and every settled finding needs exactly one card;
+  - finding cards get their badge, author and ledger line from the ledger, and every settled finding is on exactly one card. A card may list several findings, primary first: duplicates folded into their primary's card (a duplicate whose ledger names a finding of the branch must be on that card), or minor and nit findings with one outcome as a group; blocker and major findings keep their own card;
+  - at most 120 blocks (and layout entries, `arrange` rows and columns), 60 code blocks and 4000 code lines; an `arrange.near` target must be in `arrange.columns`;
   - model text is escaped, and local paths become `<repo>`, `<hub>` or `~`;
-  - names of other projects and of work organisations or folders are refused, naming only the field; if `local.json` cannot be read, the build is refused (the policy is unknown) until it is fixed and the reporter gets `agent reply`.
+  - names of other projects and of work organisations or folders are refused, naming only the field. A project tagged work may name its own: the organisation of its one GitHub `origin` fetch URL (raw, exact host; anything else exempts none) and the work folders that contain it; other projects, organisations and folders stay refused, also when a name overlaps. If `local.json` cannot be read, the build is refused (the policy is unknown) until it is fixed and the reporter gets `agent reply`.
 - Build:
   - the renderer pinned in `config/canvas.json` is checked against its digest before every run;
   - it runs under `/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)'` and Node's permission model (the stable `--permission` flag: Node ≥ 22.13 or ≥ 23.5, tested with 24.10; an older node refuses the build, there is no `--experimental-permission` fallback): it may read the renderer and its staging folder and write only that folder; no child processes or workers;
@@ -169,6 +176,7 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 - Reading:
   - in the web panel, a branch's overview has a **Canvas** tab next to Overview. It shows the newest version in an iframe with `sandbox="allow-scripts"`, `referrerpolicy="no-referrer"` and no messages in or out;
   - the tab keeps the version you are reading: a newer one only adds an "open newest" button. The language (en / uk) is remembered;
+  - "Open in new window" next to the en / uk switch opens the page the frame shows (same version and language, the same `/canvas/…` URL) in a new tab with `target="_blank"` and `rel="noopener noreferrer"`. The page keeps its own headers there, so it is still sandboxed with an opaque origin; no new route, and no tour step is carried over (the panel cannot read the frame);
   - without a report it says how to make one, or that the renderer is not installed.
 - Serving:
   - `/canvas/<project>/<reporter-id>/<en|uk>/index.html` serves only published versions with a matching provenance record, through real folders and regular files; anything else is 404;

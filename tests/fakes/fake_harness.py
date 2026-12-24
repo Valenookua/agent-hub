@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from helpers import canvas_cards  # noqa: E402
 from memory_challenge import solve_from_history  # noqa: E402
 
 STATE = Path(os.environ["FAKE_STATE"])
@@ -33,13 +34,14 @@ def after(argv, flag):
 
 
 def reporter(prompt):
-    """A reporter's result from its facts.json: one canvas-report block with a card per settled finding and hostile
-    text in its strings; $FAKE_STATE/report-bad names a file that is not in the repository."""
+    """A reporter's result from its facts.json: one canvas-report block with the settled findings on cards by the
+    skill's rules (helpers.canvas_cards: duplicates folded, minor/nit grouped) and hostile text in its strings;
+    $FAKE_STATE/report-bad names a file that is not in the repository."""
     import re
     facts = json.loads(Path(re.search(r"(/\S+/facts\.json)", prompt).group(1)).read_text())
     x = "<script>alert(1)</script>"
-    cards = [{"id": f"K{i}", "kind": "comment", "finding": f["id"], "refs": ["C1"], "label": x,
-              "text": {"en": f"card {x}", "uk": "картка"}} for i, f in enumerate(facts["findings"]) if f.get("outcome")]
+    cards = [{"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0], "refs": ["C1"], "label": x,
+              "text": {"en": f"card {x}", "uk": "картка"}} for i, ids in enumerate(canvas_cards(facts["findings"]))]
     block = {"title": {"en": f"Report of {facts['branch']} {x}", "uk": "Звіт"}, "blocks": [
         {"id": "E1", "kind": "explain", "title": x, "text": {"en": f"`add` {x}", "uk": "`add` виправлено"}, "refs": ["C1"]},
         {"id": "C1", "kind": "code", "path": "missing.py" if (STATE / "report-bad").exists() else "calc.py",

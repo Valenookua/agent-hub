@@ -204,13 +204,35 @@ def scrub(s, forms):
     return s
 
 
+# a raw GitHub fetch URL, exact host: git@github.com:ORG/REPO, ssh://git@github.com[:port]/ORG/REPO, https://[user@]…
+# (userinfo without the delimiters / ? # \ : with them the real host comes before the @)
+GH_ORIGIN = re.compile(r"(?:git@github\.com:|ssh://git@github\.com(?::\d+)?/|https://(?:[^@/?#\\\s]+@)?github\.com/)"
+                       r"([A-Za-z0-9-]+)/[\w.-]+/?", re.ASCII)
+
+
+def _own_work(cfg, pol):
+    """A work project's own (organisations, work folders), which its report may name: the work organisation of its one
+    raw `origin` fetch URL (anything else: none, fail closed) and the work folders that contain it."""
+    if "work" not in project_tags(cfg, pol):
+        return set(), []
+    out = _git(cfg["repo"], ["config", "--local", "--get-all", "remote.origin.url"], 4096)
+    # Remove only Git's terminator. Multiple values leave a newline and cannot match a URL.
+    url = out.decode("utf-8", "replace").removesuffix("\n") if out is not None else ""
+    m = GH_ORIGIN.fullmatch(url)
+    return {m[1].lower()} & {o.lower() for o in pol["orgs"]} if m else set(), [
+        p for p in pol["paths"] if inside(cfg["repo"], p)]
+
+
 def private_names(cfg):
     """Whole-token patterns no report may contain: the other registered projects, local.json's work organisations and
-    work folders (also their names). An unreadable local.json refuses: the policy is unknown (fail closed)."""
+    work folders (also their names), except a work project's own (_own_work). An unreadable local.json refuses: the
+    policy is unknown (fail closed)."""
     pol = work_policy()
     _need(not pol["problem"], "local.json", "cannot be read, so private names are unknown; fix it, then `agent reply`")
-    names = [c["name"] for c in all_projects() if c and c.get("name") != cfg["name"]] + pol["orgs"] + \
-        [x for p in pol["paths"] for x in (str(p), p.name)]
+    orgs, paths = _own_work(cfg, pol)
+    names = [c["name"] for c in all_projects() if c and c.get("name") != cfg["name"]] + \
+        [o for o in pol["orgs"] if o.lower() not in orgs] + \
+        [x for p in pol["paths"] if p not in paths for x in (str(p), p.name)]
     return [re.compile(r"(?<![\w-])" + re.escape(n) + r"(?![\w-])", re.I) for n in dict.fromkeys(names) if n]
 
 
@@ -286,13 +308,39 @@ def branch_jobs(project, rec):
     return [(JOBS / project / i, jobs[i]) for i in sorted(jobs) if job_branch(project, jobs[i]) == rec["branch"]]
 
 
+def report_tasks(project, pairs, root=None):
+    """A reporter's task inputs: the task files of orchestrator `root`, or of the orchestrators among the branch jobs
+    (pairs) and their parents; jobs of this project only, each file in input order and checked (project_task_file)."""
+    jobs = _load(project)
+    ids = [root] if root else sorted({i for x, j in pairs if j.get("role") != "reporter"
+                                      for i in (x.name, j.get("parent")) if isinstance(i, str)})
+    orchs = [jobs[i] for i in ids if (jobs.get(i) or {}).get("role") == "orchestrator"]
+    return list(dict.fromkeys(f for j in orchs for f in project_job_tasks(project, j)))
+
+
 def branch_findings(project, rec):
     """Numbered findings of those jobs with their ledger outcomes (stats.task_findings)."""
     return task_findings(project, branch_jobs(project, rec))
 
 
+def _ids(b):
+    """The findings a card lists: one id, or a list whose first id is the card's primary."""
+    v = b.get("finding")
+    return [] if v is None else [v] if isinstance(v, str) else v
+
+
+def _out(f):
+    return f.get("outcome") if f.get("outcome") in OUTCOMES else "open"
+
+
+def _linked(k, known):
+    """The finding of this branch that duplicate k names (same_as), or None: an unlinked duplicate, or no duplicate."""
+    s = known[k].get("same_as")
+    return s if _out(known[k]) == "duplicate" and isinstance(s, str) and s in known and s != k else None
+
+
 def _check_blocks(blocks, known):
-    _need(isinstance(blocks, list) and 0 < len(blocks) <= 60, "blocks", "1 to 60 blocks")
+    _need(isinstance(blocks, list) and 0 < len(blocks) <= 120, "blocks", "1 to 120 blocks")
     for i, b in enumerate(blocks):
         at, refs = f"blocks[{i}]", b.get("refs", []) if isinstance(b, dict) else []
         kind = b.get("kind") if isinstance(b, dict) else None
@@ -303,13 +351,29 @@ def _check_blocks(blocks, known):
               '"wide" or 200 to 2400')
         _need(isinstance(refs, list) and len(refs) <= 20 and all(isinstance(r, str) and TARGET.fullmatch(r) for r in refs),
               f"{at}.refs", 'targets only: "C1", "C1:9" or "C1:9-12"')
-        _need(isinstance(b.get("finding", ""), str) and b.get("finding") in (None, *known), f"{at}.finding",
-              "is not a finding of this branch")
+        v = b.get("finding", "")
+        _need(isinstance(v, str) or isinstance(v, list) and v and all(isinstance(k, str) for k in v)
+              and len(set(v)) == len(v), f"{at}.finding", "one finding id, or a list of different ids")
+        _need(all(k in known for k in _ids(b)), f"{at}.finding", "is not a finding of this branch")
     _need(len({b["id"] for b in blocks}) == len(blocks), "blocks", "a block id is used twice")
-    cards = [b["finding"] for b in blocks if "finding" in b]
-    _need(len(set(cards)) == len(cards), "blocks", "a finding has more than one card")
-    missing = [k for k, f in known.items() if f.get("outcome") in OUTCOMES and k not in cards]
+    card = {}
+    for i, b in enumerate(blocks):
+        for k in _ids(b):
+            _need(k not in card, "blocks", "a finding has more than one card")
+            card[k] = i
+    missing = [k for k, f in known.items() if f.get("outcome") in OUTCOMES and k not in card]
     _need(not missing, "blocks", f"every settled finding needs exactly one card; missing: {', '.join(missing[:5])}")
+    for i, b in enumerate(blocks):  # a primary first; duplicates join it, minor and nit findings may share a card
+        ids, at = _ids(b), f"blocks[{i}].finding"
+        heads = [known[k] for k in ids if _out(known[k]) != "duplicate"]
+        _need(len(ids) < 2 or _out(known[ids[0]]) != "duplicate", at,
+              "a card with several findings starts with one that is not a duplicate")
+        _need(len(heads) < 2 or all(f["severity"] in ("minor", "nit") for f in heads) and len(
+            {_out(f) for f in heads}) == 1, at, "several findings share a card only as duplicates joining its first "
+              "finding, or as minor and nit findings with one outcome; blocker and major findings keep their own card")
+        for k in ids:
+            s = _linked(k, known)
+            _need(s is None or card.get(s) == i, at, f"{k} is a duplicate of {s}: list it on that finding's card")
 
 
 def _code(blocks, repo, base, head):
@@ -331,7 +395,7 @@ def _code(blocks, repo, base, head):
         length = sum(z - a + 1 for a, z in rs)
         _need(length <= 200, f"{at}.lines", "at most 200 lines across the block's ranges")
         total += length
-        _need(len(code) < 30 and total <= 2000, "blocks", "at most 30 code blocks and 2000 code lines")
+        _need(len(code) < 60 and total <= 4000, at, "past the budget of 60 code blocks and 4000 code lines")
         added = added_lines(repo, base, head, p)
         code[b["id"]] = {"path": p, "segments": [{"start": a, "lines": [
             {"n": n, "text": lines[n - 1], "added": n in added} for n in range(a, z + 1)]} for a, z in rs]}
@@ -353,20 +417,43 @@ def _check_places(src):
                 isinstance(x, str) and TARGET.fullmatch(x) or isinstance(x, list) and len(x) == 3 and isinstance(x[0], str)
                 and ID.fullmatch(x[0]) and all(type(n) is int for n in x[1:]) and 0 < x[1] <= x[2] for x in fo),
                 f"tours[{i}].steps[{k}].focus", 'blocks or ranges: "E1", "C1:9-12"')
-    _need(isinstance(lay, dict) and len(lay) <= 60 and all(
+    _need(isinstance(lay, dict) and len(lay) <= 120 and all(
         ID.fullmatch(k) and isinstance(v, dict) and set(v) == {"x", "y"} and all(
             type(c) in (int, float) and abs(c) <= 100000 for c in v.values()) for k, v in lay.items()), "layout",
         'only positions such as {"C1": {"x": 0, "y": 0}}')
     _keys(arr, ("rows", "columns", "near"), "arrange")
-    _need(all(isinstance(arr.get(k, []), list) and len(arr.get(k, [])) <= 60 and all(
-        isinstance(r, list) and len(r) <= 60 and all(isinstance(x, str) and ID.fullmatch(x) for x in r)
+    _need(all(isinstance(arr.get(k, []), list) and len(arr.get(k, [])) <= 120 and all(
+        isinstance(r, list) and len(r) <= 120 and all(isinstance(x, str) and ID.fullmatch(x) for x in r)
         for r in arr.get(k, [])) for k in ("rows", "columns")), "arrange", "rows and columns are lists of block ids")
     near = arr.get("near", {})
     _need(isinstance(near, dict) and all(ID.fullmatch(k) and isinstance(v, str) and TARGET.fullmatch(v)
                                          for k, v in near.items()), "arrange.near", "block id → target")
+    columns = {x for c in arr.get("columns", []) for x in c}  # the renderer refuses any other target, after a run
+    for k, v in near.items():
+        t = TARGET.fullmatch(v)[1]
+        _need(t in columns, f"arrange.near.{k}", f"{t} is not in arrange.columns; near puts a block beside a column")
 
 
-def _block(b, i, lang, code, f, akeys, project, head):
+def _who(f):
+    return re.sub(r"[^A-Za-z0-9._/ ·-]", "", f"{f['role']} · {f['model']}")[:80]
+
+
+def _rows(ids, known, lang, project):
+    """One paragraph per finding of a card with several: full id, severity, author, its text and ledger line."""
+    en, out = lang == "en", ""
+    for k in ids:
+        f, dup = known[k], _out(known[k]) == "duplicate"
+        tail = (" · attached to " if en else " · приєднано до ") + ids[0] if dup and not _linked(k, known) else ""
+        out += (f"<p>{('also raised: ' if en else 'також: ') if dup else ''}<b>{html.escape(k)}</b> {f['severity']} · "
+                f"{html.escape(_who(f))}: {html.escape(f.get('text') or '')} "
+                f"<i>{html.escape(_ledger(f, lang, project) + tail)}</i></p>")
+    return out
+
+
+def _block(b, i, lang, code, known, akeys, project, head):
+    ids = _ids(b)
+    fs = [known[k] for k in ids]
+    f, group = fs[0] if fs else None, sum(_out(x) != "duplicate" for x in fs) > 1
     at, o = f"blocks[{i}]", {k: b[k] for k in ("id", "kind", "width", "refs") if k in b}
     o.update({k: _text(b[k], f"{at}.{k}", lang) for k in ("title", "meta", "label", "note") if k in b})
     if b["kind"] == "code":
@@ -376,11 +463,14 @@ def _block(b, i, lang, code, f, akeys, project, head):
     else:
         o["html"] = _html(_text(b.get("text"), f"{at}.text", lang, both=True, limit=8000))
     if b["kind"] == "comment":  # author and badge come from the server; names sanitised, no colours
-        name = re.sub(r"[^A-Za-z0-9._/ ·-]", "", f"{f['role']} · {f['model']}")[:80] if f else None
-        o["author"] = akeys.setdefault(name, f"a{len(akeys) + 1}") if f else "reporter"
-    if f:
-        o.update(badge=f"{f['severity']} · {f.get('outcome') if f.get('outcome') in OUTCOMES else 'open'}",
-                 label=o.get("label") or f"{f['ref']} · {f['severity']}",
+        o["author"] = akeys.setdefault(_who(f), f"a{len(akeys) + 1}") if f and not group else "reporter"
+    if len(fs) > 1:  # a group (minor and nit findings, one outcome, the first one's) or a primary and its duplicates
+        n = len(fs)
+        o.update(badge=f"{_out(f)} · {n} findings" if group else f"{f['severity']} · {_out(f)}",
+                 label=o.get("label") or (f"{n} findings" if group else f"{f['ref']} · {f['severity']} +{n - 1}"),
+                 html=_rows(ids, known, lang, project) + o["html"])
+    elif f:
+        o.update(badge=f"{f['severity']} · {_out(f)}", label=o.get("label") or f"{f['ref']} · {f['severity']}",
                  html=f"<p><b>{html.escape(f['ref'])}</b> {html.escape(f.get('text') or '')}</p>{o['html']}"
                       f"<p><i>{html.escape(_ledger(f, lang, project))}</i></p>")
     return o
@@ -402,22 +492,22 @@ def build_docs(src, findings, cfg, rec, forms, private):
     blocks, known = src.get("blocks"), {f"{f['job']}#{f['ref']}": f for f in findings}
     _check_blocks(blocks, known)
     code = _code(blocks, cfg["repo"], rec["base"], rec["head"])
-    for i, b in enumerate(blocks):  # every `path:line` a finding names is shown next to that file's code
-        locs = LOC.findall(known[b["finding"]].get("text") or "") if "finding" in b else []
+    cards = [(i, b, k) for i, b in enumerate(blocks) for k in _ids(b)]
+    for i, b, k in cards:  # every `path:line` a listed finding names is shown next to that file's code
+        locs = LOC.findall(known[k].get("text") or "")
         for n, path in enumerate(dict.fromkeys(locs), 1):  # by path: a line number from before the fix may be gone
-            want = {k for k, c in code.items() if c["path"] == path}
+            want = {c_id for c_id, c in code.items() if c["path"] == path}
             if not want:
                 entry = _git(cfg["repo"], ["ls-tree", "--end-of-options", rec["head"], "--", path], 4096)
                 _need(entry is not None, f"blocks[{i}].refs", f"cannot check file {n} of the finding at head")
                 if entry == b"" or not blob_lines(cfg["repo"], rec["head"], path):  # absent, or no line to show as code
                     want = {x["id"] for x in blocks if x["kind"] in ("code", "text")}
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
-                  f"finding {b['finding']} names a location (file {n} in its text): refer to a code block that shows it")
+                  f"finding {k} names a location (file {n} in its text): refer to a code block that shows it")
     _check_places(src)
     akeys, docs = {}, {}
     for lang in LANGS:
-        out = [_block(b, i, lang, code, known.get(b.get("finding")), akeys, cfg["name"], rec["head"])
-               for i, b in enumerate(blocks)]
+        out = [_block(b, i, lang, code, known, akeys, cfg["name"], rec["head"]) for i, b in enumerate(blocks)]
         doc = {"format": "canvas-review/1", "id": f"report-{rec['head'][:12]}",
                "title": _text(src.get("title", rec["branch"]), "title", lang),
                "authors": {"reporter": {"name": "reporter"}, **{k: {"name": n} for n, k in akeys.items()}},
