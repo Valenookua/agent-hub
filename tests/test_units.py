@@ -2191,6 +2191,9 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             slot="helper")
         self.assertEqual(fixes(), [])
         put("w", "implementer", [(1, "first turn", False), (10, "[F1] fixed in abc1234", False),
+                                 (30, "recap: [F1] fixed in abc1234", False)])  # an old fix, not r's pending F2 (a2af F2)
+        self.assertEqual(fixes(), [])
+        put("w", "implementer", [(1, "first turn", False), (10, "[F1] fixed in abc1234", False),
                                  (30, "[F2] fixed in 0123abc", False)])  # the fix of r's second review, after the owner
         self.assertEqual(len(fixes()), 1)
         tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: implement:single > review:pair > fix:2\n")
@@ -2212,8 +2215,8 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             results={1: "- [F1] major x", 2: "- [F2] major y"})
         writes = [run(1, 1, h1), run(2, 10, h2), run(3, 20, h3)]
         put("w", "implementer", "gemini-4-neon-high", writes, results={2: "done", 3: "done"})
-        rounds = lambda: server.fix_rounds(P, [jobs.load_job(config.JOBS / P / i) for i in ("r", "w", "rb", "wb")
-                                               if (config.JOBS / P / i).exists()])
+        rounds = lambda: server.fix_rounds(P, [jobs.load_job(d) for d in sorted((config.JOBS / P).iterdir())
+                                               if d.name != "o"])
         fixes = lambda: [p for p in server.pipeline_problems(P, "o") if "fix rounds" in p]
         self.assertEqual(rounds(), 2)
         self.assertEqual(fixes(), ["the task ran 2 fix rounds (review → writer cycles; owner work not counted) but its "
@@ -2234,6 +2237,22 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         put("wb", "implementer", "gemini-4-neon-high", [run(1, 12, h1)], branch="feat/b",
             results={1: "[F1] fixed in abc1234"})
         self.assertEqual(rounds(), 3)
+        # ledger commits count only inside the writer turn's own heads (ce6f F10): an owner helper's fix between two
+        # turns of main, recorded without `by`, is no round for main's later no-op turn; main's own commit is
+        h4, c = commit("lib/c.py", 2), "feat/c"
+        with led.open("a") as f:
+            f.write(json.dumps({"ref": "rc#F1", "outcome": "fixed", "commits": [h4[:7]]}) + "\n")
+        put("rc", "reviewer", "gpt-6.2-sol", [run(1, 40, h3)], branch=c, results={1: "- [F1] major c"})
+        put("hc", "implementer", "kimi-k3.1-pro", [run(1, 44, h4, head_before=h3, owner=True)], branch=c,
+            route={"slot": "helper"}, results={1: "done"})
+        wc = [run(1, 35, h3, head_before=h3), run(2, 50, h4, head_before=h4)]
+        put("wc", "implementer", "gemini-4-neon-high", wc, branch=c, results={2: "done"})
+        self.assertEqual(rounds(), 3)
+        h5 = commit("lib/c.py", 3)
+        with led.open("a") as f:
+            f.write(json.dumps({"ref": "rc#F1", "outcome": "fixed", "commits": [h5[:7]]}) + "\n")
+        put("wc", "implementer", "gemini-4-neon-high", wc[:1] + [run(2, 50, h5, head_before=h4)], branch=c)
+        self.assertEqual(rounds(), 4)
 
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model
@@ -2570,6 +2589,31 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         job = {"harness": "x", "model": "m", "turn": 2, "started": "s", "head_before": h1, "head_after": h2,
                "runs": [{"turn": 2, "harness": "x", "model": "m", "started": "s", "status": "failed", "head": None}]}
         self.assertIsNone(server.turn_records(job, "failed")[-1]["head"])
+
+    def test_a_resolved_block_stays_resolved(self):
+        """Round 2 (ce6f F9, 3394 F8): a block a later done turn cleared is not revived by later writes, and cancelled
+        or rejected reviewers are skipped; the freshness rules still apply on their own."""
+        P = "resolved"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        problems = lambda: server.pipeline_problems(P, "o")
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1 = commit("lib/a.py", 10)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1)])
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)])
+        put("r2", "reviewer", "mai-code-2", [run(1, 6, h1, status="blocked"), run(2, 10, h1, "full")])
+        self.assertEqual(problems(), [])
+        h2 = commit("lib/a.py", 2)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2)])
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 26, h2)])  # a targeted re-review of the fix
+        self.assertEqual(problems(), [])
+        for st in ("cancelled", "rejected"):
+            put("r3", "reviewer", "kimi-k3.1-pro", [run(1, 26, h2, status="blocked")], st=st)
+            self.assertEqual(problems(), [])
+        (config.JOBS / P / "r3" / "status").write_text("blocked")
+        self.assertEqual(len(problems()), 1)  # the same turn of a live reviewer still holds
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)])
+        self.assertIn("has no successful review after its last turn", problems()[0])
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"
