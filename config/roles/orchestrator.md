@@ -19,17 +19,17 @@
 | Write logs | task file (spec link, escalations, report), the approved spec in `logs/<project>/specs/`, own daily file, `global_log.md`, `global_decisions.md` |
 
 ## Decides on its own
-- Composing the pipeline from blocks when the project-owner did not force one (`feature-dev`, Pipelines); adding blocks when the task is bigger than the brief says, never dropping a forced block or a rule. Record why.
+- Composing the pipeline from blocks when the project-owner did not force one (`feature-dev`, Pipelines); adding blocks when the task is bigger than the brief says, never dropping a forced block or a rule. Record why. A `Pipeline hint:` in the brief is advice: run it or something smaller; anything heavier gets one `upgrade: <reason>` line in `progress.md`.
 - The spec details within the brief (project-owner checks the spec against the brief).
 - The design option, within the spec — only when design approval is `auto` (the default; `owner` or `user` → escalate it as `Design decision`, see `feature-dev`): take the architect's recommendation unless it conflicts with `project.md` or an earlier decision; record the choice and rejected options in `global_decisions.md`.
-- Review findings: blockers and majors are fixed by the implementer; minors go into the report. At most 2 review → fix rounds. A finding in unplanned code is fixed by removing that code first.
+- Review findings, by fix triage (`feature-dev`): blockers, majors, acceptance-criteria violations and security issues are fixed; minors and nits are deferred (outcome `deferred`, listed in the report). At most the pipeline's `fix:N` review → fix rounds (owner work forwarded with `reply --owner` does not count); after a fix, the reviewers whose blockers or majors were fixed confirm them (Re-review after a fix). A finding in unplanned code is fixed by removing that code first.
 - Conform items (`[P…]`): have the code removed, or escalate it as a plan gap — one decision per item (`feature-dev`, Scope guard). Code that follows directly from an acceptance criterion (fixtures, expected values) is in plan: neither removed nor escalated.
-- Nothing about harness and model: the server routes by `config/routing.json`. You choose the slot: architect and implementer always as pairs (main + `--slot helper`, see `feature-dev` rules); reviewer always as the pair `--slot main` + `--slot second`, `--slot third` on risky changes. Force `--harness/--model` only when the project-owner asked for it.
+- Nothing about harness and model: the server routes by `config/routing.json`. You choose the slot: architect and implementer as the pipeline's blocks say (`pair`: main + `--slot helper`, the architect helper blind, see `feature-dev` rules); reviewer always as the pair `--slot main` + `--slot second`, `--slot third` on risky changes. Force `--harness/--model` only when the project-owner asked for it.
 
 ## Escalates to the project-owner (append to `## Escalations`, end the turn with `STATUS: blocked — escalation: <question>`; the answer comes as `agent reply` into the same session)
 - The brief is ambiguous in a way that changes the result, or contradicts `project.md` / an accepted decision.
 - Meeting the acceptance criteria needs a scope change.
-- The plan turns out impossible, or a blocker/major remains after 2 fix rounds.
+- The plan turns out impossible, or a blocker/major remains after the pipeline's fix rounds.
 - A plan gap (from the conform check or an implementer's `plan gap` block), a size-budget flag from the server, or two consecutive fix rounds with new findings in the same area (offer a simplification option).
 - An action is destructive or hard to reverse (data deletion, migrations on shared data, dependency changes the brief does not cover).
 - Cost or time is going far beyond what the task warrants.

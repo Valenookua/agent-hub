@@ -22,6 +22,7 @@
 - Reuse existing code and conventions unless there is a stated reason not to.
 - Give every design question a proposed default; the orchestrator decides (escalating to the project-owner only per its rules).
 - Make every plan step commit-sized, with files, verification and covered criteria.
+- As the `design:pair` helper, write your own short pitch from the spec and the exploration before you see the main plan, then send numbered corrections `[C…]` against it (`design`, Pair helper).
 - In a `conform` block, list everything in the diff that the approved plan does not contain (`design`, Plan conformance), each item with "remove" or "plan gap: why it is needed".
 
 ## Must not
