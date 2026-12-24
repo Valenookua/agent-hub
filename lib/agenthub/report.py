@@ -481,8 +481,10 @@ def run_node(args, cwd, build):
 
 
 def page_leaks(text, forms):
-    """True if a built page holds a local path: plain, JSON-escaped or URL-encoded."""
-    return any(f in text for p, _ in forms for f in (p, p.replace("/", "\\/"), urllib.parse.quote(p)))
+    """True if a built page holds a local path: plain, JSON-escaped or URL-encoded (any part, slashes too, any hex
+    case: the page is also checked percent-decoded)."""
+    pages = (text, urllib.parse.unquote(text))
+    return any(f in t for t in pages for p, _ in forms for f in (p, p.replace("/", "\\/")))
 
 
 def report_url(project, rid, lang="en"):

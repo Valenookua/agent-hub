@@ -150,6 +150,7 @@ NET = {"deny": "require('net').Server.prototype.listen=function(){process.nextTi
 NODE = """#!{PY} -I
 import json, os, sys, time
 from pathlib import Path
+from urllib.parse import quote
 state = Path({STATE!r})
 with open(state / "calls.jsonl", "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")
@@ -173,7 +174,8 @@ if "--check" in a:
 out = Path(a[a.index("--out") + 1])
 out.mkdir(parents=True)
 page = "<title>" + doc["title"].replace("<", "&lt;") + "</title><script>" + json.dumps(doc).replace("<", "\\\\u003c")
-(out / "index.html").write_text(page + "</script>" + (os.getcwd() if flag("leak") else ""))
+enc = quote(os.getcwd(), safe="").replace("%2F", "%2f", 1)  # slashes encoded too, mixed hex case
+(out / "index.html").write_text(page + "</script>" + (os.getcwd() if flag("leak") else enc if flag("leak-url") else ""))
 (out / "model.json").write_text(json.dumps({"root": os.getcwd()}))
 (out / "split.html").write_text("x")
 print(out.resolve() / "index.html")

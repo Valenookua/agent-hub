@@ -3470,6 +3470,7 @@ class Reports(unittest.TestCase):
                                                  ("probe-bad", "sandbox probe (no build without", 1),
                                                  ("old-node", "node lacks the stable --permission flag", 1),
                                                  ("leak", "a built page contains a local path", 5),
+                                                 ("leak-url", "a built page contains a local path", 5),
                                                  ("flood", "[killed: timeout, output over 64 KiB", 2)]):
             with self.subTest(flag=flag):
                 (st / flag).write_text("x")
@@ -3484,7 +3485,7 @@ class Reports(unittest.TestCase):
                 self.assertNotIn(str(config.HOME), msg)
                 self.assertEqual({p: p.read_bytes() for p in first.rglob("*") if p.is_file()}, before)
                 self.assertEqual(list((config.REPORTS / ".staging").iterdir()), [])
-                if flag != "leak":
+                if not flag.startswith("leak"):
                     log = config.REPORTS / "pb2" / "diagnostics" / f"{rid}.log"
                     self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
                     self.assertLess(log.stat().st_size, 70 << 10)
