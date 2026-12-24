@@ -409,7 +409,7 @@ def build_docs(src, findings, cfg, rec, forms, private):
             if not want:
                 entry = _git(cfg["repo"], ["ls-tree", "--end-of-options", rec["head"], "--", path], 4096)
                 _need(entry is not None, f"blocks[{i}].refs", f"cannot check file {n} of the finding at head")
-                if entry == b"":  # only an absent path allows a ref to another block
+                if entry == b"" or blob_lines(cfg["repo"], rec["head"], path) is None:  # absent, or not showable as code
                     want = {x["id"] for x in blocks if x["kind"] in ("code", "text")}
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
                   f"finding {b['finding']} names a location (file {n} in its text): refer to a code block that shows it")

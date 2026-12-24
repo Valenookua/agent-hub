@@ -3377,9 +3377,11 @@ class Reports(unittest.TestCase):
         (Path(cfg["repo"]) / "binary.dat").write_bytes(b"\x00\x01")
         g("add", "binary.dat"); g("commit", "-qm", "add binary fixture")
         rec["head"] = g("rev-parse", "HEAD")
-        f3["text"] = "`binary.dat:1` exists at head but cannot be excerpted"
+        f3["text"] = "`binary.dat:1` exists at head but no code block can show it"  # as for an absent file:
+        self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+                   [f1, f2, f3])  # a displayed code or text block, else the card could never pass
         with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 in its text"):
-            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
+            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["E1"])),
                        [f1, f2, f3])
 
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
