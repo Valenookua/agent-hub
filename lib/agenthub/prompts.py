@@ -67,6 +67,10 @@ def build_prompt(job, d, workdir):
     if job["role"] in ("implementer", "researcher"):
         parts.append("# Fixes\nWhen you fix numbered findings or corrections ([F1], [C1]), list each with the commit that "
                      "fixed it: `[F1] fixed in <short sha>` (one line each; several commits: `fixed in <sha>, <sha>`).")
+    if job["role"] == "reviewer":
+        parts.append("# Review scope\nThis first turn is a full review: the whole branch diff against the spec, also when "
+                     "the task asks you to verify one fix (the server counts it as one of the required full reviews). "
+                     "Later turns sent with `agent reply` say whether they are a full re-review or a verification turn.")
     if (job.get("route") or {}).get("slot") == "helper" and job["role"] == "architect":
         parts.append("# Pair helper\nYou are the independent half of a design pair. In this first turn, using only the spec "
                      "and the exploration, write a short design pitch (20–30 lines): the architecture you would choose, its "
@@ -134,7 +138,8 @@ def build_prompt(job, d, workdir):
             f"to the same implementer, ask a reviewer to re-check), run `{SELF} reply <id> \"message\" [--inputs file ...]` "
             "and then wait on the same id. Prefer this to a new job when the agent's earlier context matters. A reply to "
             "a reviewer is a verification of its findings unless you add `--full` (a full re-review); add `--owner` when "
-            "you forward the project-owner's work.\n"
+            "you forward the project-owner's work. A new reviewer job is always a full review: when a reviewer's session "
+            "is gone, delegate a replacement to review the whole branch, never only to verify a fix.\n"
             f"- Before `implement`, write the paths the approved plan adds, one per line, to {d / 'planned-paths.txt'}: "
             "after a fix, the server accepts a targeted re-review only without other added paths (`feature-dev`).\n\n"
             f"# Outcomes\nFor every numbered finding `[F…]` / correction `[C…]` of your jobs, append one JSON line to "

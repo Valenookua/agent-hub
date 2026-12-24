@@ -42,4 +42,4 @@ When the orchestrator replies to you after a fix without `--full` (the message s
 - Write each confirmed finding without brackets, `F1: confirmed — <evidence>`, so it is not counted twice.
 - A finding that is still open, or a regression the fix caused, gets the next free number (`[F4] major …`).
 - End with `STATUS: done` once the check is complete, whatever you found; `blocked` only when you cannot check.
-A reply with `--full` is a full re-review: review the whole branch diff again as in your first turn.
+A reply with `--full` is a full re-review: review the whole branch diff again as in your first turn. Your first turn is always a full review, also when the task names one fix to check.

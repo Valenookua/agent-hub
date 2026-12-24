@@ -105,15 +105,15 @@ def heavier(a, b):
 
 def pipeline_hint(text):
     """The normalized pipeline of the first `Pipeline hint:` line (a preset or blocks, then an optional reason in
-    parentheses or after a dash), or None."""
+    parentheses, after a dash, comma or semicolon, or after a preset's name), or None; invalid blocks are never cut
+    down to a valid first block."""
     m = re.search(r"^[*_\s-]*Pipeline hint[*_]*:[*_]*(.*)$", text or "", re.M | re.I)
-    hint = re.split(r"\(|\s[—–-]\s", m.group(1).replace("`", "").replace("*", ""))[0].strip() if m else ""
-    for t in dict.fromkeys((hint, hint.split(" ")[0])):
-        try:
-            return parse_pipeline(t)[0]
-        except ValueError:
-            continue
-    return None
+    hint = re.split(r"[(,;]|\s[—–-]\s", m.group(1).replace("`", "").replace("*", ""))[0].strip() if m else ""
+    word = hint.split(" ")[0]
+    try:
+        return parse_pipeline(hint if ">" in hint or word not in PRESETS else word)[0]
+    except ValueError:
+        return None
 
 
 def pipeline_help():

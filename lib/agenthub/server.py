@@ -40,6 +40,7 @@ def start_job(d, job, cfg):
     try:
         if pending.exists() and job.get("not_started") and not job.get("session"):
             msg = json.loads(read(pending))  # blocked by the server before any harness ran: start it now
+            flags = {"owner": msg.get("owner") is True}  # still its first turn, so a full review
             turn = job.get("turn", 0) + 1
             workdir = workdir_for(job)
             prompt = build_prompt(job, d, workdir) + (
@@ -81,7 +82,7 @@ def start_job(d, job, cfg):
         return None
     job.update(output_mode=OUTPUT_MODES.get(job["harness"], "unknown"), not_started=False)
     job.update(turn=turn, workdir=str(workdir), started=now().isoformat(timespec="seconds"), finished=None,
-               git_before=list(before) if before else None, head_before=head,
+               git_before=list(before) if before else None, head_before=head, head_after=None,
                turn_scope=flags.get("scope", "full"), turn_owner=flags.get("owner", False))
     if job.get("head_before") and not job.get("head_first"):
         job["head_first"] = job["head_before"]  # where this job's commits start, over all its turns
@@ -158,8 +159,10 @@ def commit_message_problems(workdir, head_before):
 
 
 def change_size(w):
-    """(files, changed lines) of a writer's branch since the job started, or None if unknown."""
-    base = w.get("head_first") or w.get("head_before")
+    """(files, changed lines) of a writer's whole branch since it left the base branch (else since the job started),
+    or None if unknown."""
+    base = (w.get("repo") and w.get("branch") and branch_base(w["repo"], w["branch"])) or w.get("head_first") \
+        or w.get("head_before")
     if not base or not w.get("branch"):
         return None
     r = git(w["repo"], "diff", "--shortstat", base, w["branch"])
@@ -209,24 +212,41 @@ def task_size_budget(project, root):
     return size_budget(task_text(project, root)[1])
 
 
+def waived(led, ref):
+    """A finding the ledger settles without a fix to confirm: rejected, deferred, or a duplicate of one of those."""
+    o = led.get(ref) or {}
+    return o.get("outcome") in ("rejected", "deferred") or o.get("outcome") == "duplicate" and (
+        led.get(o.get("same_as")) or {}).get("outcome") in ("rejected", "deferred")
+
+
 def fix_rounds(project, jobs):
-    """Review → writer cycles of a task: a review turn (done or blocked) that raised [F…] findings, then the first
-    writer turn of any job or slot whose result names `[F…] … fixed in`, unless it was owner work (agent reply
-    --owner, or a reply from the project-owner). Never the raw turn count."""
-    events = []
+    """Review → writer cycles of a task, per branch and summed: a review turn (done or blocked) that raised [F…]
+    findings the ledger does not waive, then the first done or blocked writer turn on that branch (any job or slot)
+    that fixed one: a ledger `fixed` commit of that job made in that turn, else `[F…] … fixed in` in its result.
+    Owner work (agent reply --owner, or a reply from the project-owner) never counts, nor does the raw turn count."""
+    led, events = outcomes(project), []
     for j in (j for j in jobs if j.get("role") in ("reviewer", "implementer", "researcher")):
+        cs = [c for o in led.values() if o.get("outcome") == "fixed" and o.get("by") in (None, j["id"])
+              for c in o.get("commits") or [] if isinstance(c, str) and SHA.fullmatch(c)]
+        prev = j.get("head_first")
         for t in turn_records(j, read(JOBS / project / j["id"] / "status").strip()):
             text = read(JOBS / project / j["id"] / "history" / f"turn-{t['turn']}-result.md")
             if j["role"] == "reviewer" and t.get("finished") and t["status"] in ("done", "blocked"):
-                events.append((t["finished"], 0, any(k[0] == "F" for k in raised(text))))
-            elif j["role"] != "reviewer" and t.get("started"):
-                events.append((t["started"], 1, bool(FIXED_F.search(text)) and not t.get("owner")))
-    n = pending = 0
-    for _, writer, hit in sorted(events):
-        if not writer:
-            pending = pending or hit
-        elif pending and hit:
-            n, pending = n + 1, False
+                hit = any(k[0] == "F" and not waived(led, f"{j['id']}#{k}") for k in raised(text))
+                events.append((t["finished"], 0, hit, j.get("branch")))
+            elif j["role"] != "reviewer" and t.get("started") and t["status"] in ("done", "blocked"):
+                made = git(j["repo"], "rev-list", f"{prev}..{t['head']}").stdout.split() if cs and j.get("repo") and \
+                    all(SHA.fullmatch(x or "") for x in (prev, t.get("head"))) else []
+                hit = any(m.startswith(c) for m in made for c in cs) or bool(FIXED_F.search(text))
+                events.append((t["started"], 1, hit and not t.get("owner"), j.get("branch")))
+            prev = t.get("head") or prev
+    n, pending = 0, set()
+    for _, writer, hit, branch in sorted(events, key=lambda e: e[:2]):
+        if hit and not writer:
+            pending.add(branch)
+        elif hit and branch in pending:
+            n += 1
+            pending.discard(branch)
     return n
 
 
@@ -255,14 +275,14 @@ def pipeline_problems(project, root):
         if read(JOBS / project / w["id"] / "status").strip() == "done" and w.get("branch"):
             out += review_problems(project, root, jobs, w)
     name, text = task_text(project, root)
-    tp = task_pipeline(project, name, text) if name else {}
+    tp = task_pipeline(project, name, text or "", root)  # forced by this root only, also without a task file
     if p := tp.get("pipeline"):
         if (n := fix_rounds(project, jobs)) > (allowed := strength(p).get("fix", 0)):
             out.append(f"the task ran {n} fix rounds (review → writer cycles; owner work not counted) but its pipeline "
                        f"`{p}` allows {allowed}; escalate instead of another round")
         hint = pipeline_hint(text)
         more = hint and not tp["how"].startswith("forced") and heavier(p, hint)
-        if more and not re.search(r"\bupgrade:\s*\S", read(JOBS / project / root / "progress.md"), re.I):
+        if more and not re.search(r"\bupgrade:[ \t]*\S", read(JOBS / project / root / "progress.md"), re.I):
             out.append(f"the pipeline `{p}` is heavier than the brief's `Pipeline hint: {hint}` ({', '.join(more)}) but "
                        "progress.md has no `upgrade: <reason>` line")
     return out
@@ -271,7 +291,7 @@ def pipeline_problems(project, root):
 def turn_records(job, status):
     """One record per turn of a job on its current route (attempts a fallback replaced are left out), from the last
     run of each turn: turn, started, finished, status, head, scope (unrecorded: turn 1 full, later verify), owner.
-    The current turn falls back to the job's own fields (older runs, or none)."""
+    The current turn falls back to the job's own fields for keys its run lacks (older runs, or none)."""
     route, out = (job.get("harness"), job.get("model"), job.get("effort")), {}
     for r in job.get("runs") or []:
         if isinstance(r, dict) and (r.get("harness"), r.get("model") or job.get("model"), r.get("effort")) == route:
@@ -281,7 +301,7 @@ def turn_records(job, status):
         for k, v in (("started", job.get("started")), ("finished", job.get("finished")), ("owner", job.get("turn_owner")),
                      ("scope", job.get("turn_scope")),
                      ("head", job.get("head_after") if job.get("head_before") else (job.get("git_before") or [None])[0])):
-            t[k] = t.get(k) or v
+            t.setdefault(k, v)
     for n, t in out.items():
         t.update(turn=n, scope=t.get("scope") or ("full" if n == 1 else "verify"))
     return [out[n] for n in sorted(out)]
@@ -289,10 +309,11 @@ def turn_records(job, status):
 
 def review_problems(project, root, jobs, w):
     """The review rule for a main writer's branch, decided from job states and git only:
-    - a reviewer has a done turn on the final head (it started on the branch head; without recorded heads: after
-      the last write of any writer on the branch);
+    - a reviewer has a done turn on the final head (it started after the last write of any writer on the branch,
+      and on the branch head when both heads are recorded);
     - over the whole branch, full reviews by MIN_FOREIGN_REVIEWERS models of another family than the writer
-      (LARGE_CHANGE_REVIEWERS for a large change); each reviewer job counts once, as the model it ran (job_model);
+      (LARGE_CHANGE_REVIEWERS for a large change, measured from the base branch); in each count a reviewer job
+      counts once, as the model its latest qualifying turn ran;
     - after a later write, a targeted re-review counts only while the diff from the last head a foreign pair fully
       reviewed (at that same head) has at most TARGETED_REREVIEW_LINES lines of code and adds no path outside
       planned-paths.txt (the orchestrator's folder); else a fresh full pair; either way one fresh foreign reviewer;
@@ -305,16 +326,23 @@ def review_problems(project, root, jobs, w):
     writes = writes or [{"finished": "", "head": None}]
     revs = [r for r in jobs if r.get("role") == "reviewer" and r["id"] in st and r.get("harness") != "auto"]
     model = {r["id"]: job_model(r, st[r["id"]]) for r in revs}
-    done = [(r, t) for r in revs for t in turn_records(r, st[r["id"]]) if t["status"] == "done" and t.get("started")]
+    recs = {r["id"]: turn_records(r, st[r["id"]]) for r in revs}
+    done = [(r, t) for r in revs for t in recs[r["id"]] if t["status"] == "done" and t.get("started")]
     cur = git(w["repo"], "rev-parse", "-q", "--verify", w["branch"] + "^{commit}").stdout.strip() if w.get("repo") else ""
-    fresh = [(r, t) for r, t in done
-             if (t["head"] == cur if t.get("head") and cur else t["started"] >= writes[-1]["finished"])]
-    foreign = lambda pool: {model[r["id"]] for r, _ in pool if family(model[r["id"]]) != wf}
+    # fresh: started after the last write, and on the branch head when both heads are known
+    fresh = [(r, t) for r, t in done if t["started"] >= writes[-1]["finished"] and not (t.get("head") and cur
+                                                                                         and t["head"] != cur)]
+
+    def foreign(pool):  # one model per reviewer job and pool: what its latest turn in the pool ran
+        last = {r["id"]: run_model(t, r.get("model")) for r, t in pool}
+        return {m for m in last.values() if family(m) != wf}
     full = [(r, t) for r, t in done if t["scope"] == "full"]
     reviewed_now = len(foreign([p for p in fresh if p[1]["scope"] == "full"])) >= MIN_FOREIGN_REVIEWERS
     note, big = None, True
-    base = None if reviewed_now else next((x["head"] for x in reversed(writes) if x.get("head") and len(
-        foreign([p for p in full if p[1].get("head") == x["head"]])) >= MIN_FOREIGN_REVIEWERS), None)
+    # the last head a foreign pair fully reviewed (at that same head); with a fresh full pair, the one before it
+    base = next((x["head"] for x in reversed(writes) if SHA.fullmatch(x.get("head") or "")
+                 and not (reviewed_now and x["head"] == cur)
+                 and len(foreign([p for p in full if p[1].get("head") == x["head"]])) >= MIN_FOREIGN_REVIEWERS), None)
     n = diff_lines(w["repo"], base, w["branch"]) if base else None
     added = git(w["repo"], "diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", base, w["branch"]) if n else None
     if n is not None and added.returncode == 0:
@@ -344,22 +372,22 @@ def review_problems(project, root, jobs, w):
     else:
         out = [] if foreign(fresh) else [f"{tag}: no reviewer of another family than {wf} has a done turn after the "
                                          f"last write ({note})"]
-    led, seen = outcomes(project), {r["id"] for r, _ in fresh}
-    waived = lambda o: o.get("outcome") in ("rejected", "deferred") or o.get("outcome") == "duplicate" and (
-        led.get(o.get("same_as")) or {}).get("outcome") in ("rejected", "deferred")
+    led, seen, delta = outcomes(project), {r["id"] for r, _ in fresh}, f" ({note})" if note else ""
     for r in revs:
         who = f"{tag}: reviewer {r['id']} ({model[r['id']]})"
-        if st[r["id"]] == "blocked" and not r.get("not_started"):
+        # a recorded blocked turn holds until a later fresh done turn: a queued, running or failed retry does not
+        b = max((t["turn"] for t in recs[r["id"]] if t["status"] == "blocked"), default=0)
+        if b and not any(x is r and t["turn"] > b for x, t in fresh):
             out.append(f"{who} ended its last turn blocked; continue it with `agent reply` until it ends done on the "
-                       "final head")
+                       f"final head{delta}")
         elif st[r["id"]] not in ("cancelled", "rejected") and r["id"] not in seen:
             items = job_items(JOBS / project / r["id"])
             refs = [k for k, v in items.items() if k[0] == "F" and v in ("blocker", "major")
-                    and not waived(led.get(f"{r['id']}#{k}") or {})]
+                    and not waived(led, f"{r['id']}#{k}")]
             if refs:
                 out.append(f"{who} raised {', '.join(f'[{k}] {items[k]}' for k in refs)} and has no done turn after "
                            f"the last write; reply to it: verify the fix of {', '.join(refs)} and the lines it touched"
-                           + (f" ({note})" if note else ""))
+                           + delta)
     return out
 
 
@@ -616,7 +644,8 @@ def requeue(d, job, why):
                      f"of the finished ones, and check the task file and {d / 'progress.md'} for what you recorded.")
         (d / "pending_reply.json").write_text(json.dumps(  # the resumed turn keeps the interrupted one's flags
             {"message": text, "inputs": [], "from": "agent-server", "at": now().isoformat(timespec="seconds"),
-             "scope": job.get("turn_scope"), "owner": job.get("turn_owner")}, indent=2))
+             "scope": job.get("turn_scope") or ("full" if (job.get("turn") or 1) == 1 else "verify"),
+             "owner": job.get("turn_owner") is True}, indent=2))
     else:
         job["restarted"] = True
     save_job(d, job)

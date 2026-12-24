@@ -62,14 +62,15 @@ def job_commits(job):
     return (note + (r.stdout.strip() or "(no commits)"))[:40000] if not r.returncode else None
 
 
-def task_pipeline(project, name, text):
+def task_pipeline(project, name, text, root=None):
     """The task's pipeline: forced by the orchestrator job (--pipeline/--track) or by a `Pipeline:`/`Track:` line in
-    the brief, else the orchestrator's choice (`Pipeline:` lines in `### Pipeline`; the last one wins)."""
+    the brief, else the orchestrator's choice (`Pipeline:` lines in `### Pipeline`; the last one wins). With root,
+    only that orchestrator can force it (not an earlier one of the task), with or without a task file."""
     first = how = None
-    for f in sorted((JOBS / project).glob("*-orchestrator-*/job.json")):
+    for f in [JOBS / project / root / "job.json"] if root else sorted((JOBS / project).glob("*-orchestrator-*/job.json")):
         if (j := load_job(f.parent)) is None:
             continue
-        if job_task_files(project, j, name):
+        if root or job_task_files(project, j, name):
             p = j.get("pipeline") or PRESETS.get(j.get("track") or "")
             if p:
                 first, how = p, "forced by project-owner"

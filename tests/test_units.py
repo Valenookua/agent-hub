@@ -79,7 +79,12 @@ class Units(unittest.TestCase):
         self.assertEqual(hint("- **Pipeline hint:** `light`"), pipeline.PRESETS["light"])
         self.assertEqual(hint("Pipeline hint: implement:single > review:pair — one file"),
                          "implement:single > review:pair")
-        for text in ("Pipeline hint: nonsense", "Pipeline: standard", "", None):
+        for text, want in (("Pipeline hint: standard, small fix", std), ("Pipeline hint: standard because it is small", std),
+                           ("Pipeline hint: explore:1 > implement:single > review:pair > fix:1, small change",
+                            "explore:1 > implement:single > review:pair > fix:1")):  # 3394 F1: comma reasons
+            self.assertEqual(hint(text), want, text)
+        for text in ("Pipeline hint: nonsense", "Pipeline: standard", "", None,
+                     "Pipeline hint: explore:1 > foo:2", "Pipeline hint: spec out the API"):  # never cut to one block
             self.assertIsNone(hint(text), text)
         this = "explore:1 > design:pair > implement:single > review:triple > fix:2 > verify"
         self.assertEqual(pipeline.heavier(this, std), ["design:pair", "review:triple", "verify"])
@@ -313,6 +318,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(job["session"], "sess-1")
         self.assertEqual([(r["turn"], r["status"]) for r in job["runs"]], [(1, "interrupted")])
         self.assertTrue((d / "pending_reply.json").exists())  # resumed in its session, not rerun
+        # 3394 F5: a turn 1 from before turn scopes resumes as the full review it was
+        self.assertEqual(json.loads((d / "pending_reply.json").read_text())["scope"], "full")
 
     def test_a_job_cancelled_while_the_queue_is_read_does_not_start(self):
         repo = TMP / "cancelrepo"
@@ -346,7 +353,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(((d / "status").read_text(), (d / "result.md").exists(), jobs.load_job(d).get("not_started")),
                          ("cancelled", False, None))
 
-    def _start(self, P, setup=None, **job):
+    def _start(self, P, setup=None, pending=None, **job):
         """start_job on a queued job in a fresh repo, with a harness that cannot be found: a launch reaches Popen and
         fails ("cannot run"). setup runs while the worktree is set up, after schedule() validated the job; bound: the
         route schedule() picked, in memory only."""
@@ -361,8 +368,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         j = {"id": f"{P}-1", "project": P, "role": "explorer", "harness": "codex", "model": "m", "repo": str(repo),
              "created": jobs.now().isoformat(timespec="seconds"), **job}
         d = self._job_dir(P, j["id"], j, "queued")
-        if job.get("session"):
-            (d / "pending_reply.json").write_text(json.dumps({"message": "more", "inputs": [], "from": "po", "at": "x"}))
+        if job.get("session") or pending:
+            (d / "pending_reply.json").write_text(json.dumps(pending or {"message": "more", "inputs": [], "from": "po",
+                                                                         "at": "x"}))
 
         def workdir_for(_):
             if setup:
@@ -403,6 +411,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.assertEqual((j["harness"], j["route"]["bound"]), ("agy", "agy/g"))
         d, j = self._start("late-none")  # nothing changed: it reaches the launch
         self.assertIn("cannot run", server.read(d / "result.md"))
+
+    def test_a_held_first_start_keeps_the_owner_flag_and_a_full_scope(self):
+        """a2af F1: a reply that starts a job the server held before its first turn carries its owner flag; the
+        turn is still a full review. 3394 F7: a new turn never keeps the previous turn's head_after."""
+        held = {"message": "go", "inputs": [], "from": "project-owner", "at": "x", "scope": "verify", "owner": True}
+        d, j = self._start("held-owner", pending=held, not_started=True, head_after="0" * 40)
+        self.assertEqual((j["turn"], j["turn_scope"], j["turn_owner"], j["head_after"]), (1, "full", True, None))
 
     def test_main_reviewer_avoids_a_second_reviewer_bound_first(self):
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
@@ -2126,7 +2141,13 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual((ex.exception.code, out.getvalue().strip()), (1, f"pipeline rule: {want}"))
         (o / "progress.md").write_text("10:00 explore — 1 brief\n10:02 upgrade: the server rule needs a design pair\n")
         self.assertEqual(server.pipeline_problems(P, "ho"), [])
-        (o / "progress.md").write_text("10:02 upgrade:\n")  # no reason
+        for progress in ("10:02 upgrade:\n", "10:02 upgrade:\n10:05 explore — 1 brief\n"):  # no reason on its line
+            (o / "progress.md").write_text(progress)
+            self.assertEqual(server.pipeline_problems(P, "ho"), [want], progress)
+        # an earlier orchestrator of the same task that was forced (and cancelled) does not exempt this one
+        self._job_dir(P, "20261224-000000-orchestrator-old0", {"id": "20261224-000000-orchestrator-old0", "project": P,
+                                                               "role": "orchestrator", "pipeline": pipeline.PRESETS["light"],
+                                                               "inputs": [str(tf)]}, "cancelled")
         self.assertEqual(server.pipeline_problems(P, "ho"), [want])
         for text in (brief + "### Pipeline\nPipeline: light\n",  # smaller than the hint
                      "# H\nPipeline: heavy\n" + brief,  # forced in the brief: never compared with the hint
@@ -2174,6 +2195,45 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(len(fixes()), 1)
         tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: implement:single > review:pair > fix:2\n")
         self.assertEqual(fixes(), [])
+
+    def test_fix_rounds_per_branch_from_the_ledger_and_the_roots_pipeline(self):
+        """Round 1 regressions: a fix the ledger ties to a commit of that writer turn counts without any result text
+        (3394 F3); failed writer turns and reviews with only deferred findings do not (3394 F3); cycles are kept per
+        branch (ce6f F6); the root's forced pipeline applies without a task file (ce6f F5, 3394 F4)."""
+        P = "rounds2"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None, pipeline="implement:single > review:pair > fix:1")
+        h1, h2, h3 = commit("lib/a.py", 3), commit("lib/a.py", 2), commit("lib/a.py", 1)
+        led = config.JOBS / P / "o" / "outcomes.jsonl"
+        led.write_text("".join(json.dumps({"ref": f"r#F{n}", "outcome": "fixed", "by": "w", "commits": [h[:7]]}) + "\n"
+                               for n, h in ((1, h2), (2, h3))))
+        put("r", "reviewer", "gpt-6.2-sol", [run(1, 5, h1), run(2, 15, h2)],
+            results={1: "- [F1] major x", 2: "- [F2] major y"})
+        writes = [run(1, 1, h1), run(2, 10, h2), run(3, 20, h3)]
+        put("w", "implementer", "gemini-4-neon-high", writes, results={2: "done", 3: "done"})
+        rounds = lambda: server.fix_rounds(P, [jobs.load_job(config.JOBS / P / i) for i in ("r", "w", "rb", "wb")
+                                               if (config.JOBS / P / i).exists()])
+        fixes = lambda: [p for p in server.pipeline_problems(P, "o") if "fix rounds" in p]
+        self.assertEqual(rounds(), 2)
+        self.assertEqual(fixes(), ["the task ran 2 fix rounds (review → writer cycles; owner work not counted) but its "
+                                   "pipeline `implement:single > review:pair > fix:1` allows 1; escalate instead of "
+                                   "another round"])
+        put("w", "implementer", "gemini-4-neon-high", writes[:2] + [run(3, 20, h3, status="failed")])
+        self.assertEqual((rounds(), fixes()), (1, []))
+        # a verification turn whose only finding was deferred arms nothing: a later recap of an old fix is no round
+        put("w", "implementer", "gemini-4-neon-high", writes + [run(4, 30, h3)],
+            results={2: "done", 3: "done", 4: "recap: [F1] fixed in " + h2[:7]})
+        put("r", "reviewer", "gpt-6.2-sol", [run(1, 5, h1), run(2, 15, h2), run(3, 25, h3)],
+            results={1: "- [F1] major x", 2: "- [F2] major y", 3: "F2: confirmed\n- [F3] minor z"})
+        with led.open("a") as f:
+            f.write(json.dumps({"ref": "r#F3", "outcome": "deferred"}) + "\n")
+        self.assertEqual(rounds(), 2)
+        # parallel reviews of two branches, then a fix on each: two cycles, not one
+        put("rb", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)], branch="feat/b", results={1: "- [F1] major b"})
+        put("wb", "implementer", "gemini-4-neon-high", [run(1, 12, h1)], branch="feat/b",
+            results={1: "[F1] fixed in abc1234"})
+        self.assertEqual(rounds(), 3)
 
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model
@@ -2357,18 +2417,14 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         g("checkout", "-qb", "feat/r")
         return repo, commit
 
-    def test_targeted_rereview_rule(self):
-        """AC2 / addendum C: after a fix, each reviewer whose blocker or major it fixed confirms it on the final head;
-        the others rerun only when the diff from the last head a foreign pair fully reviewed has more than 80 lines of
-        code or adds a path outside planned-paths.txt. Decided from runs (heads, scope) and git only."""
-        P = "rereview"
-        repo, commit = self._review_repo()
+    @staticmethod
+    def _review_jobs(P, repo):
+        """run(turn, minute, head, scope=None, status="done", **k) → a run record (3 minutes long); put(id, role,
+        model, runs, st="done", results={turn: text}, **job fields) writes the job on feat/r."""
         T = lambda m: f"2026-12-22T10:{m:02d}:00"
-        run = lambda turn, a, head, scope=None, status="done": {"turn": turn, "harness": "x", "started": T(a),
-                                                                "finished": T(a + 3), "status": status, "head": head,
-                                                                **({"scope": scope} if scope else {})}
-        led = config.JOBS / P / "o" / "outcomes.jsonl"
-        problems = lambda: server.pipeline_problems(P, "o")
+        run = lambda turn, a, head, scope=None, status="done", **k: {
+            "turn": turn, "harness": "x", "started": T(a), "finished": T(a + 3), "status": status, "head": head,
+            **({"scope": scope} if scope else {}), **k}
 
         def put(i, role, model, runs, st="done", results=None, **k):
             d = config.JOBS / P / i
@@ -2380,7 +2436,17 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             (d / "status").write_text(st)
             for t, text in (results or {}).items():
                 (d / "history" / f"turn-{t}-result.md").write_text(text + "\nSTATUS: done\n")
+        return run, put
 
+    def test_targeted_rereview_rule(self):
+        """AC2 / addendum C: after a fix, each reviewer whose blocker or major it fixed confirms it on the final head;
+        the others rerun only when the diff from the last head a foreign pair fully reviewed has more than 80 lines of
+        code or adds a path outside planned-paths.txt. Decided from runs (heads, scope) and git only."""
+        P = "rereview"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        led = config.JOBS / P / "o" / "outcomes.jsonl"
+        problems = lambda: server.pipeline_problems(P, "o")
         put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
         h1, h2 = commit("lib/a.py", 40), commit("lib/a.py", 10)
         writes = [run(1, 1, h1), run(2, 20, h2)]
@@ -2421,11 +2487,21 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
                       "tests/test_new.py", " ".join(problems()))
         (config.JOBS / P / "o" / "planned-paths.txt").write_text("tests/test_new\ntests/test_new.py\n")
         self.assertEqual(problems(), [])
-        # a reviewer that ended blocked must be continued until it ends done
-        (config.JOBS / P / "r2" / "status").write_text("blocked")
-        self.assertEqual(problems(), ["implementer w on feat/r: reviewer r2 (mai-code-2) ended its last turn blocked; "
-                                      "continue it with `agent reply` until it ends done on the final head"])
-        (config.JOBS / P / "r2" / "status").write_text("done")
+        # a reviewer that ended blocked is continued until a later turn ends done on the final head: a queued or
+        # failed retry does not clear it (ce6f F2); the message carries the diff since the last fully reviewed head
+        blocked = ["implementer w on feat/r: reviewer r2 (mai-code-2) ended its last turn blocked; continue it with "
+                   f"`agent reply` until it ends done on the final head (0 lines of code since the last fully reviewed "
+                   f"head {h4[:7]})"]
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 56, h5, status="blocked")], st="blocked")
+        self.assertEqual(problems(), blocked)
+        (config.JOBS / P / "r2" / "status").write_text("queued")  # `agent reply` queued the retry
+        self.assertEqual(problems(), blocked)
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 56, h5, status="blocked"), run(4, 57, h5, status="failed")],
+            st="failed")
+        self.assertEqual(problems(), blocked)
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 56, h5, status="blocked"), run(4, 57, h5)])
+        self.assertEqual(problems(), [])
+        put("r2", "reviewer", "mai-code-2", r2)
         # (c): the final head is seen by a live reviewer of another family, not only by one of the writer's family
         led.write_text(json.dumps({"ref": "r1#F1", "outcome": "rejected", "note": "x"}) + "\n")
         put("r1", "reviewer", "gpt-6.2-sol", r1[:-1])
@@ -2455,6 +2531,45 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             self.assertIn("is a large change", " ".join(problems()))
             put("k", "reviewer", "kimi-k3.1-pro", [run(1, 9, h1)])
             self.assertEqual(problems(), [])
+
+    def test_review_evidence_is_per_turn_and_per_branch(self):
+        """Round 1 regressions of the review rule: each count uses the model the qualifying turn ran (ce6f F1); a fresh
+        turn started after the last write as well as on the head (ce6f F8); the delta is named also next to a fresh
+        full pair (ce6f F8); a large change is measured from the base branch (ce6f F4); an explicit `head: None` on
+        a recorded run is kept (3394 F7)."""
+        P = "evidence"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        problems = lambda: server.pipeline_problems(P, "o")
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1, h2 = commit("lib/a.py", 40), commit("lib/a.py", 10)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2)])
+        sol = {"primary_model": "gpt-6.2-sol"}
+        put("ra", "reviewer", "kimi-k3.1-pro", [run(1, 6, h1, **sol)])
+        # rb ran Sol for its full review of h1, then MAI for a targeted check of h2: never a pair at h1
+        put("rb", "reviewer", "kimi-k3.1-pro", [run(1, 6, h1, **sol), run(2, 26, h2, primary_model="mai-code-2")])
+        self.assertIn("was reviewed by 1 model(s) of another family than its own (google)", " ".join(problems()))
+        put("ra", "reviewer", "mai-code-2", [run(1, 6, h1)])
+        self.assertEqual(problems(), [])
+        # a turn on the current head that started before the last write is not fresh (the write made no commit)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2), run(3, 30, h2)])
+        self.assertEqual(problems(), [f"implementer w on feat/r has no successful review after its last turn (10 lines "
+                                      f"of code since the last fully reviewed head {h1[:7]})"])
+        # a fresh full pair on the final head; a third reviewer still owes a confirmation, with the delta named
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2)])
+        put("ra", "reviewer", "mai-code-2", [run(1, 6, h1), run(2, 26, h2, "full")])
+        put("rb", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 26, h2, "full")])
+        put("rc", "reviewer", "kimi-k3.1-pro", [run(1, 6, h1)], results={1: "- [F1] major — x"})
+        self.assertEqual(problems(), [f"implementer w on feat/r: reviewer rc (kimi-k3.1-pro) raised [F1] major and has "
+                                      f"no done turn after the last write; reply to it: verify the fix of F1 and the "
+                                      f"lines it touched (10 lines of code since the last fully reviewed head {h1[:7]})"])
+        # the large-change size covers the whole branch, also for a writer job that resumed it at its last head
+        self.assertEqual(server.change_size({"repo": str(repo), "branch": "feat/r", "head_first": h2}), (1, 50))
+        self.assertEqual(server.change_size({"branch": "feat/r", "head_first": h2, "repo": str(self.d / "none")}), None)
+        # an explicit head of None (a turn whose work directory was gone) is never back-filled from the job
+        job = {"harness": "x", "model": "m", "turn": 2, "started": "s", "head_before": h1, "head_after": h2,
+               "runs": [{"turn": 2, "harness": "x", "model": "m", "started": "s", "status": "failed", "head": None}]}
+        self.assertIsNone(server.turn_records(job, "failed")[-1]["head"])
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"
@@ -2716,6 +2831,11 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         orch = prompt("orchestrator", "main")
         self.assertIn("the helper with the spec and the exploration only (it writes a blind pitch first)", orch)
         self.assertIn("upgrade: <reason>", orch)
+        # ce6f F7: a reviewer's first turn, and a replacement reviewer, is a full review of the whole branch
+        self.assertIn("This first turn is a full review: the whole branch diff against the spec, also when the task "
+                      "asks you to verify one fix", prompt("reviewer", "second"))
+        self.assertIn("A new reviewer job is always a full review", orch)
+        self.assertNotIn("# Review scope", helper)
 
     def test_reply_flags_travel_and_merge_with_a_held_message(self):
         jobs.save_job(self.d, {"id": "j", "project": "u", "role": "reviewer", "session": "s"})
