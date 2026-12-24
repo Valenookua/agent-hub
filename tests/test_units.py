@@ -3404,6 +3404,78 @@ class Reports(unittest.TestCase):
         self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
                    [f1, f2, f3])
 
+    def test_a_long_branch_folds_duplicates_and_groups_minor_findings(self):
+        cfg, rec, g = self._inputs("lb1")
+        (Path(cfg["repo"]) / "extra.py").write_text("x = 1\n")  # at head, shown by no code block
+        g("add", "extra.py"); g("commit", "-qm", "extra")
+        rec["head"] = g("rev-parse", "HEAD")
+        helpers.seed_long_branch(config.JOBS / "lb1", "lb1")
+        fs = report.branch_findings("lb1", rec)
+        self.assertEqual((len(fs), sum(f["outcome"] is not None for f in fs)), (103, 100))
+        cards = helpers.canvas_cards([{"id": f"{f['job']}#{f['ref']}", **f} for f in fs])
+        r1, r2 = (lambda n: f"{helpers.LONG_RV[0]}#F{n}"), (lambda n: f"{helpers.LONG_RV[1]}#F{n}")
+        fixed, deferred = next(c for c in cards if c[0] == r2(16)), next(c for c in cards if c[0] == r2(23))
+        self.assertEqual((len(cards), cards[0], cards[1], fixed, deferred),
+                         (62, [r1(1), *map(r2, (36, 37, 38, 39, 40, 1))], [r1(2), r2(2)],
+                          [*map(r2, (16, 17, 18, 19, 20, 21, 22, 31, 32, 33))], [*map(r2, range(23, 31)), r2(34), r2(35)]))
+        card = lambda i, ids: {"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0],
+                               "refs": ["C1"], "text": {"en": "why", "uk": "чому"}}
+        src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)))
+        docs = self._docs(cfg, rec, src(cards), fs)
+        en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
+        self.assertEqual(len(en), 64)  # more than the old 60
+        k0, kf = en[2], en[2 + cards.index(fixed)]
+        self.assertEqual((k0["author"], k0["badge"], k0["label"]), ("a1", "major · fixed", "F1 · major +6"))
+        self.assertEqual(docs["en"]["authors"]["a1"], {"name": "reviewer · codex/m"})
+        self.assertEqual(k0["html"].split("</p>")[:3], [
+            f"<p><b>{r1(1)}</b> major · reviewer · codex/m: `calc.py:2` finding F1 &lt;b&gt; <i>ledger: fixed</i>",
+            f"<p>also raised: <b>{r2(36)}</b> nit · reviewer · codex/m: `calc.py:2` finding F36 &lt;b&gt; "
+            f"<i>ledger: duplicate · attached to {r1(1)}</i>",
+            f"<p>also raised: <b>{r2(37)}</b> nit · reviewer · codex/m: `calc.py:2` finding F37 &lt;b&gt; "
+            f"<i>ledger: duplicate · duplicate of 20261224-000000-reviewer-ffff#F1 · attached to {r1(1)}</i>"])
+        self.assertTrue(k0["html"].endswith(f"<i>ledger: duplicate · duplicate of {r1(1)}</i></p><p>why</p>"))
+        self.assertIn(f"<p>також: <b>{r2(36)}</b> nit · reviewer · codex/m: `calc.py:2` finding F36 &lt;b&gt; "
+                      f"<i>реєстр: duplicate · приєднано до {r1(1)}</i></p>", uk[2]["html"])
+        self.assertEqual((kf["author"], kf["badge"], kf["label"]), ("reporter", "fixed · 10 findings", "10 findings"))
+        self.assertIn(f"<p><b>{r2(17)}</b> minor · reviewer · codex/m: `calc.py:2` finding F17 &lt;b&gt; "
+                      "<i>ledger: fixed</i></p>", kf["html"])
+        self.assertIn(f"<p>also raised: <b>{r2(31)}</b> minor · reviewer · codex/m: `calc.py:2` finding F31 &lt;b&gt; "
+                      f"<i>ledger: duplicate · duplicate of {r2(16)}</i></p><p>also raised", kf["html"])
+        self.assertIn(f"<p>також: <b>{r2(31)}</b>", uk[2 + cards.index(fixed)]["html"])
+        self.assertEqual(en[3]["label"], "F2 · blocker +1")
+        self.assertEqual(set(re.findall(r"</?(\w+)", "".join(b.get("html", "") for b in en + uk))),
+                         {"p", "b", "i", "code"})  # code: the reporter's own `x` markup
+        move = lambda k, to: [[*c, k] if c is to else [x for x in c if x != k] for c in cards]  # to None: off every card
+        loose = [r2(n) for n in range(36, 41)]
+        cases = [([[cards[0][-1], *cards[0][:-1]], *cards[1:]], "blocks[2].finding: a card with several findings starts"),
+                 ([[r1(1), r2(1)], loose, *cards[1:]], "blocks[3].finding: a card with several findings starts"),
+                 ([c + cards[1] if c is fixed else c for c in cards if c is not cards[1]], "blocker and major findings"),
+                 ([c + deferred if c is fixed else c for c in cards if c is not deferred], "with one outcome"),
+                 (move(r2(2), cards[2]), f"blocks[4].finding: {r2(2)} is a duplicate of {r1(2)}: list it"),
+                 ([*move(r2(31), None), [r2(31)]], f"{r2(31)} is a duplicate of {r2(16)}"),
+                 (move(r2(33), deferred), f"{r2(33)} is a duplicate of {r2(18)}"),
+                 ([[*cards[0], r1(1)], *cards[1:]], "blocks[2].finding: one finding id, or a list of different ids"),
+                 ([cards[0], [*cards[1], r1(1)], *cards[2:]], "a finding has more than one card"),
+                 ([cards[0][:-2] + cards[0][-1:], *cards[1:]], f"missing: {r2(40)}"),
+                 ([[r1(1), "nope#F1"], *cards[1:]], "blocks[2].finding: is not a finding"),
+                 ([[r1(1), 7], *cards[1:]], "blocks[2].finding: one finding id")]
+        for cs, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, src(cs), fs)
+                self.assertIn(field, str(cm.exception))
+        for k in (r2(36), r2(41)):  # duplicates of an open finding: that finding needs a card, the duplicate on it
+            fs2 = [{**f, "same_as": r2(41)} if f"{f['job']}#{f['ref']}" == r2(36) else f for f in fs]
+            with self.subTest(open=k), self.assertRaisesRegex(report.Refused, f"{r2(36)} is a duplicate of {r2(41)}"):
+                self._docs(cfg, rec, src(cards if k == r2(36) else [*cards, [r2(41)]]), fs2)
+        self._docs(cfg, rec, src([[x for x in c if x != r2(36)] for c in cards] + [[r2(41), r2(36)]]), fs2)  # on its card
+        for k, i in ((r2(17), cards.index(fixed)), (r2(1), 0), (r2(37), 0)):  # every listed finding's files need refs
+            fs2 = [{**f, "text": "`calc.py:2` and `extra.py:1`"} if f"{f['job']}#{f['ref']}" == k else f for f in fs]
+            with self.subTest(second_file=k):
+                with self.assertRaisesRegex(report.Refused, re.escape(f"blocks[{2 + i}].refs: finding {k} names a "
+                                                                      "location (file 2 in its text)")):
+                    self._docs(cfg, rec, src(cards), fs2)
+
     def test_branch_findings_reads_the_branch_jobs_and_the_ledger(self):
         cfg, rec, g = self._inputs("in6")
         orch, rv, other = "20261224-000000-orchestrator-0004", "20261224-000100-reviewer-0005", \

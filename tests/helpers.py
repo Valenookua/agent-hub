@@ -132,6 +132,66 @@ class Hub:
         return [r for r in rows if harness is None or r["harness"] == harness]
 
 
+# A long branch for Canvas reports (unit, server and real-renderer tests): an orchestrator's ledger and two started
+# reviewer jobs on feat/sum. 100 settled findings — 60 blocker/major, 15 duplicates linked to them, 15 minor/nit with
+# two outcomes, 5 duplicates of those, 5 unlinked duplicates — and 3 open ones: 64 blocks by canvas_cards.
+LONG_ORCH, LONG_RV = "20261224-005900-orchestrator-0a00", ("20261224-010000-reviewer-0a01", "20261224-010100-reviewer-0a02")
+
+
+def seed_long_branch(jobs, project):
+    """Write those jobs under `jobs` (state/jobs/<project>) → {finding id: (severity, outcome, same_as)}."""
+    r1, r2 = LONG_RV
+    led = {f"{r1}#F{n}": ("major" if n % 2 else "blocker", "fixed" if n % 3 else "accepted", None) for n in range(1, 61)}
+    led.update({f"{r2}#F{n}": ("major", "duplicate", f"{r1}#F{n}") for n in range(1, 16)})
+    led.update({f"{r2}#F{n}": ("minor" if n % 2 else "nit", "fixed" if n < 23 else "deferred", None) for n in range(16, 31)})
+    led.update({f"{r2}#F{n}": ("minor", "duplicate", f"{r2}#F{t}") for n, t in zip(range(31, 36), (16, 17, 18, 23, 24), strict=True)})
+    led.update({f"{r2}#F{n}": ("nit", "duplicate", "20261224-000000-reviewer-ffff#F1" if n % 2 else "")
+                for n in range(36, 41)})  # unlinked: another branch's finding, or none
+    led.update({f"{r2}#F{n}": ("minor", None, None) for n in range(41, 44)})
+    common = {"project": project, "harness": "codex", "model": "m", "branch": "feat/sum", "started": "2026-12-24T00:00:00"}
+    for i, role in ((LONG_ORCH, "orchestrator"), (r1, "reviewer"), (r2, "reviewer")):
+        (jobs / i).mkdir(parents=True)
+        (jobs / i / "job.json").write_text(json.dumps({"id": i, "role": role, "parent": None if i == LONG_ORCH
+                                                       else LONG_ORCH, **common}))
+        (jobs / i / "status").write_text("done")
+    for r in (r1, r2):
+        (jobs / r / "result.md").write_text("Summary: findings\n" + "".join(
+            f"- [{k[len(r) + 1:]}] {sev} `calc.py:2` finding {k[len(r) + 1:]} <b>\n" for k, (sev, _, _) in led.items()
+            if k.startswith(r)) + "STATUS: done\n")
+    (jobs / LONG_ORCH / "outcomes.jsonl").write_text("".join(json.dumps(
+        {"ref": k, "outcome": o, **({"same_as": s} if s is not None else {})}) + "\n" for k, (_, o, s) in led.items() if o))
+    return led
+
+
+def canvas_cards(findings):
+    """Cards by the canvas-report rules for facts.json findings ({id, severity, outcome, same_as}) → [[ids]], primary
+    first: a card per settled blocker/major, one per outcome for minor/nit; a duplicate naming a finding of the branch
+    joins that finding's card (an open one gets a card then), other duplicates join the first card."""
+    by, cards, home, groups = {f["id"]: f for f in findings}, {}, {}, {}
+    linked = lambda f: f.get("outcome") == "duplicate" and f.get("same_as") in by and f["same_as"] != f["id"]
+    for f in findings:
+        if f.get("outcome") not in (None, "duplicate"):
+            key = f["id"] if f["severity"] in ("blocker", "major") else groups.setdefault(f["outcome"], f["id"])
+            cards.setdefault(key, []).append(f["id"])
+            home[f["id"]] = key
+    first = next(iter(cards))
+    for f in findings:
+        if f.get("outcome") == "duplicate" and not linked(f):
+            cards[first].append(f["id"])
+            home[f["id"]] = first
+    for f in findings:
+        if linked(f):
+            r = f["same_as"]
+            for _ in by:  # a chain of duplicates ends at the finding it duplicates (a cycle stops anywhere)
+                if not linked(by[r]):
+                    break
+                r = by[r]["same_as"]
+            if r not in home:
+                cards[r], home[r] = [r], r
+            cards[home[r]].append(f["id"])
+    return list(cards.values())
+
+
 # Canvas report doubles, written at test time and patched in by tests only (production has no bypass):
 # sandbox-exec records its profile and runs node, optionally with a preload that stands in for the kernel's network
 # denial; node records its calls and acts like the renderer (flags in its state folder change what it does).
