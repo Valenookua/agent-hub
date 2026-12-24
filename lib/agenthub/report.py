@@ -34,6 +34,7 @@ RENDERER, LANGS = "canvas-build.mjs", ("en", "uk")
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 ID = re.compile(r"[A-OQ-Z]\d{1,4}", re.ASCII)  # renderer block ids; P is the reader's pins
 TARGET = re.compile(r"([A-OQ-Z]\d{1,4})(?::[1-9]\d{0,6}(?:-[1-9]\d{0,6})?)?", re.ASCII)
+SURROGATE = re.compile(r"[\ud800-\udfff]")
 LOC = re.compile(r"`([A-Za-z0-9_.+@/-]+):\d+")  # a finding's `path:line`
 OUTCOMES = ("fixed", "accepted", "rejected", "deferred", "duplicate")
 # The reporter's fields per block kind, from the renderer audit (step 0): file-backed fields (file, sources, string
@@ -233,7 +234,7 @@ def _text(v, at, lang, both=False, limit=2000):
     else:
         _need(not both, at, 'must be {"en": …, "uk": …}')
     _need(isinstance(v, str) and v.strip() and len(v) <= limit, at, f"must be a text of 1 to {limit} characters")
-    _need(not re.search(r"[\ud800-\udfff]", v), at, "must be valid Unicode text")
+    _need(not SURROGATE.search(v), at, "must be valid Unicode text")
     return v
 
 
@@ -248,6 +249,7 @@ def _clean(v, at, forms, private, is_html=False):
     """Every string scrubbed of local paths (escaped placeholders inside html); refused when it names a private
     project, organisation or folder — the message names the field only."""
     if isinstance(v, str):
+        _need(not SURROGATE.search(v), at, "must be valid Unicode text")
         v = scrub(v, [(html.escape(p), html.escape(r)) for p, r in forms] if is_html else forms)
         plain = html.unescape(v) if is_html else v
         _need(not any(p.search(plain) for p in private), at, "names another project, a work organisation or a work folder")

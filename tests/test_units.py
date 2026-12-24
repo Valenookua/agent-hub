@@ -3341,6 +3341,8 @@ class Reports(unittest.TestCase):
         self.assertIn(f"<i>ledger: duplicate · duplicate of {other} · commits of the fixing job: def5678</i>", k2["html"])
         self.assertIn(f"<i>реєстр: duplicate · дублікат {other} · коміти виправлення: def5678</i>",
                       docs["uk"]["blocks"][3]["html"])
+        with self.assertRaisesRegex(report.Refused, r"en\.blocks\[3\]\.html: must be valid Unicode"):
+            self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")), [f1, {**f2, "same_as": "\ud800"}])
         f2["outcome"] = "accepted"
         self.assertIn(f"also raised as {other}", self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")),
                                                             [f1, f2])["en"]["blocks"][3]["html"])
