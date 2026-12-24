@@ -278,11 +278,9 @@ def _ledger(f, lang, project):
 
 
 def branch_jobs(project, rec):
-    """The jobs a report presents: every job that ran on the branch, plus the orchestrator's task when one is named."""
+    """The jobs a report presents: every job that ran on the branch."""
     jobs = _load(project)
-    pairs = {d.name: (d, j) for d, j in task_jobs(project, root=rec["root"])} if rec.get("root") else {}
-    pairs.update((i, (JOBS / project / i, j)) for i, j in jobs.items() if job_branch(project, j) == rec["branch"])
-    return [pairs[i] for i in sorted(pairs)]
+    return [(JOBS / project / i, jobs[i]) for i in sorted(jobs) if job_branch(project, jobs[i]) == rec["branch"]]
 
 
 def branch_findings(project, rec):
@@ -489,7 +487,7 @@ def report_url(project, rid, lang="en"):
 
 
 def report_record(project, rid):
-    """The provenance record `agent report` wrote ({branch, base, head, created, root}), or None: the names are checked
+    """The provenance record `agent report` wrote ({branch, base, head, created}), or None: the names are checked
     before any path is built; a regular file reached without symlinks."""
     if not (isinstance(project, str) and PROJ.fullmatch(project) and isinstance(rid, str) and RID.fullmatch(rid)):
         return None

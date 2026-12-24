@@ -358,7 +358,7 @@ def cmd_report(a):
             if read(JOBS / p / f.stem / "status").strip() not in ("failed", "cancelled", "timeout"):
                 return print(f.stem)
     rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
-    rec, d = {"branch": branch, "base": base, "head": head, "created": created, "root": root and root["id"]}, JOBS / p / rid
+    rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
     pairs = branch_jobs(p, rec)
     d.mkdir(parents=True)
     (d / "facts.json").write_text(json.dumps({**rec, "findings": [

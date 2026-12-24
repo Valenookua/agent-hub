@@ -3156,7 +3156,7 @@ class Reports(unittest.TestCase):
     def _inputs(self, name):
         repo, base, head, g = self._repo(name)
         cfg = self._project(name, repo)
-        return cfg, {"branch": "feat/sum", "base": base, "head": head, "root": None}, g
+        return cfg, {"branch": "feat/sum", "base": base, "head": head}, g
 
     @staticmethod
     def _src(*more, **over):
@@ -3372,13 +3372,14 @@ class Reports(unittest.TestCase):
         (d / "result.md").write_text("Summary: x\n- [F1] major elsewhere\nSTATUS: done\n")
         (config.JOBS / "in6" / orch / "outcomes.jsonl").write_text(json.dumps(
             {"ref": f"{rv}#F1", "outcome": "fixed", "commits": [rec["head"][:7]]}) + "\n")
-        self.assertEqual(report.branch_findings("in6", {**rec, "root": None}), [])
-        fs = report.branch_findings("in6", {**rec, "root": orch})
+        self.assertEqual(report.branch_findings("in6", rec), [])  # a job of the task that ran elsewhere does not count
+        jobs.save_job(config.JOBS / "in6" / rv, {**jobs.load_job(config.JOBS / "in6" / rv), "branch": "feat/sum"})
+        fs = report.branch_findings("in6", rec)
         self.assertEqual([(f["job"], f["ref"], f["outcome"], f["commits_exact"]) for f in fs],
                          [(rv, "F1", "fixed", True), (rv, "F2", None, False)])
         self.assertEqual(fs[0]["commits"], [{"sha": rec["head"][:7], "subject": "fix: sum"}])
         jobs.save_job(config.JOBS / "in6" / other, {**jobs.load_job(config.JOBS / "in6" / other), "branch": "feat/sum"})
-        self.assertEqual(len(report.branch_findings("in6", {**rec, "root": orch})), 3)
+        self.assertEqual(len(report.branch_findings("in6", rec)), 3)
 
     # ------------------------------------------------------------ restricted builds and publication
 
@@ -3547,17 +3548,18 @@ class Reports(unittest.TestCase):
             cli.cmd_report(a)
         self.assertIn("no candidates for reporter.main", str(cm.exception))
         config.ROUTING_LOCAL_FILE.write_text(shared)
-        (config.JOBS / "ar1" / rv / "result.md").write_text("Summary: x\n- [F1] major wrong sign\nSTATUS: done\n")
+        (config.JOBS / "ar1" / rv / "result.md").write_text("Summary: x\n- [F1] major elsewhere\nSTATUS: done\n")
+        (config.JOBS / "ar1" / imp / "result.md").write_text("Summary: x\n- [C1] major wrong sign\nSTATUS: done\n")
         (config.JOBS / "ar1" / orch / "outcomes.jsonl").write_text(json.dumps(  # a lone surrogate in a ledger field
-            {"ref": f"{rv}#F1", "outcome": "duplicate", "same_as": "\ud800"}) + "\n")
+            {"ref": f"{imp}#C1", "outcome": "duplicate", "same_as": "\ud800"}) + "\n")
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)
         rid = out.getvalue().strip()
         req = json.loads((config.REPORTS / "ar1" / "requests" / f"{rid}.json").read_text())
-        self.assertEqual(req, {**rec, "root": orch, "created": req["created"]})
+        self.assertEqual(req, {**rec, "created": req["created"]})
         facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
-        self.assertEqual((facts["branch"], facts["head"]), ("feat/sum", rec["head"]))
-        self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{rv}#F1", "\ud800")])
+        self.assertEqual((facts["branch"], facts["head"]), ("feat/sum", rec["head"]))  # the branch's jobs only
+        self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
         self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
             cli.cmd_report(argparse.Namespace(target="feat/sum"))  # the same head, still queued: the same job
