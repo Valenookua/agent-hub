@@ -174,11 +174,11 @@ def canvas_cards(findings):
             key = f["id"] if f["severity"] in ("blocker", "major") else groups.setdefault(f["outcome"], f["id"])
             cards.setdefault(key, []).append(f["id"])
             home[f["id"]] = key
-    first = next(iter(cards))
+    first = next(iter(cards), None)
     for f in findings:
-        if f.get("outcome") == "duplicate" and not linked(f):
-            cards[first].append(f["id"])
-            home[f["id"]] = first
+        if f.get("outcome") == "duplicate" and not linked(f):  # a card of its own when there is no other
+            cards.setdefault(first or f["id"], []).append(f["id"])
+            home[f["id"]] = first or f["id"]
     for f in findings:
         if linked(f):
             r = f["same_as"]

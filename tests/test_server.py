@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 
 import memory_challenge as mc
-from helpers import AGENT, Hub, write_doubles
+from helpers import AGENT, LONG_RV, Hub, seed_long_branch, write_doubles
 
 HARNESSES = ["codex", "agy", "opencode"]
 
@@ -2064,16 +2064,34 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual((by[r]["task_file"], by[r]["task_files"], by[r]["parent"]), ("a.md", ["a.md", "b.md"], None))
                 self.assertEqual([Path(x).name for x in self.h.job(r)["inputs"]], ["facts.json", "a.md", "b.md"])
 
-    def test_agent_report_with_the_real_renderer(self):
-        if not os.environ.get("AGENT_CANVAS_ZIP") or not shutil.which("node"):
-            self.skipTest("needs AGENT_CANVAS_ZIP (the real renderer ZIP) and node")
-        self._report_setup(real=True)
+    def _long_report(self, real=False):
+        """A branch with 100 settled findings (helpers.seed_long_branch) reported and published within the limits:
+        duplicates folded and minor findings grouped by the reporter (the fake's canvas_cards), hostile text escaped."""
+        self._report_setup(real)
+        seed_long_branch(self.h.hub / "state" / "jobs" / "repo", "repo")
         rid = self._report()
-        self.assertTrue(self.h.wait_status(rid, "done", 60), self.h.result(rid))
+        self.assertTrue(self.h.wait_status(rid, "done", 120), self.h.result(rid))
+        facts = json.loads((self.h.job_dir(rid) / "facts.json").read_text())
+        self.assertEqual((len(facts["findings"]), sum(f["outcome"] is not None for f in facts["findings"])), (103, 100))
+        r1, r2 = LONG_RV
         for lang in ("en", "uk"):
+            doc = json.loads((self.h.hub / "state" / "reports" / "repo" / rid / lang / "review.json").read_text())
+            self.assertGreater(len(doc["blocks"]), 60)
+            cards = "".join(b["html"] for b in doc["blocks"] if b["kind"] == "comment")
+            for k in (f"{r1}#F1", f"{r2}#F1", f"{r2}#F36", f"{r2}#F16", f"{r2}#F17", f"{r2}#F31", f"{r2}#F35"):
+                self.assertIn(f"<b>{k}</b>", cards)  # folded, attached and grouped findings each have a line
             page = (self.h.hub / "state" / "reports" / "repo" / rid / lang / "index.html").read_text()
             self.assertNotIn("<script>alert(1)", page)
             self.assertIn("\\u003cscript>alert(1)", page)
+
+    def test_agent_report_of_a_long_branch(self):
+        self._long_report()
+
+    def test_agent_report_with_the_real_renderer(self):
+        if not os.environ.get("AGENT_CANVAS_ZIP"):
+            self.skipTest("needs AGENT_CANVAS_ZIP (the real renderer ZIP)")
+        self.assertTrue(shutil.which("node"), "AGENT_CANVAS_ZIP is set, but node is not on PATH")
+        self._long_report(real=True)
 
 
 if __name__ == "__main__":
