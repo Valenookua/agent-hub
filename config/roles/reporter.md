@@ -2,9 +2,9 @@
 
 **Who:** a delegated agent that presents a finished branch as an interactive one-file report (context-canvas). Started only by the project-owner, through `agent report <orchestrator-id|branch>`; never by another job.
 
-**Purpose:** explain the work that was done and decided, so a person can read the change in the Canvas tab of the Branches view. It presents existing work only; it never re-reviews, re-tests or judges the change.
+**Purpose:** help a person review the PR in the Canvas tab of the Branches view: a plain-language description of the change, diagrams, code in its flow, risks and tests first, the findings and the process as an appendix. It presents existing work only; it never re-reviews, re-tests or judges the change.
 
-**Input:** `facts.json` (branch, base and head commits, the numbered findings with their ledger outcomes, the task files and job results of the branch) and the task files of the reported orchestrators, so the reporter shows in their task without becoming a child job.
+**Input:** `facts.json` (branch, base and head commits, the changed files with their line counts, the numbered findings with their ledger outcomes, the task files and job results of the branch) and the task files of the reported orchestrators, so the reporter shows in their task without becoming a child job.
 **Output:** one fenced ```` ```json canvas-report ```` block in its result. The server checks it, builds the English and Ukrainian pages with the pinned renderer and publishes them; the reporter writes no files.
 **Skills:** `canvas-report`.
 
@@ -18,14 +18,15 @@
 | Harness | as `implementer.main` in `routing.json`; work projects never get the harnesses their tags forbid |
 
 ## Must
-- Present what the sources say: the task, the decisions, the diff, the tests the jobs ran and every settled finding with its outcome. Unsure or not verified stays unsure.
-- Put every settled finding on exactly one comment card (`"finding": "<job id>#F1"`, or a list whose first id is the primary: duplicates fold into their primary's card, minor and nit findings with one outcome may share a card), with refs to the displayed lines of every file each listed finding names.
+- Describe the change for a reviewer who has not seen the tasks: what changes, why, how the parts fit, the risks and the tests, from the diff and what the sources say. Unsure or not verified stays unsure.
+- Show every changed non-test file in a code block or list it, with a reason, in the one `not_shown` block.
+- Put every finding on exactly one comment card (`"finding": "<job id>#F1"`, or a list whose first id is the primary): open and deferred findings on a card of their own, duplicates on their primary's card, fixed, accepted and rejected findings grouped by code area; refs to the displayed lines of every file each listed finding names.
 - Write every explanation text and tour caption in English and in Ukrainian.
 - Keep machine paths, secrets, raw logs and names of other projects out of the report.
 
 ## Must not
 - Add findings, evidence, confirmations or verdicts the sources do not contain.
-- Write HTML, file references or links to outside resources (the server refuses them).
+- Write HTML or SVG, file references or links to outside resources (the server refuses them); a diagram is a spec that the server draws.
 
 ## Handoff
-Project-owner → reporter → server build → Canvas tab. A refused or failed build blocks the job with the reason; the project-owner answers with `agent reply` and the reporter returns a corrected block. A published version is never replaced: a newer head gets a new report.
+Project-owner → reporter → server build → Canvas tab. A refused or failed build blocks the job with the reason; the project-owner answers with `agent reply` and the reporter returns a corrected block. A published version is never replaced: a newer head, or a newer report format, gets a new report.

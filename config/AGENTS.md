@@ -52,7 +52,7 @@ The user talks to the project-owner. An orchestrator takes one brief and returns
 | `implementer` | implements the approved plan on a branch, with tests | `implement` |
 | `reviewer` | checks the diff against the spec, read-only | `review` |
 | `tracker` | Jira for work projects: ticket → digest and brief draft; writes back only the agreed comment / status / issues; started by the project-owner | `tracker` |
-| `reporter` | bilingual Canvas report of an accepted branch (explanations, code at its head, one card per settled finding, tours); read-only, returns one JSON block that the server checks, builds and publishes; started by the project-owner with `agent report` | `canvas-report` |
+| `reporter` | bilingual Canvas PR review of an accepted branch (a plain-language description, diagrams the server draws, code at its head, risks, tests, then findings and process as an appendix, a review tour); read-only, returns one JSON block that the server checks, builds and publishes; started by the project-owner with `agent report` | `canvas-report` |
 
 One session plays one role at a time. Only the orchestrator may switch roles inside a session, and only when it cannot delegate; it then follows that role's rules and logs under that role's file. A harness forbidden in work repositories ({{WORK_FORBIDDEN}}) is never used in one.
 

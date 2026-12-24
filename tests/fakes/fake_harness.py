@@ -34,18 +34,24 @@ def after(argv, flag):
 
 
 def reporter(prompt):
-    """A reporter's result from its facts.json: one canvas-report block with the settled findings on cards by the
-    skill's rules (helpers.canvas_cards: duplicates folded, minor/nit grouped) and hostile text in its strings;
-    $FAKE_STATE/report-bad names a file that is not in the repository."""
+    """A reporter's result from its facts.json: one canvas-report block with the findings on cards by the skill's
+    rules (helpers.canvas_cards: duplicates folded, settled minor/nit grouped), calc.py shown and the other changed
+    non-test files listed as not shown, a diagram, and hostile text in its strings and labels; $FAKE_STATE/report-bad
+    names a file that is not in the repository."""
     import re
     facts = json.loads(Path(re.search(r"(/\S+/facts\.json)", prompt).group(1)).read_text())
     x = "<script>alert(1)</script>"
     cards = [{"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0], "refs": ["C1"], "label": x,
               "text": {"en": f"card {x}", "uk": "картка"}} for i, ids in enumerate(canvas_cards(facts["findings"]))]
+    rest = [{"path": f["path"], "why": x} for f in facts["files"] if not f["test"] and f["path"] != "calc.py"]
+    flow = {"nodes": [{"id": "add", "label": {"en": x, "uk": "додавання"}, "group": x}, {"id": "out", "label": "[[C1|x]]"}],
+            "edges": [{"from": "add", "to": "out", "label": "<b>sum</b>"}, {"from": "out", "to": "add"}]}
     block = {"title": {"en": f"Report of {facts['branch']} {x}", "uk": "Звіт"}, "blocks": [
-        {"id": "E1", "kind": "explain", "title": x, "text": {"en": f"`add` {x}", "uk": "`add` виправлено"}, "refs": ["C1"]},
+        {"id": "E1", "kind": "explain", "title": x, "text": {"en": f"`add` {x}", "uk": "`add` виправлено"}, "refs": ["C1"],
+         **({"not_shown": rest} if rest else {})},
         {"id": "C1", "kind": "code", "path": "missing.py" if (STATE / "report-bad").exists() else "calc.py",
-         "lines": [[1, 2]], "note": x}, *cards],
+         "lines": [[1, 2]], "note": x},
+        {"id": "E2", "kind": "explain", "text": {"en": f"flow {x}", "uk": "потік"}, "diagram": flow}, *cards],
         "tours": [{"id": "walk", "steps": [{"caption": {"en": "The fix.", "uk": "Виправлення."}, "focus": ["C1"]}]}]}
     return f"Summary: report of {facts['branch']}\n```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```\nSTATUS: done"
 

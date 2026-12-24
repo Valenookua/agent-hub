@@ -329,12 +329,12 @@ def request_lock(p):
         yield
 
 
-def head_owner(p, branch, head, skip=None):
-    """The request that holds a branch head: published, or its job not failed, cancelled, timed out or rejected (only
-    a missing status file means a request that stopped before `queued`); None if none does."""
+def head_owner(p, branch, head, skip=None, fmt=REPORT_FORMAT):
+    """The request of that report format that holds a branch head: published, or its job not failed, cancelled, timed
+    out or rejected (only a missing status file means a request that stopped before `queued`); None if none does."""
     for f in sorted((REPORTS / p / "requests").glob("*.json")):
         rec = report_record(p, f.stem)
-        if f.stem != skip and rec and (rec["branch"], rec["head"]) == (branch, head):
+        if f.stem != skip and rec and (rec["branch"], rec["head"], rec["format"]) == (branch, head, fmt):
             status = read(JOBS / p / f.stem / "status", None)
             if os.path.lexists(REPORTS / p / f.stem) or (
                     status is not None and status.strip() not in ("failed", "cancelled", "timeout", "rejected")):
@@ -368,7 +368,7 @@ def reply_locked(a, d):
     if why:
         sys.exit(f"refused: {why}")
     rec = job.get("role") == "reporter" and report_record(d.parent.name, d.name)
-    if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name)):
+    if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name, rec["format"])):
         sys.exit(f"refused: {other} holds this head now; a reply would build a second version")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
     if job.get("pid") and job.get("pid_start") and proc_start(job["pid"]) == job["pid_start"]:
@@ -389,7 +389,8 @@ def reply_locked(a, d):
 
 
 def cmd_report(a):
-    """Queue a reporter for a branch's head (one version per head) with its provenance record and facts.json."""
+    """Queue a reporter for a branch's head (one version per head and report format) with its provenance record and
+    facts.json."""
     if os.environ.get("AGENT_JOB_ID"):
         sys.exit("refused: `agent report` is run by the project-owner, not by a job")
     d = find_job(a.target) if JOB_ID.fullmatch(a.target) else None
@@ -419,12 +420,17 @@ def cmd_report(a):
         if other := head_owner(p, branch, head):
             return print(f"already published for {head[:12]}: {report_url(p, other)}"
                          if os.path.lexists(REPORTS / p / other) else other)
+        why = check_revs(repo, base, head)  # the commits are read safely before the diff is listed (fail closed)
+        files = None if why else changed_files(repo, base, head)
+        if files is None:
+            sys.exit(f"cannot report: {why or 'cannot list the changed files of the branch'}")
         rid, created = f"{now():%Y%m%d-%H%M%S}-reporter-{secrets.token_hex(2)}", now().isoformat(timespec="seconds")
-        rec, d = {"branch": branch, "base": base, "head": head, "created": created}, JOBS / p / rid
+        rec = {"branch": branch, "base": base, "head": head, "created": created, "format": REPORT_FORMAT}
+        d = JOBS / p / rid
         pairs = branch_jobs(p, rec)
         tasks = report_tasks(p, pairs, a.target if root else None)
         d.mkdir(parents=True)
-        (d / "facts.json").write_text(json.dumps({**rec, "findings": [
+        (d / "facts.json").write_text(json.dumps({**rec, "files": files, "findings": [
             {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
                                                                   "commits", "commits_exact")}} for f in task_findings(p, pairs)],
             "tasks": sorted(set(tasks).union(f for _, j in pairs for f in project_job_tasks(p, j))),
@@ -436,7 +442,7 @@ def cmd_report(a):
             "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch,
             "inputs": [str(d / "facts.json"), *tasks],
             "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); read facts.json first: it lists the "
-                    "task files and results.",
+                    "changed files (files), the findings, the task files and results.",
             "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
         write_atomic(d / "status", "queued")
         print(rid)
