@@ -126,6 +126,8 @@ $EDITOR ~/agent-hub/local.json && bin/install.sh   # first time only: replace th
 agent server install       # the login service (launchd), runs bin/agent from this repository
 ```
 
+Optional, for Canvas reports: Node ≥ 22.13 (or ≥ 23.5) on `PATH` and macOS `sandbox-exec` (built in). install.sh downloads the pinned [context-canvas](https://github.com/progerzua/context-canvas) renderer (see [Canvas reports](#canvas-reports)); without network it only warns, and everything else works.
+
 The first run creates `~/agent-hub` (or `$AGENT_HUB`) and copies `local.example.json` to `local.json` there; later runs leave it alone and stop if it is not valid JSON.
 
 New skill: add `config/skills/<name>.md` with `name` and `description` frontmatter, run `bin/install.sh`.
@@ -145,6 +147,10 @@ New skill: add `config/skills/<name>.md` with `name` and `description` frontmatt
 - Logs: every job writes a `Summary:` line (the first line of its result); the server adds status, duration, cost and the failure reason (`PROBLEM:`).
 
 ## Canvas reports
+
+A finished branch can be presented as an interactive one-file report built with [context-canvas](https://github.com/progerzua/context-canvas) (MIT): explanations, code excerpts frozen at the branch head, test output, one card per settled finding and short tours, in English and Ukrainian.
+
+**Pinned version.** `config/canvas.json` fixes the renderer release: currently `v0.1.0-beta.3`, its ZIP URL, the ZIP's `sha256` and the `renderer_sha256` of `canvas-build.mjs`. `bin/install.sh` downloads that ZIP, checks both digests and unpacks it into `~/agent-hub/vendor/context-canvas/<tag>/`; nothing is vendored into this repository and npm is not used. To upgrade, change `tag`, `url` and both digests together (take them from the release's `SHA256SUMS.txt`), run `AGENT_CANVAS_ZIP=<zip> bin/selftest` and `bin/install.sh`. context-canvas is in beta: read its release notes before moving to a newer tag.
 
 `agent report <orchestrator-id|branch>` (the project-owner, after accepting a branch; the branch form uses the project of the current folder) queues a **reporter** for the branch's current head and prints its id. There is one version per head: asking again prints the published URL, or the id of the reporter already queued, running or blocked for it. A reporter that failed, was cancelled, timed out or was rejected, or a request that stopped before it was queued, is requested anew. Requests of a project run one at a time (a lock in `state/reports/<project>/requests/`); without that lock nothing is queued. `agent reply` to a reporter takes the same lock and is refused while another request holds that head (published or still active).
 
