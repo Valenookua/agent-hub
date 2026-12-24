@@ -3771,7 +3771,8 @@ class Reports(unittest.TestCase):
                             (str(self.d / "logs" / "tp1" / "tasks" / "a.md"), None),  # the same suffix elsewhere
                             (f"{tasks}/../tasks/a.md", None), ("tasks/../tasks/a.md", None), ("tasks/x/a.md", None),
                             ("tasks/link.md", None), (str(tasks / "out.md"), None), ("tasks/sub.md", None),
-                            ("tasks/real.txt", None), ("a.md", None), ("logs/tp1/tasks/a.md", None), (None, None)]:
+                            ("tasks/real.txt", None), ("a.md", None), ("logs/tp1/tasks/a.md", None), (None, None),
+                            ("~nobody-here/a.md", None), (f"{tasks}/a\x00.md", None), ("tasks/a\x00.md", None)]:
                 with self.subTest(p=p):
                     self.assertEqual(jobs.project_task_file("tp1", p), want)
         self.assertEqual(jobs.task_refs("Brief: `tasks/a.md`. Also (/x/tasks/b.md), '~/t/c.md', \"tasks/d.md\"! "

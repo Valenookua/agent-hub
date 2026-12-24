@@ -37,17 +37,17 @@ def project_task_file(project, p):
     tasks = LOGS / project / "tasks"
     if not isinstance(p, str):
         return None
-    if p.startswith("tasks/") and p.count("/") == 1:
-        name = p[6:]
-    elif p.startswith(("/", "~")) and ".." not in Path(p).parts:
-        name = Path(p).name
-        if os.path.realpath(Path(p).expanduser()) != os.path.join(os.path.realpath(tasks), name):
+    try:  # job.json is editable: a NUL byte or an odd path is no task file, never an error
+        if p.startswith("tasks/") and p.count("/") == 1:
+            name = p[6:]
+        elif p.startswith(("/", "~/")) and ".." not in Path(p).parts:
+            name = Path(p).name
+            if os.path.realpath(Path(p).expanduser()) != os.path.join(os.path.realpath(tasks), name):
+                return None
+        else:
             return None
-    else:
-        return None
-    try:
         ok = TASK_NAME.match(name) and stat.S_ISREG(os.lstat(tasks / name).st_mode)
-    except OSError:
+    except (OSError, ValueError):
         return None
     return str(tasks / name) if ok else None
 
