@@ -36,6 +36,7 @@ One finding per line, numbered `[F1]`, `[F2]`, … (numbers continue across the 
 - `<command>` — pass/fail (excerpt if failed)
 ```
 No style nitpicks unless they break a project convention. If there are no real findings, say so plainly.
+End your first turn (and every full review) with `STATUS: done` once the review is complete, whatever you found; `blocked` only when you cannot review. A first turn that ends blocked or fails is not a full review: the server makes the next turn a full review again.
 
 ## Verification turn
 When the orchestrator replies to you after a fix without `--full` (the message says it is a verification turn), check only the fixes of your earlier findings and the lines they touched: `git diff <head you reviewed>..HEAD`.

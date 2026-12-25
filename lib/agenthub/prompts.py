@@ -70,6 +70,8 @@ def build_prompt(job, d, workdir):
     if job["role"] == "reviewer":
         parts.append("# Review scope\nThis first turn is a full review: the whole branch diff against the spec, also when "
                      "the task asks you to verify one fix (the server counts it as one of the required full reviews). "
+                     "End it with `STATUS: done` once the review is complete, whatever you found; `blocked` only when "
+                     "you cannot review. Until a full review ends done, every later turn is a full review again. "
                      "Later turns sent with `agent reply` say whether they are a full re-review or a verification turn.")
     if (job.get("route") or {}).get("slot") == "helper" and job["role"] == "architect":
         parts.append("# Pair helper\nYou are the independent half of a design pair. In this first turn, using only the spec "
@@ -93,8 +95,8 @@ def build_prompt(job, d, workdir):
             "line in the brief is advice: run it or something smaller; for anything heavier append one line "
             "`HH:MM upgrade: <reason>` to progress.md (the server flags it otherwise).") +
             "\nBlocks and presets (rules: implement / research are followed by review; conform comes after "
-            "implement, before its review; at most 3 fix rounds; a fix round is a review → writer cycle, owner work "
-            "forwarded with `reply --owner` does not count):\n"
+            "implement, before its review; at most 3 fix rounds; a fix round is a review → writer cycle, forwarding "
+            "the project-owner's work does not count):\n"
             + pipeline_help())
         cfg_p = load_project(job["project"]) or {}
         # precedence: this job, then the brief (task file), then the project default, then auto
@@ -137,11 +139,13 @@ def build_prompt(job, d, workdir):
             f"- To continue a finished or blocked job **with its context** (answer its question, send review findings "
             f"to the same implementer, ask a reviewer to re-check), run `{SELF} reply <id> \"message\" [--inputs file ...]` "
             "and then wait on the same id. Prefer this to a new job when the agent's earlier context matters. A reply to "
-            "a reviewer is a verification of its findings unless you add `--full` (a full re-review); add `--owner` when "
-            "you forward the project-owner's work. A new reviewer job is always a full review: when a reviewer's session "
-            "is gone, delegate a replacement to review the whole branch, never only to verify a fix.\n"
+            "a reviewer is a verification of its findings unless you add `--full` (a full re-review) or its full review "
+            "has not ended done yet (the server makes that turn a full review). A new reviewer job is always a full "
+            "review: when a reviewer's session is gone, delegate a replacement to review the whole branch, never only to "
+            "verify a fix.\n"
             f"- Before `implement`, write the paths the approved plan adds, one per line, to {d / 'planned-paths.txt'}: "
-            "after a fix, the server accepts a targeted re-review only without other added paths (`feature-dev`).\n\n"
+            "after a fix, the server accepts a targeted re-review only without other added paths (new test files "
+            "excepted; `feature-dev`).\n\n"
             f"# Outcomes\nFor every numbered finding `[F…]` / correction `[C…]` of your jobs, append one JSON line to "
             f"{d / 'outcomes.jsonl'} as soon as it is settled, after each triage and before `agent check` (format in "
             "`feature-dev`, Outcomes ledger). Role statistics and the re-review check are built from it.\n\n"

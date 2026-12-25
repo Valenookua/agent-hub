@@ -375,17 +375,16 @@ def reply_locked(a, d):
         sys.exit(f"the previous turn's process {job['pid']} is still running (it holds the agent session); "
                  "wait for it or cancel it first")
     sender = os.environ.get("AGENT_JOB_ID") or "project-owner"
-    # scope: a reviewer's full re-review or a verification turn; owner: owner work, never a fix round (fix:N)
+    # scope: a reviewer's full re-review or a verification turn (the server keeps it full until a full review ended done)
     msg = {"message": a.message, "inputs": [str(Path(p).expanduser().resolve()) for p in a.inputs], "from": sender,
-           "at": now().isoformat(timespec="seconds"), "scope": "full" if getattr(a, "full", False) else "verify",
-           "owner": bool(getattr(a, "owner", False)) or sender == "project-owner"}
+           "at": now().isoformat(timespec="seconds"), "scope": "full" if getattr(a, "full", False) else "verify"}
     try:  # a message the server held back (the job was blocked before its turn started) is delivered too
         old = json.loads(read(d / "pending_reply.json", "") or "null")
     except ValueError:
         old = None
     if isinstance(old, dict) and old.get("message"):
         msg.update(message=f"{old['message']}\n\n(then, from {msg['from']}:)\n{msg['message']}",
-                   inputs=list(old.get("inputs") or []) + msg["inputs"], owner=msg["owner"] or old.get("owner") is True,
+                   inputs=list(old.get("inputs") or []) + msg["inputs"],
                    scope="full" if "full" in (msg["scope"], old.get("scope")) else "verify")
     write_atomic(d / "pending_reply.json", json.dumps(msg, indent=2))
     (d / "status").write_text("queued")
@@ -930,7 +929,6 @@ def main():
     s = sub.add_parser("reply"); s.add_argument("id"); s.add_argument("message")
     s.add_argument("--inputs", nargs="*", default=[])
     s.add_argument("--full", action="store_true", help="a reviewer re-reviews the whole branch (default: verifies fixes)")
-    s.add_argument("--owner", action="store_true", help="forwarded owner work: never counts as a fix round")
     s.set_defaults(fn=cmd_reply)
     s = sub.add_parser("wait"); s.add_argument("ids", nargs="+")
     s.add_argument("--timeout", type=int, default=540); s.add_argument("--max-chars", type=int, default=8000)

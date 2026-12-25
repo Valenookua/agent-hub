@@ -356,7 +356,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def _start(self, P, setup=None, pending=None, **job):
         """start_job on a queued job in a fresh repo, with a harness that cannot be found: a launch reaches Popen and
         fails ("cannot run"). setup runs while the worktree is set up, after schedule() validated the job; bound: the
-        route schedule() picked, in memory only."""
+        route schedule() picked, in memory only. A reply turn's request file names the scope its prompt was built for."""
         bound = job.pop("bound", {})
         repo = TMP / f"{P}-repo"
         repo.mkdir()
@@ -377,7 +377,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 setup()
             return repo
         with patch.object(server, "workdir_for", workdir_for), patch.object(server, "build_prompt", lambda *a: "p"), \
-                patch.object(server, "build_reply_prompt", lambda *a: "p"), \
+                patch.object(server, "build_reply_prompt", lambda job, msg, turn: f"reply ({msg.get('scope')})"), \
                 patch.object(server, "harness_cmd", lambda *a, **k: [str(TMP / "no-such-harness")]):
             self.assertIsNone(server.start_job(d, {**jobs.load_job(d), **bound}, projects.load_project(P)))
         return d, jobs.load_job(d)
@@ -412,12 +412,34 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         d, j = self._start("late-none")  # nothing changed: it reaches the launch
         self.assertIn("cannot run", server.read(d / "result.md"))
 
-    def test_a_held_first_start_keeps_the_owner_flag_and_a_full_scope(self):
-        """a2af F1: a reply that starts a job the server held before its first turn carries its owner flag; the
-        turn is still a full review. 3394 F7: a new turn never keeps the previous turn's head_after."""
-        held = {"message": "go", "inputs": [], "from": "project-owner", "at": "x", "scope": "verify", "owner": True}
+    def test_a_held_first_start_keeps_a_full_scope(self):
+        """a2af F1: a reply that starts a job the server held before its first turn is still a full review. 3394 F7: a
+        new turn never keeps the previous turn's head_after."""
+        held = {"message": "go", "inputs": [], "from": "project-owner", "at": "x", "scope": "verify"}
         d, j = self._start("held-owner", pending=held, not_started=True, head_after="0" * 40)
-        self.assertEqual((j["turn"], j["turn_scope"], j["turn_owner"], j["head_after"]), (1, "full", True, None))
+        self.assertEqual((j["turn"], j["turn_scope"], j["head_after"]), (1, "full", None))
+        self.assertNotIn("turn_owner", j)
+
+    def test_a_reviewer_reply_stays_full_until_a_full_review_ended_done(self):
+        """M1 (external review): start_job keeps a reviewer's reply turn a full review, in the prompt it builds and the
+        scope it saves, until a full-scope turn ended done; then the reply's own scope holds (verify, or --full).
+        Runs from before scopes were recorded count as turn 1 full, later verify."""
+        run = lambda turn, status, **k: {"turn": turn, "harness": "codex", "model": "m", "status": status,
+                                         "started": f"2026-12-23T10:0{turn}:00", **k}
+        cases = (("blocked", [run(1, "blocked", scope="full")], "verify", "full"),
+                 ("failed", [run(1, "failed", scope="full")], "verify", "full"),
+                 ("verified-only", [run(1, "failed", scope="full"), run(2, "done", scope="verify")], "verify", "full"),
+                 ("done", [run(1, "blocked", scope="full"), run(2, "done", scope="full")], "verify", "verify"),
+                 ("explicit-full", [run(1, "done", scope="full")], "full", "full"),
+                 ("legacy", [run(1, "done")], "verify", "verify"),
+                 ("architect", [run(1, "failed", scope="full")], "verify", "verify"))  # reviewers only
+        for name, runs, asked, want in cases:
+            with self.subTest(name):
+                pending = {"message": "go on", "inputs": [], "from": "o", "at": "x", "scope": asked}
+                d, j = self._start(f"m1-{name}", pending=pending, session="s1", runs=runs, turn=len(runs),
+                                   started=runs[-1]["started"], role="architect" if name == "architect" else "reviewer")
+                self.assertEqual((j["turn"], j["turn_scope"]), (len(runs) + 1, want))
+                self.assertEqual(server.read(d / "history" / f"turn-{len(runs) + 1}-request.md"), f"reply ({want})")
 
     def test_main_reviewer_avoids_a_second_reviewer_bound_first(self):
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
@@ -2394,18 +2416,21 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(problems(), [f"implementer w on feat/r needs a full re-review after the last write by at least "
                                       f"2 models of another family than google (has 0): 81 lines of code since the last "
                                       f"fully reviewed head {h1[:7]}; a targeted re-review (`agent reply`) allows 80 lines "
-                                      "of code and no added path outside planned-paths.txt"])
+                                      "of code and no added path outside planned-paths.txt (new test files excepted)"])
         put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(5, 48, h4, "full")])
         self.assertIn("(has 1)", " ".join(problems()))
         put("r2", "reviewer", "mai-code-2", r2 := [run(1, 6, h1), run(2, 48, h4, "full")])
         self.assertEqual(problems(), [])  # a fresh full pair at the same head
-        # a new path outside the plan forces a full pair even with one line; listed exactly, it does not
-        h5 = commit("tests/test_new.py", 1)
+        # a new path outside the plan forces a full pair even with one line; listed exactly, it does not; a new test
+        # file never does (m2: it is neither listed nor named)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_new.py").write_text("t = 1\n")  # committed with docs/new.md
+        h5 = commit("docs/new.md", 1)
         put("w", "implementer", "gemini-4-neon-high", writes := writes + [run(5, 52, h5)])
         put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(6, 56, h5)])
         self.assertIn(f"0 lines of code since the last fully reviewed head {h4[:7]}; added outside the plan: "
-                      "tests/test_new.py", " ".join(problems()))
-        (config.JOBS / P / "o" / "planned-paths.txt").write_text("tests/test_new\ntests/test_new.py\n")
+                      "docs/new.md; a targeted re-review", " ".join(problems()))
+        (config.JOBS / P / "o" / "planned-paths.txt").write_text("docs/new\ndocs/new.md\n")
         self.assertEqual(problems(), [])
         # a reviewer that ended blocked is continued until a later turn ends done on the final head: a queued or
         # failed retry does not clear it (ce6f F2); the message carries the diff since the last fully reviewed head
@@ -2432,7 +2457,8 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         put("r1", "reviewer", "gpt-6.2-sol", r1)
         self.assertEqual(problems(), [])
         # duplicates confirm too, unless their target is rejected or deferred; deferred majors and minors never do
-        put("r2", "reviewer", "mai-code-2", r2, results={1: "- [F1] minor — name\n- [F2] major — same\n- [F3] major — x"})
+        # (raised in r2's full turn on h4: findings of its turn 1 count as confirmed by that turn, M2)
+        put("r2", "reviewer", "mai-code-2", r2, results={2: "- [F2] major — same\n- [F3] major — x"})
         led.write_text("".join(json.dumps(o) + "\n" for o in (
             {"ref": "r1#F1", "outcome": "fixed"}, {"ref": "r2#F2", "outcome": "duplicate", "same_as": "r1#F1"},
             {"ref": "r2#F3", "outcome": "deferred"})))
@@ -2515,6 +2541,40 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(len(problems()), 1)  # the same turn of a live reviewer still holds
         put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)])
         self.assertIn("has no successful review after its last turn", problems()[0])
+
+    def test_a_confirmed_finding_is_not_asked_again(self):
+        """M2 (external review): on fix round 2 only the reviewer whose finding that round fixed confirms it. A finding
+        counts as confirmed by a later done turn of its reviewer whose last write before it came after the finding's
+        turn, on that write's head; never by a reply on the same head before the fix, a failed retry, a turn on a stale
+        head, or the turn that raised it (a new finding on a confirmation turn waits for the next one)."""
+        P = "confirmed"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        problems = lambda: server.pipeline_problems(P, "o")
+        asked = lambda: [re.search(r"reviewer (\S+) .* raised (.*) and has no done turn", p).groups()
+                         for p in problems() if " raised " in p]
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1, h2 = commit("lib/a.py", 40), commit("lib/a.py", 10)
+        writes = [run(1, 1, h1), run(2, 20, h2)]
+        f1 = {1: "- [F1] major `lib/a.py:3` — wrong"}
+        # round 1: r1's F1 fixed on h2 and confirmed there; r2's verification turn on h2 finds a regression, F2
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 26, h2)], results={**f1, 2: "F1: confirmed — ok"})
+        put("r2", "reviewer", "mai-code-2", r2 := [run(1, 6, h1), run(2, 26, h2)], results={2: "- [F2] major — regression"})
+        # round 2: F2 fixed on h3; only r2 confirms
+        h3 = commit("lib/a.py", 5)
+        put("w", "implementer", "gemini-4-neon-high", writes + [run(3, 30, h3)])
+        self.assertEqual(asked(), [("r2", "[F2] major")])
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 34, h3)])
+        self.assertEqual(problems(), [])
+        for name, turns, st, results in (
+                ("a reply on the same head before the fix", [run(1, 6, h1), run(2, 12, h1)], "done", f1),
+                ("a failed retry", [run(1, 6, h1), run(2, 26, h2, status="failed")], "failed", f1),
+                ("a stale head", [run(1, 6, h1), run(2, 26, h1)], "done", f1),
+                ("a new finding on the confirmation turn", [run(1, 6, h1), run(2, 26, h2)], "done",
+                 {**f1, 2: "F1: confirmed — ok\n- [F3] major — regression"})):
+            put("r1", "reviewer", "gpt-6.2-sol", turns, st=st, results=results)
+            self.assertEqual(asked(), [("r1", "[F3] major" if "new finding" in name else "[F1] major")], name)
+            self.assertEqual(len(problems()), 1, name)
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"
@@ -2789,16 +2849,17 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         with patch.object(cli, "validate", return_value=(None, None)), contextlib.redirect_stdout(io.StringIO()), \
                 patch.dict(os.environ, {"AGENT_JOB_ID": "o"}):
             (self.d / "status").write_text("done")
-            reply(full=False, owner=False)
-            self.assertEqual((pending()["scope"], pending()["owner"]), ("verify", False))
+            reply(full=False)
+            self.assertEqual(pending()["scope"], "verify")
             (self.d / "status").write_text("blocked")  # held by the server: the next reply adds to it
-            reply(full=True, owner=True)
-            self.assertEqual((pending()["scope"], pending()["owner"]), ("full", True))
+            reply(full=True)
+            self.assertEqual(pending()["scope"], "full")
             (self.d / "pending_reply.json").unlink()
             (self.d / "status").write_text("done")
             os.environ.pop("AGENT_JOB_ID")
-            reply()  # the project-owner itself: owner work
-            self.assertEqual((pending()["scope"], pending()["owner"], pending()["from"]), ("verify", True, "project-owner"))
+            reply()  # the project-owner itself
+            self.assertEqual((pending()["scope"], pending()["from"]), ("verify", "project-owner"))
+            self.assertNotIn("owner", pending())  # m1: no owner flag
 
     def test_cancel_ends_blocked_jobs_and_keeps_final_ones(self):
         (self.d / "job.json").write_text(json.dumps({"id": "j", "role": "orchestrator", "session": "s"}))

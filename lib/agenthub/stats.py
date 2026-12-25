@@ -29,13 +29,20 @@ def turn_results(d):
     return sorted(files, key=lambda f: int(re.search(r"turn-(\d+)-", f.name).group(1)))
 
 
-def job_items(d):
-    """Items raised by a job over all its turns (a later turn may re-raise the same number: last one wins)."""
+def turn_items(d, turn=None):
+    """Items raised by a job over all its turns, each with the turn that raised it: {ref_suffix: (severity, turn)}
+    (a later turn may re-raise the same number: last one wins); result.md is the job's current turn."""
     out = {}
     for f in turn_results(d):
-        out.update(raised(read(f)))
-    out.update(raised(read(d / "result.md")))
+        n = int(re.search(r"turn-(\d+)-", f.name).group(1))
+        out.update((k, (v, n)) for k, v in raised(read(f)).items())
+    out.update((k, (v, turn)) for k, v in raised(read(d / "result.md")).items())
     return out
+
+
+def job_items(d):
+    """Items raised by a job over all its turns (a later turn may re-raise the same number: last one wins)."""
+    return {k: v for k, (v, _) in turn_items(d).items()}
 
 
 ITEM_LINE = re.compile(r"^\s*(?:[-*]|\d+\.)?\s*\**\[(F|C)(\d+)\]\**\s*\**(blocker|major|minor|nit)\b\**[\s:—–-]*(.*)$",
