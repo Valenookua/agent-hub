@@ -2156,65 +2156,54 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             self.assertEqual(server.pipeline_problems(P, "ho"), [], text)
 
     def test_fix_rounds_count_review_to_writer_cycles(self):
-        """AC3 / addendum B: a fix round is a review that raised findings, then a writer turn (main or helper) that
-        names `[F…] fixed in`; owner work and turns without fixes never use up fix:N, nor do raw turn counts."""
+        """AC3 (owner decision, round 3): a fix round is a writer turn (main or helper) after at least one review turn
+        that ended since the branch's previous writer turn, from turn records only; owner work closes the cycle
+        uncounted, so a helper after it cannot use the same review; finding IDs and recaps play no part."""
         P = "rounds"
         tf, _ = self._task(P, "fo")
         tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: light\n")  # fix:1
         T = lambda m: f"2026-12-22T10:{m:02d}:00"
 
-        def put(i, role, turns, slot="main"):  # turns: [(minute, result, owner)]
+        def put(i, turns, parent="x"):  # turns: [minute, or (minute, owner)]; ids: r… reviewer, h… helper, w… main
             d = config.JOBS / P / i
-            (d / "history").mkdir(parents=True, exist_ok=True)
+            d.mkdir(parents=True, exist_ok=True)
+            turns = [x if isinstance(x, tuple) else (x, False) for x in turns]
             runs = [{"turn": n, "harness": "x", "model": "m", "started": T(a), "finished": T(a + 2), "status": "done",
-                     "owner": owner} for n, (a, _, owner) in enumerate(turns, 1)]
-            jobs.save_job(d, {"id": i, "project": P, "role": role, "parent": "fo", "harness": "x", "model": "m",
-                              "route": {"slot": slot}, "turn": len(runs), "runs": runs, **{k: runs[-1][k] for k in
-                                                                                         ("started", "finished")}})
+                     "owner": owner} for n, (a, owner) in enumerate(turns, 1)]
+            jobs.save_job(d, {"id": i, "project": P, "role": "reviewer" if i[0] == "r" else "implementer",
+                              "parent": parent, "harness": "x", "model": "m", "turn": len(runs), "runs": runs,
+                              "route": {"slot": "helper" if i[0] == "h" else "main"}, **{k: runs[-1][k] for k in
+                                                                                       ("started", "finished")}})
             (d / "status").write_text("done")
-            for n, (_, text, _) in enumerate(turns, 1):
-                (d / "history" / f"turn-{n}-result.md").write_text(text + "\nSTATUS: done\n")
+            return jobs.load_job(d)
 
+        rounds = lambda *js: server.fix_rounds(P, list(js))
+        r, w = put("r1", [5]), put("w1", [1, 10])
+        self.assertEqual(rounds(r, w), 1)  # a writer turn after a review
+        self.assertEqual(rounds(put("r2", [5, 15]), put("w2", [1, 10, 20])), 2)  # two review → writer cycles
+        self.assertEqual(rounds(r, put("w3", [1, (10, True)])), 0)  # owner work (agent reply --owner)
+        self.assertEqual(rounds(put("r3", [5, 15]), put("r4", [6]), put("w4", [1, 20])), 1)  # reviews, one writer
+        self.assertEqual(rounds(r, put("w3", [1, (10, True)]), put("h1", [12])), 0)  # owner, then the helper
+        self.assertEqual(rounds(r, w, put("h2", [12])), 1)  # main and helper after the same review: one round
         fixes = lambda: [p for p in server.pipeline_problems(P, "fo") if "fix rounds" in p]
-        put("r", "reviewer", [(5, "- [F1] major x", False), (15, "- [F2] major y", False), (25, "no findings", False)])
-        put("w", "implementer", [(1, "first turn", False), (10, "[F1] fixed in abc1234", False)])
-        put("h", "implementer", [(12, "[F1] fixed in abc1234 too", False), (20, "[F2] fixed in def5678", False)],
-            slot="helper")  # the helper's first turn follows the same review as main's fix: one round, not two
-        self.assertEqual(server.fix_rounds(P, [jobs.load_job(config.JOBS / P / i) for i in "rwh"]), 2)
+        put("r", [5, 15, 25], "fo"), put("w", [1, 10, 20], "fo")
         self.assertEqual(fixes(), ["the task ran 2 fix rounds (review → writer cycles; owner work not counted) but its "
                                    "pipeline `implement:single > review:pair > fix:1` allows 1; escalate instead of "
                                    "another round"])
-        put("h", "implementer", [(12, "[F1] fixed in abc1234", False), (20, "[F2] fixed in def5678", True)],
-            slot="helper")  # forwarded owner work (agent reply --owner)
-        self.assertEqual(fixes(), [])
-        put("h", "implementer", [(12, "[F1] fixed in abc1234", False), (20, "answered a question", False)],
-            slot="helper")
-        self.assertEqual(fixes(), [])
-        put("w", "implementer", [(1, "first turn", False), (10, "[F1] fixed in abc1234", False),
-                                 (30, "recap: [F1] fixed in abc1234", False)])  # an old fix, not r's pending F2 (a2af F2)
-        self.assertEqual(fixes(), [])
-        put("w", "implementer", [(1, "first turn", False), (10, "[F1] fixed in abc1234", False),
-                                 (30, "[F2] fixed in 0123abc", False)])  # the fix of r's second review, after the owner
-        self.assertEqual(len(fixes()), 1)
         tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: implement:single > review:pair > fix:2\n")
         self.assertEqual(fixes(), [])
 
-    def test_fix_rounds_per_branch_from_the_ledger_and_the_roots_pipeline(self):
-        """Round 1 regressions: a fix the ledger ties to a commit of that writer turn counts without any result text
-        (3394 F3); failed writer turns and reviews with only deferred findings do not (3394 F3); cycles are kept per
-        branch (ce6f F6); the root's forced pipeline applies without a task file (ce6f F5, 3394 F4)."""
+    def test_fix_rounds_per_branch_and_the_roots_pipeline(self):
+        """Fix rounds are kept per branch (ce6f F6); failed writer turns do not count (3394 F3); the root's forced
+        pipeline applies without a task file (ce6f F5, 3394 F4)."""
         P = "rounds2"
         repo, commit = self._review_repo()
         run, put = self._review_jobs(P, repo)
         put("o", "orchestrator", "m", [run(1, 0, None)], branch=None, pipeline="implement:single > review:pair > fix:1")
-        h1, h2, h3 = commit("lib/a.py", 3), commit("lib/a.py", 2), commit("lib/a.py", 1)
-        led = config.JOBS / P / "o" / "outcomes.jsonl"
-        led.write_text("".join(json.dumps({"ref": f"r#F{n}", "outcome": "fixed", "by": "w", "commits": [h[:7]]}) + "\n"
-                               for n, h in ((1, h2), (2, h3))))
-        put("r", "reviewer", "gpt-6.2-sol", [run(1, 5, h1), run(2, 15, h2)],
-            results={1: "- [F1] major x", 2: "- [F2] major y"})
-        writes = [run(1, 1, h1), run(2, 10, h2), run(3, 20, h3)]
-        put("w", "implementer", "gemini-4-neon-high", writes, results={2: "done", 3: "done"})
+        h1 = commit("lib/a.py", 3)
+        put("r", "reviewer", "gpt-6.2-sol", [run(1, 5, h1), run(2, 15, h1)])
+        writes = [run(1, 1, h1), run(2, 10, h1), run(3, 20, h1)]
+        put("w", "implementer", "gemini-4-neon-high", writes)
         rounds = lambda: server.fix_rounds(P, [jobs.load_job(d) for d in sorted((config.JOBS / P).iterdir())
                                                if d.name != "o"])
         fixes = lambda: [p for p in server.pipeline_problems(P, "o") if "fix rounds" in p]
@@ -2222,37 +2211,12 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(fixes(), ["the task ran 2 fix rounds (review → writer cycles; owner work not counted) but its "
                                    "pipeline `implement:single > review:pair > fix:1` allows 1; escalate instead of "
                                    "another round"])
-        put("w", "implementer", "gemini-4-neon-high", writes[:2] + [run(3, 20, h3, status="failed")])
+        put("w", "implementer", "gemini-4-neon-high", writes[:2] + [run(3, 20, h1, status="failed")])
         self.assertEqual((rounds(), fixes()), (1, []))
-        # a verification turn whose only finding was deferred arms nothing: a later recap of an old fix is no round
-        put("w", "implementer", "gemini-4-neon-high", writes + [run(4, 30, h3)],
-            results={2: "done", 3: "done", 4: "recap: [F1] fixed in " + h2[:7]})
-        put("r", "reviewer", "gpt-6.2-sol", [run(1, 5, h1), run(2, 15, h2), run(3, 25, h3)],
-            results={1: "- [F1] major x", 2: "- [F2] major y", 3: "F2: confirmed\n- [F3] minor z"})
-        with led.open("a") as f:
-            f.write(json.dumps({"ref": "r#F3", "outcome": "deferred"}) + "\n")
-        self.assertEqual(rounds(), 2)
         # parallel reviews of two branches, then a fix on each: two cycles, not one
-        put("rb", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)], branch="feat/b", results={1: "- [F1] major b"})
-        put("wb", "implementer", "gemini-4-neon-high", [run(1, 12, h1)], branch="feat/b",
-            results={1: "[F1] fixed in abc1234"})
-        self.assertEqual(rounds(), 3)
-        # ledger commits count only inside the writer turn's own heads (ce6f F10): an owner helper's fix between two
-        # turns of main, recorded without `by`, is no round for main's later no-op turn; main's own commit is
-        h4, c = commit("lib/c.py", 2), "feat/c"
-        with led.open("a") as f:
-            f.write(json.dumps({"ref": "rc#F1", "outcome": "fixed", "commits": [h4[:7]]}) + "\n")
-        put("rc", "reviewer", "gpt-6.2-sol", [run(1, 40, h3)], branch=c, results={1: "- [F1] major c"})
-        put("hc", "implementer", "kimi-k3.1-pro", [run(1, 44, h4, head_before=h3, owner=True)], branch=c,
-            route={"slot": "helper"}, results={1: "done"})
-        wc = [run(1, 35, h3, head_before=h3), run(2, 50, h4, head_before=h4)]
-        put("wc", "implementer", "gemini-4-neon-high", wc, branch=c, results={2: "done"})
-        self.assertEqual(rounds(), 3)
-        h5 = commit("lib/c.py", 3)
-        with led.open("a") as f:
-            f.write(json.dumps({"ref": "rc#F1", "outcome": "fixed", "commits": [h5[:7]]}) + "\n")
-        put("wc", "implementer", "gemini-4-neon-high", wc[:1] + [run(2, 50, h5, head_before=h4)], branch=c)
-        self.assertEqual(rounds(), 4)
+        put("rb", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)], branch="feat/b")
+        put("wb", "implementer", "gemini-4-neon-high", [run(1, 12, h1)], branch="feat/b")
+        self.assertEqual(rounds(), 2)
 
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model

@@ -53,7 +53,6 @@ def items_with_text(d):
 
 SHA = re.compile(r"[0-9a-f]{7,40}")
 FIXED_IN = re.compile(r"fixed in ((?:`?\b[0-9a-f]{7,40}\b`?(?:\s*,\s*|\s+and\s+)?)+)", re.I)
-FIXED_F = re.compile(r"\[(F\d+)\][^\n]*\bfixed in\b", re.I)  # finding IDs a writer turn fixed (fix rounds)
 
 
 def commit_list(repo, revs):

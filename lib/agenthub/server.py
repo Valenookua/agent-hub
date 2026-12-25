@@ -220,37 +220,23 @@ def waived(led, ref):
 
 
 def fix_rounds(project, jobs):
-    """Review → writer cycles of a task, per branch and summed: a review turn (done or blocked) that raised [F…]
-    findings the ledger does not waive (pending refs of that branch), then the first done or blocked writer turn on
-    that branch (any job or slot) that fixed a pending one: a ledger `fixed` commit of it made in that turn (between
-    the turn's own start and end heads; older runs: the job's previous head), else `[F…] … fixed in` in its result.
-    Owner work (agent reply --owner, or a reply from the project-owner) never counts, nor does the raw turn count."""
-    led, events = outcomes(project), []
+    """Review → writer cycles of a task, per branch and summed, from turn records only (no finding IDs, results or
+    ledger): a done or blocked writer turn (implementer or researcher, main or helper) is a fix round when at least
+    one review turn ended done or blocked on its branch after the branch's previous writer turn. Every writer turn
+    closes the cycle; owner work (agent reply --owner, or a reply from the project-owner) closes it uncounted."""
+    events = []
     for j in (j for j in jobs if j.get("role") in ("reviewer", "implementer", "researcher")):
-        fixed = {ref: [c for c in o.get("commits") or [] if isinstance(c, str) and SHA.fullmatch(c)]
-                 for ref, o in led.items() if o.get("outcome") == "fixed" and o.get("by") in (None, j["id"])}
-        prev = j.get("head_first")
+        at = "finished" if j["role"] == "reviewer" else "started"
         for t in turn_records(j, read(JOBS / project / j["id"] / "status").strip()):
-            text = read(JOBS / project / j["id"] / "history" / f"turn-{t['turn']}-result.md")
-            if j["role"] == "reviewer" and t.get("finished") and t["status"] in ("done", "blocked"):
-                refs = {f"{j['id']}#{k}" for k in raised(text) if k[0] == "F" and not waived(led, f"{j['id']}#{k}")}
-                events.append((t["finished"], 0, refs, j.get("branch")))
-            elif j["role"] != "reviewer" and t.get("started") and t["status"] in ("done", "blocked"):
-                a = t.get("head_before") or prev
-                made = git(j["repo"], "rev-list", f"{a}..{t['head']}").stdout.split() if any(fixed.values()) and \
-                    j.get("repo") and all(SHA.fullmatch(x or "") for x in (a, t.get("head"))) else []
-                hit = ({r for r, cs in fixed.items() if any(m.startswith(c) for m in made for c in cs)},
-                       {x.upper() for x in FIXED_F.findall(text)})  # ledger refs, then the result's fixed IDs
-                events.append((t["started"], 1, ((), ()) if t.get("owner") else hit, j.get("branch")))
-            prev = t.get("head") or prev
-    n, pending = 0, {}
-    for _, writer, hit, branch in sorted(events, key=lambda e: e[:2]):
-        refs = pending.setdefault(branch, set())
+            if t.get(at) and t["status"] in ("done", "blocked"):
+                events.append((t[at], at == "started", t.get("owner"), j.get("branch")))
+    n, armed = 0, set()
+    for _, writer, owner, branch in sorted(events, key=lambda e: e[:2]):
         if not writer:
-            refs |= hit
-        elif any(r in hit[0] or r.split("#")[-1] in hit[1] for r in refs):  # one round per review: main and
-            n += 1                                                           # helper fixing it count once
-            refs.clear()
+            armed.add(branch)
+        elif branch in armed:
+            n += not owner
+            armed.discard(branch)
     return n
 
 
@@ -303,7 +289,7 @@ def turn_records(job, status):
     if job.get("started") and job.get("harness") not in (None, "auto"):
         t = out.setdefault(job.get("turn") or 1, {"status": status})
         for k, v in (("started", job.get("started")), ("finished", job.get("finished")), ("owner", job.get("turn_owner")),
-                     ("scope", job.get("turn_scope")), ("head_before", job.get("head_before")),
+                     ("scope", job.get("turn_scope")),
                      ("head", job.get("head_after") if job.get("head_before") else (job.get("git_before") or [None])[0])):
             t.setdefault(k, v)
     for n, t in out.items():
@@ -468,10 +454,9 @@ def reap(r, forced=None, failure=None):
         r["build"].start()
         return True
     job.setdefault("runs", []).append(run_record(d, job, status))
-    # review evidence: a writer's heads before and after its turn, the head a read-only job started on (git_before)
-    job["runs"][-1].update(scope=job.get("turn_scope"), owner=job.get("turn_owner"), head_before=job.get("head_before"),
-                           head=None if gone else job.get("head_after") if job.get("head_before")
-                           else (job.get("git_before") or [None])[0])
+    # review evidence: a writer's head after its turn, the head a read-only job started on (git_before), the scope
+    job["runs"][-1].update(scope=job.get("turn_scope"), owner=job.get("turn_owner"), head=None if gone else (
+        job.get("head_after") if job.get("head_before") else (job.get("git_before") or [None])[0]))
     save_job(d, job)
     if job.get("role") == "orchestrator" and status in FINAL:
         s = summarize(task_jobs(job["project"], root=job["id"]))
