@@ -219,31 +219,10 @@ def waived(led, ref):
         led.get(o.get("same_as")) or {}).get("outcome") in ("rejected", "deferred")
 
 
-def fix_rounds(project, jobs):
-    """Review → writer cycles of a task, per branch and summed, from turn records only (no finding IDs, results or
-    ledger): a done or blocked writer turn (implementer or researcher, main or helper) is a fix round when at least
-    one review turn ended done or blocked on its branch after the branch's previous writer turn. Every writer turn
-    closes the cycle; owner work (agent reply --owner, or a reply from the project-owner) closes it uncounted."""
-    events = []
-    for j in (j for j in jobs if j.get("role") in ("reviewer", "implementer", "researcher")):
-        at = "finished" if j["role"] == "reviewer" else "started"
-        for t in turn_records(j, read(JOBS / project / j["id"] / "status").strip()):
-            if t.get(at) and t["status"] in ("done", "blocked"):
-                events.append((t[at], at == "started", t.get("owner"), j.get("branch")))
-    n, armed = 0, set()
-    for _, writer, owner, branch in sorted(events, key=lambda e: e[:2]):
-        if not writer:
-            armed.add(branch)
-        elif branch in armed:
-            n += not owner
-            armed.discard(branch)
-    return n
-
-
 def pipeline_problems(project, root):
     """Rules every pipeline keeps, checked on the jobs that ran: reviews (review_problems), an implementer branch
-    over the task's size budget, more fix rounds than the pipeline's fix:N, and a pipeline heavier than the brief's
-    `Pipeline hint:` without an `upgrade:` line in progress.md."""
+    over the task's size budget, and a pipeline heavier than the brief's `Pipeline hint:` without an `upgrade:` line
+    in progress.md. Fix rounds are counted by the orchestrator, not here (the parser only limits fix:N)."""
     jobs = [j for _, j in task_jobs(project, root=root) if j.get("id") != root]
     out = []
     budget = task_size_budget(project, root)
@@ -267,9 +246,6 @@ def pipeline_problems(project, root):
     name, text = task_text(project, root)
     tp = task_pipeline(project, name, text or "", root)  # forced by this root only, also without a task file
     if p := tp.get("pipeline"):
-        if (n := fix_rounds(project, jobs)) > (allowed := strength(p).get("fix", 0)):
-            out.append(f"the task ran {n} fix rounds (review → writer cycles; owner work not counted) but its pipeline "
-                       f"`{p}` allows {allowed}; escalate instead of another round")
         hint = pipeline_hint(text)
         more = hint and not tp["how"].startswith("forced") and heavier(p, hint)
         if more and not re.search(r"\bupgrade:[ \t]*\S", read(JOBS / project / root / "progress.md"), re.I):

@@ -7,8 +7,8 @@ Presets (the former tracks) are names for common pipelines. Rules every pipeline
   - conform (the architect's plan-conformance check of the diff), where a pipeline has it, comes after an
     implement block and before the review of that implementation;
   - at most MAX_FIX fix rounds, at most MAX_EXPLORE explorers; no empty pipeline;
-  - a fix round is a review → writer cycle (owner work does not count); the task's rounds are checked against
-    its pipeline's fix:N on the result;
+  - a fix round is a review → writer cycle (owner work does not count); the orchestrator counts its rounds
+    against fix:N (the server checks only the parsed limit above, not the rounds that ran);
   - a large change (LARGE_CHANGE_*) is reviewed by at least 3 models of another family (checked on the result);
   - after a later write, a targeted re-review is enough up to TARGETED_REREVIEW_LINES lines of code since the last
     head a foreign pair fully reviewed and no added path outside the plan (checked on the result);

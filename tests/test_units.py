@@ -2155,69 +2155,6 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             tf.write_text(text)
             self.assertEqual(server.pipeline_problems(P, "ho"), [], text)
 
-    def test_fix_rounds_count_review_to_writer_cycles(self):
-        """AC3 (owner decision, round 3): a fix round is a writer turn (main or helper) after at least one review turn
-        that ended since the branch's previous writer turn, from turn records only; owner work closes the cycle
-        uncounted, so a helper after it cannot use the same review; finding IDs and recaps play no part."""
-        P = "rounds"
-        tf, _ = self._task(P, "fo")
-        tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: light\n")  # fix:1
-        T = lambda m: f"2026-12-22T10:{m:02d}:00"
-
-        def put(i, turns, parent="x"):  # turns: [minute, or (minute, owner)]; ids: r… reviewer, h… helper, w… main
-            d = config.JOBS / P / i
-            d.mkdir(parents=True, exist_ok=True)
-            turns = [x if isinstance(x, tuple) else (x, False) for x in turns]
-            runs = [{"turn": n, "harness": "x", "model": "m", "started": T(a), "finished": T(a + 2), "status": "done",
-                     "owner": owner} for n, (a, owner) in enumerate(turns, 1)]
-            jobs.save_job(d, {"id": i, "project": P, "role": "reviewer" if i[0] == "r" else "implementer",
-                              "parent": parent, "harness": "x", "model": "m", "turn": len(runs), "runs": runs,
-                              "route": {"slot": "helper" if i[0] == "h" else "main"}, **{k: runs[-1][k] for k in
-                                                                                       ("started", "finished")}})
-            (d / "status").write_text("done")
-            return jobs.load_job(d)
-
-        rounds = lambda *js: server.fix_rounds(P, list(js))
-        r, w = put("r1", [5]), put("w1", [1, 10])
-        self.assertEqual(rounds(r, w), 1)  # a writer turn after a review
-        self.assertEqual(rounds(put("r2", [5, 15]), put("w2", [1, 10, 20])), 2)  # two review → writer cycles
-        self.assertEqual(rounds(r, put("w3", [1, (10, True)])), 0)  # owner work (agent reply --owner)
-        self.assertEqual(rounds(put("r3", [5, 15]), put("r4", [6]), put("w4", [1, 20])), 1)  # reviews, one writer
-        self.assertEqual(rounds(r, put("w3", [1, (10, True)]), put("h1", [12])), 0)  # owner, then the helper
-        self.assertEqual(rounds(r, w, put("h2", [12])), 1)  # main and helper after the same review: one round
-        fixes = lambda: [p for p in server.pipeline_problems(P, "fo") if "fix rounds" in p]
-        put("r", [5, 15, 25], "fo"), put("w", [1, 10, 20], "fo")
-        self.assertEqual(fixes(), ["the task ran 2 fix rounds (review → writer cycles; owner work not counted) but its "
-                                   "pipeline `implement:single > review:pair > fix:1` allows 1; escalate instead of "
-                                   "another round"])
-        tf.write_text("# R\n## Brief (project-owner)\nGoal: x\nPipeline: implement:single > review:pair > fix:2\n")
-        self.assertEqual(fixes(), [])
-
-    def test_fix_rounds_per_branch_and_the_roots_pipeline(self):
-        """Fix rounds are kept per branch (ce6f F6); failed writer turns do not count (3394 F3); the root's forced
-        pipeline applies without a task file (ce6f F5, 3394 F4)."""
-        P = "rounds2"
-        repo, commit = self._review_repo()
-        run, put = self._review_jobs(P, repo)
-        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None, pipeline="implement:single > review:pair > fix:1")
-        h1 = commit("lib/a.py", 3)
-        put("r", "reviewer", "gpt-6.2-sol", [run(1, 5, h1), run(2, 15, h1)])
-        writes = [run(1, 1, h1), run(2, 10, h1), run(3, 20, h1)]
-        put("w", "implementer", "gemini-4-neon-high", writes)
-        rounds = lambda: server.fix_rounds(P, [jobs.load_job(d) for d in sorted((config.JOBS / P).iterdir())
-                                               if d.name != "o"])
-        fixes = lambda: [p for p in server.pipeline_problems(P, "o") if "fix rounds" in p]
-        self.assertEqual(rounds(), 2)
-        self.assertEqual(fixes(), ["the task ran 2 fix rounds (review → writer cycles; owner work not counted) but its "
-                                   "pipeline `implement:single > review:pair > fix:1` allows 1; escalate instead of "
-                                   "another round"])
-        put("w", "implementer", "gemini-4-neon-high", writes[:2] + [run(3, 20, h1, status="failed")])
-        self.assertEqual((rounds(), fixes()), (1, []))
-        # parallel reviews of two branches, then a fix on each: two cycles, not one
-        put("rb", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)], branch="feat/b")
-        put("wb", "implementer", "gemini-4-neon-high", [run(1, 12, h1)], branch="feat/b")
-        self.assertEqual(rounds(), 2)
-
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model
         self.assertEqual({c("gemini-4-neon-high"), c("github-copilot/gemini-4-neon"), c("gemini-4-neon#high"),
