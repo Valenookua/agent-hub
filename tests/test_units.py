@@ -2746,7 +2746,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         f = self._job_dir("fr", "f", {**base, "id": "f", "harness": "opencode", "model": "gpt-6.2-sol",
                                       "route": {"slot": "second", "forced": True}})
         started, old = [], (server.start_job, routing.routing)
-        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"])
         routing.routing = lambda: {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
         try:
             server.schedule([], [None])
@@ -2774,7 +2774,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         (m1 / "status").write_text("queued")  # what `agent reply` leaves
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
         started, old = [], (server.start_job, routing.routing)
-        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"])
         routing.routing = lambda: rules
         try:
             server.schedule([], [None])
@@ -2803,7 +2803,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
                           (m1 / "pending_reply.json").exists()), ("queued", True, False))
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
         started, old = [], (server.start_job, routing.routing, server.route_problems)
-        server.start_job = lambda d, job, cfg: started.append(job["id"]) if job["project"] == "rs" else None
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"]) if job["project"] == "rs" else None
         routing.routing = lambda: rules
         try:
             server.schedule([], [None])
@@ -2849,7 +2849,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self._job_dir("dr", "child", {**base, "id": "child", "parent": "o"})
         self._job_dir("dr", "other", {**base, "id": "other"})
         started, old = [], server.start_job
-        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"])
         try:
             server.schedule([{"job": {"id": "o", "project": "dr", "role": "orchestrator", "harness": "codex"}}],
                             [None], drain=True)
@@ -5353,7 +5353,7 @@ class Reports(unittest.TestCase):
         (config.CONFIG / "skills").mkdir(parents=True, exist_ok=True)
         shutil.copy(Path(__file__).resolve().parents[1] / "config" / "skills" / "canvas-pair.md", config.CONFIG / "skills")
         self.addCleanup((config.CONFIG / "skills" / "canvas-pair.md").unlink)
-        prompt = server.build_prompt(job, dirs[3], Path(cfg["repo"]))
+        prompt = server.build_prompt(job, dirs[3], Path(cfg["repo"]), ("{}", False))
         self.assertIn("# Skill\n---\nname: canvas-pair", prompt)
         self.assertIn("A read-only stage of a Canvas report request", prompt)
         self.assertIn("Report stage correct of feat/sum", prompt)
@@ -5378,27 +5378,34 @@ class Reports(unittest.TestCase):
         reporter's facts reach them in the prompt, and neither the job nor its prompt names a path of the hub."""
         cfg, rec, _ = self._inputs("in1")
         dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0b01")
-        inline = lambda prompt: json.loads(re.search(r"^```json input\n(.*?)^```$", prompt, re.M | re.S).group(1))
-        hub, repo = str(config.HOME), Path(cfg["repo"])
-        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0])), "go")  # the gate writes input.json
+        hub, repo, given = str(config.HOME), Path(cfg["repo"]), {}
+        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0]), given), "go")  # input.json recorded too
         job = jobs.load_job(dirs[0])
-        prompt = server.build_prompt(job, dirs[0], repo)
-        self.assertEqual(inline(prompt), json.loads((dirs[0] / "input.json").read_text()))
-        self.assertEqual(inline(prompt)["stage"], "review")
+        prompt = server.build_prompt(job, dirs[0], repo, given["inline"])
+        self.assertEqual(self._inline(prompt), json.loads((dirs[0] / "input.json").read_text()))
+        self.assertEqual(self._inline(prompt)["stage"], "review")
         self.assertEqual(job["inputs"], [])
         self.assertIn("- Inputs: in the `# Input` section below", prompt)
         self.assertNotIn("Read input.json", prompt)
+        self.assertNotIn("were cut to fit", prompt)
         for text in (prompt, json.dumps(job)):  # no input, result or job folder path (the output contract too)
             self.assertNotIn(hub, text)
+        with self.assertRaisesRegex(RuntimeError, "no input from the report gate"):  # never a file read back instead
+            server.build_prompt(job, dirs[0], repo)
         tasks = config.LOGS / "in1" / "tasks"
         tasks.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, tasks.parent)
         (tasks / "a.md").write_text("# Brief\n")
         facts = {"branch": "feat/sum", "findings": [], "tasks": [{"name": "a.md", "text": "# Brief\n"}], "results": []}
         (rd / "facts.json").write_text(json.dumps(facts))
+        for k, d in enumerate(dirs):
+            self._end_stage(d, self._pair_blocks()[k], run=self.PAIR_RUNS[k])
         rj = {**jobs.load_job(rd), "inputs": [str(tasks / "a.md")], "task": "Canvas report of feat/sum"}
-        prompt = server.build_prompt(rj, rd, repo)
-        self.assertEqual(inline(prompt), facts)
+        self.assertEqual(pair.report_gate(rd, rj, given), "go")
+        prompt = server.build_prompt(rj, rd, repo, given["inline"])
+        self.assertEqual({k: v for k, v in self._inline(prompt).items() if k in facts}, facts)
+        self.assertEqual([p["id"] for p in self._inline(prompt)["review"]["problems"]], ["P1", "P2", "P3"])
+        self.assertEqual(self._inline(prompt), json.loads((rd / "facts.json").read_text()))  # recorded as given
         self.assertNotIn(hub, prompt)  # neither facts.json nor the task file it links
         self.assertEqual(jobs.job_task_files("in1", rj), ["a.md"])  # the task link stays, for the UI and agent usage
         self.assertNotIn("This turn is a", server.build_reply_prompt(  # a resumed stage keeps its canvas-pair task
@@ -5406,9 +5413,118 @@ class Reports(unittest.TestCase):
         for scope in ("full", "verify"):  # an ordinary reviewer keeps its scope line
             self.assertIn("This turn is a", server.build_reply_prompt(
                 {"id": "r", "role": "reviewer"}, {"from": "o", "message": "go on", "inputs": [], "scope": scope}, 2))
-        (dirs[0] / "input.json").write_text(json.dumps({"x": "y" * (512 << 10)}))
-        with self.assertRaisesRegex(RuntimeError, "over the 512 KiB a prompt can carry"):  # never an overlong argv
-            server.build_prompt(job, dirs[0], repo)
+
+    @staticmethod
+    def _inline(prompt):
+        return json.loads(re.search(r"^```json input\n(.*?)^```$", prompt, re.M | re.S).group(1))
+
+    def test_report_inputs_are_never_read_or_written_through_a_link(self):
+        """The gate reads facts.json as a regular file of its own and replaces input.json and facts.json with fresh
+        files: a link (or a planted temporary link) is never followed, its target stays as it was and never reaches a
+        prompt; the prompt gets the gate's own JSON, never the file read back; nothing escapes schedule()."""
+        cfg, rec, _ = self._inputs("ln1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0b04")
+        secret, other = self.d / "secret.json", self.d / "other.json"
+        for f in (secret, other):
+            f.write_text('{"private": "SECRET"}')
+        (dirs[0] / "input.json").symlink_to(secret)  # a link left in place of the input
+        (dirs[0] / f".input.json.{os.getpid()}.tmp").symlink_to(other)  # the old fixed temporary name, planted
+        given = {}
+        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0]), given), "go")
+        self.assertEqual((secret.read_text(), other.read_text()), ('{"private": "SECRET"}',) * 2)
+        self.assertFalse((dirs[0] / "input.json").is_symlink())
+        self.assertEqual(json.loads((dirs[0] / "input.json").read_text())["stage"], "review")
+        (dirs[0] / "input.json").unlink()
+        (dirs[0] / "input.json").symlink_to(secret)  # swapped after the gate: the prompt does not read it back
+        prompt = server.build_prompt(jobs.load_job(dirs[0]), dirs[0], Path(cfg["repo"]), given["inline"])
+        self.assertNotIn("SECRET", prompt)
+        (dirs[0] / "input.json").unlink()
+        (dirs[0] / "input.json").mkdir()  # cannot be replaced: skipped with the reason, no exception
+        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0])), ("skip", "cannot write its input.json "
+                                                                                    "(Is a directory)"))
+        for k, d in enumerate(dirs):
+            self._end_stage(d, self._pair_blocks()[k], run=self.PAIR_RUNS[k])
+        facts = rd / "facts.json"
+        hard = self.d / "hard.json"
+        hard.write_text('{"branch": "feat/sum", "findings": [], "private": "SECRET"}')
+        for make in (lambda: facts.symlink_to(secret), lambda: os.link(hard, facts), facts.mkdir):
+            facts.unlink() if facts.is_symlink() or facts.is_file() else facts.rmdir() if facts.is_dir() else None
+            make()
+            with self.subTest(facts="link" if facts.is_symlink() else "dir" if facts.is_dir() else "hard link"):
+                given = {}
+                self.assertEqual(pair.report_gate(rd, jobs.load_job(rd), given), ("skip", "its facts.json is not the "
+                                 "regular file `agent report` wrote; run `agent report` again"))
+                self.assertEqual((given, secret.read_text(), json.loads(hard.read_text())["private"]),
+                                 ({}, '{"private": "SECRET"}', "SECRET"))
+        facts.rmdir()
+        facts.symlink_to(secret)
+        started = []
+        with patch.object(server, "start_job", lambda *a: started.append(a)):  # the scheduler skips it, nothing raises
+            server.schedule([], [None])
+        self.assertEqual([a[0].name for a in started if a[0].parent.name == "ln1"], [])
+        self.assertEqual(((rd / "status").read_text(), secret.read_text()), ("cancelled", '{"private": "SECRET"}'))
+        self.assertIn("its facts.json is not the regular file", (rd / "result.md").read_text())
+
+    def test_inline_input_fits_its_budget_cutting_history_first_and_keeping_ids(self):
+        long = "é" * 30000  # two bytes a character: sizes are UTF-8 bytes
+        facts = {"branch": "feat/sum", "files": [{"path": f"lib/m{i}.py", "added": 1, "removed": 0, "test": False}
+                                                 for i in range(300)],
+                 "findings": [{"id": f"20261224-000100-reviewer-0b05#F{i}", "severity": "minor", "text": f"finding {i}",
+                               "outcome": "fixed", "same_as": "\ud800" if i == 0 else None} for i in range(1, 60)],
+                 "tasks": [{"name": "a.md", "text": "brief " + long}],
+                 "results": [{"job": f"20261224-0001{i:02d}-implementer-0b05", "role": "implementer",
+                              "text": f"Summary: {i} " + long} for i in range(10)],
+                 "review": {"available": True, "notes": [], "problems": [
+                     {"id": f"P{i}", "path": "lib/x.py", "lines": [1, 2], "severity": "major", "what": "w" * 900,
+                      "why": "y" * 900, "reason": "r" * 900} for i in range(1, 31)]}}
+        text, cut = pair.fit(facts)
+        size = len(text.encode())
+        self.assertTrue(cut and size <= report.INLINE_MAX, size)
+        got = json.loads(text)  # valid JSON; ids, paths, counts and the surrogate's escape whole
+        self.assertEqual((got["files"], [f["id"] for f in got["findings"]], got["findings"][0]["same_as"]),
+                         (facts["files"], [f["id"] for f in facts["findings"]], None))
+        self.assertIn('"same_as": null', text)
+        self.assertEqual([(p["id"], p["path"], p["what"]) for p in got["review"]["problems"]],
+                         [(p["id"], p["path"], p["what"]) for p in facts["review"]["problems"]])  # history cut first
+        self.assertTrue(all("bytes cut …]" in x["text"] for x in got["tasks"] + got["results"]))
+        self.assertTrue(got["results"][3]["text"].startswith("Summary: 3 "))  # head and tail kept
+        tight, cut = pair.fit(facts, 64 << 10)  # still too long: the other texts are cut too, ids never
+        self.assertTrue(cut and len(tight.encode()) <= 64 << 10)
+        self.assertEqual([p["id"] for p in json.loads(tight)["review"]["problems"]], [f"P{i}" for i in range(1, 31)])
+        self.assertEqual(pair.fit(facts, 8 << 10), (None, True))  # the files alone do not fit
+        self.assertEqual(pair.fit({"a": "\ud800 b"}), ('{\n "a": "\\ud800 b"\n}', False))  # small: whole, an escape
+        stage = {"stage": "verdicts", "problems": [{"id": f"P{i}", "path": "x.py", "severity": "nit",
+                                                    "what": "𝕏" * 1000, "why": "𝕏" * 1000, "reason": "𝕏" * 1000}
+                                                   for i in range(1, 31)],
+                 "suggestions": [{"id": f"S{i}", "area": "a", "what": "𝕏" * 1000, "why": "𝕏" * 1000, "effort": "small",
+                                  "correction": "𝕏" * 1000} for i in range(1, 21)], "answer": ["S1", "P3"]}
+        text, cut = pair.fit(stage)  # the largest stage input (four bytes a character) fits, every id kept
+        self.assertTrue(cut and len(text.encode()) <= report.INLINE_MAX)
+        self.assertEqual(([p["id"] for p in json.loads(text)["problems"]], json.loads(text)["answer"]),
+                         ([f"P{i}" for i in range(1, 31)], ["S1", "P3"]))
+        prompt = server.build_prompt({"id": "s", "project": "x", "role": "reviewer", "report_step": "verdicts",
+                                      "inputs": [], "task": "t"}, self.d, self.d, (text, cut))
+        self.assertIn("Some long texts were cut to fit the prompt", prompt)
+
+    def test_the_largest_prompt_and_environment_stay_well_under_arg_max(self):
+        """Every harness gets the prompt on its command line: with the real reporter role and skill and an input at
+        INLINE_MAX, argv and this environment take less than half of ARG_MAX (1 MiB here)."""
+        cfg, _, _ = self._inputs("am1")
+        root = Path(__file__).resolve().parents[1] / "config"
+        for sub, name in (("roles", "reporter.md"), ("skills", "canvas-report.md")):
+            (config.CONFIG / sub).mkdir(parents=True, exist_ok=True)
+            shutil.copy(root / sub / name, config.CONFIG / sub)
+            self.addCleanup((config.CONFIG / sub / name).unlink)
+        data = json.dumps({"x": "é" * ((report.INLINE_MAX - 20) // 2)}, ensure_ascii=False)
+        self.assertLessEqual(len(data.encode()), report.INLINE_MAX)
+        job = {"id": "20261224-000000-reporter-0b06", "project": "am1", "role": "reporter", "repo": cfg["repo"],
+               "inputs": [], "task": "Canvas report of feat/sum", "model": "m", "effort": "high"}
+        prompt = server.build_prompt(job, self.d, Path(cfg["repo"]), (data, True))
+        env = sum(len(k) + len(v) + 2 + 8 for k, v in os.environ.items())  # with the pointer to each
+        for h in ("codex", "agy", "opencode", "claude-code"):
+            with self.subTest(harness=h):
+                argv = server.harness_cmd({**job, "harness": h}, prompt, Path(cfg["repo"]), self.d)
+                self.assertLess(sum(len(a.encode()) + 1 + 8 for a in argv) + env, os.sysconf("SC_ARG_MAX") // 2)
 
     def test_reporter_excerpts_are_bounded_scrubbed_and_never_follow_a_link(self):
         cfg, rec, _ = self._inputs("ex1")
@@ -5438,7 +5554,7 @@ class Reports(unittest.TestCase):
                                                               (pairs[1][0].name, "reviewer")])
         self.assertEqual(r[1]["text"], "Summary: ok\nSTATUS: done\n")
         cut = r[0]["text"]
-        self.assertTrue(cut.startswith("H" * 100) and cut.endswith("T" * 100) and "characters cut" in cut, cut[:80])
+        self.assertTrue(cut.startswith("H" * 100) and cut.endswith("T" * 100) and "bytes cut" in cut, cut[:80])
         self.assertLessEqual(sum(len(x["text"]) for x in t + r), 4000)
         self.assertNotIn("SECRET", json.dumps(r))
 
@@ -5778,7 +5894,7 @@ class Reports(unittest.TestCase):
             self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
                               sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))
         with patch.object(cli, "INLINE_MAX", 512), self.assertRaisesRegex(  # facts that no prompt could carry
-                SystemExit, "cannot report: the changed files, findings and excerpts are over"):
+                SystemExit, "cannot report: the changed files and findings do not fit 0 KiB of a reporter's prompt"):
             cli.cmd_report(a)
         self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
                           sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))

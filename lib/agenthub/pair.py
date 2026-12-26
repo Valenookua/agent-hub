@@ -9,7 +9,7 @@ import secrets
 from .config import *  # noqa: F401,F403
 from .jobs import *  # noqa: F401,F403
 from .report import *  # noqa: F401,F403
-from .report import _keys, _need, _real
+from .report import _keys, _need, _read_regular, _real
 from .routing import family, job_model, run_model
 from .usage import model_key, model_label
 from .util import *  # noqa: F401,F403
@@ -159,7 +159,8 @@ def stages(p, rid, rec, cfg):
         s.update(model=job_model(job, "done"), label=f"{role}.{slot} · " + model_label(model_key(
             run.get("harness"), run_model(run, job.get("model")), run.get("provider"))))
         try:  # an unreadable or invalid result invalidates this stage only
-            s["data"], s["why"] = _parse(k, (d / "result.md").read_bytes().decode("utf-8"), st, forms, private), None
+            s["data"], s["why"] = _parse(k, _read_regular(d / "result.md", 4 << 20, HOME).decode("utf-8"), st, forms,
+                                         private), None  # never through a link: its texts reach the reporter's prompt
         except (OSError, UnicodeDecodeError):
             s["why"] = f"{role}.{slot}: result.md cannot be read as UTF-8 text"
         except Refused as e:
@@ -229,12 +230,48 @@ def stage_input(k, st, rec):
     return data
 
 
-def report_gate(d, job):
+TEXTS = {"text", "what", "why", "reason", "note", "correction"}  # what fit() may cut; never ids, paths or counts
+
+
+def _texts(v, top=None, key=None):
+    """[(container, key, top-level field)] of the texts in v that fit() may cut (also the strings of a notes list)."""
+    if isinstance(v, dict):
+        return [s for k, x in v.items() for s in ([(v, k, top or k)] if isinstance(x, str) and k in TEXTS
+                                                  else _texts(x, top or k, k))]
+    if isinstance(v, list):
+        return [s for i, x in enumerate(v) for s in ([(v, i, top)] if isinstance(x, str) and key == "notes"
+                                                     else _texts(x, top, key))]
+    return []
+
+
+def fit(data, budget=None):
+    """(JSON text, cut) of data in at most budget UTF-8 bytes (INLINE_MAX), or (None, True): the history excerpts
+    (tasks, results) are cut first, then the other texts, in each group the longest to a fair share, head and tail
+    kept; ids, paths, counts and every other field stay whole, the JSON stays valid and a lone surrogate stays an
+    escape. cut: some text says `[… N bytes cut …]`. data is not changed."""
+    budget, data = budget or INLINE_MAX, json.loads(json.dumps(data))  # a copy, surrogates included
+    dump = lambda: json.dumps(data, indent=1, ensure_ascii=False).encode("utf-8", "backslashreplace")
+    slots = _texts(data)
+    for group in ([s for s in slots if s[2] in ("tasks", "results")], [s for s in slots if s[2] not in ("tasks", "results")]):
+        while (over := len(dump()) - budget) > 0 and group:
+            sizes = [len(c[k].encode("utf-8", "surrogatepass")) for c, k, _ in group]
+            caps = fair_caps(sizes, max(sum(sizes) - over - 48 * len(group), 0))
+            for (c, k, _), cap in zip(group, caps, strict=True):
+                c[k] = clip_bytes(c[k], cap)
+            group = [s for s, cap in zip(group, caps, strict=True) if cap > 64]  # the rest can shrink no more
+    text = dump()
+    cut = any(re.search(r"\[… \d+ bytes cut …\]", c[k]) for c, k, _ in slots)
+    return (text.decode(), cut) if len(text) <= budget else (None, True)
+
+
+def report_gate(d, job, out=None):
     """schedule()'s rule for queued jobs of report requests: None (not one), "wait", "go" or ("skip", why). A stage
-    waits until every earlier stage is final, then runs (input.json written) or is skipped when not needed or when
-    its request was cancelled or rejected; the reporter waits for all five, then gets review and suggestions in
-    facts.json. A job claiming a stage that its request does not list is skipped. No state of its own: a final
-    stage never runs again, a fallback or recovery of an earlier one makes the later ones wait again."""
+    waits until every earlier stage is final, then runs or is skipped when not needed or when its request was
+    cancelled or rejected; the reporter waits for all five, then gets review and suggestions in its facts. On "go"
+    out["inline"] is fit()'s (JSON, cut) for the prompt, the server's own data, and the same JSON replaces the
+    job's input.json or facts.json (write_new; facts.json is read as a regular file of its own, never through a
+    link). A job claiming a stage that its request does not list is skipped. No state of its own: a final stage
+    never runs again, a fallback or recovery of an earlier one makes the later ones wait again."""
     p, rid = d.parent.name, job.get("parent")
     if job.get("role") == "reporter":
         rec = report_record(p, d.name)
@@ -242,14 +279,13 @@ def report_gate(d, job):
             return ("skip", f"requested for report format {rec['format']}; run `agent report` again") if rec else None
         if any(_child(p, d.name, rec, k)[2] not in FINAL for k in range(len(STEPS))):
             return "wait"
-        try:
-            facts = json.loads(read(d / "facts.json"))
-        except ValueError:
+        try:  # as cmd_report wrote it: a ledger's lone surrogate is a JSON escape
+            facts = json.loads(_read_regular(d / "facts.json", 4 << 20, HOME, single=True).decode("utf-8"))
+        except (OSError, ValueError, RecursionError):  # a link, a hard link, not a file, too large, not JSON
             facts = None
-        if isinstance(facts, dict):  # as cmd_report wrote it: a ledger's lone surrogate stays a JSON escape
-            (d / "facts.json").write_text(json.dumps({**facts, **pair_facts(p, d.name, rec, load_project(p))}, indent=1,
-                                                     ensure_ascii=False), encoding="utf-8", errors="backslashreplace")
-        return "go"
+        if not isinstance(facts, dict):
+            return "skip", "its facts.json is not the regular file `agent report` wrote; run `agent report` again"
+        return _go(d / "facts.json", {**facts, **pair_facts(p, d.name, rec, load_project(p))}, out)
     if "report_step" not in job and not (isinstance(rid, str) and RID.fullmatch(rid)):
         return None
     rec = report_record(p, rid) if isinstance(rid, str) else None
@@ -266,5 +302,21 @@ def report_gate(d, job):
         (k == 4 and not answer_ids(st) and "nothing to answer: no suggestion and no problem added by the recheck")
     if why:
         return "skip", why
-    write_atomic(d / "input.json", json.dumps(stage_input(k, st, rec), indent=1, ensure_ascii=False))
+    return _go(d / "input.json", stage_input(k, st, rec), out)
+
+
+def _go(f, data, out):
+    """report_gate's "go": data fitted, written to f and handed to the prompt; else ("skip", why), never an error."""
+    try:
+        text, cut = fit(data)
+    except RecursionError:  # an edited facts.json nested too deep to write again
+        text = None
+    if text is None:
+        return "skip", f"its input does not fit the {INLINE_MAX >> 10} KiB of a prompt even with every text cut"
+    try:
+        write_new(f, text)
+    except OSError as e:
+        return "skip", f"cannot write its {f.name} ({e.strerror or e})"
+    if out is not None:
+        out["inline"] = text, cut
     return "go"

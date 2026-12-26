@@ -2397,7 +2397,7 @@ class ServerTest(unittest.TestCase):
         for r in (rid, rid2):
             with self.subTest(reporter=r):
                 self.assertEqual((by[r]["task_file"], by[r]["task_files"], by[r]["parent"]), ("a.md", ["a.md", "b.md"], None))
-                self.assertEqual([Path(x).name for x in self.h.job(r)["inputs"]], ["facts.json", "a.md", "b.md"])
+                self.assertEqual([Path(x).name for x in self.h.job(r)["inputs"]], ["a.md", "b.md"])  # task links only
 
     def _long_report(self, real=False):
         """A branch with 100 settled findings (helpers.seed_long_branch) reported and published within the limits:

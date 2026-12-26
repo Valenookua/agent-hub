@@ -442,18 +442,19 @@ def cmd_report(a):
         rec["pair"] = [i for i, _ in stages]
         notes = report_excerpts(pairs, sorted(set(tasks).union(f for _, j in pairs for f in project_job_tasks(p, j))),
                                 path_forms(cfg))  # the reporter gets them in its prompt (prompts.inline_input)
-        facts = json.dumps({**rec, "files": files, "findings": [
+        facts = {**rec, "files": files, "findings": [
             {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
                                                                   "commits", "commits_exact")}} for f in task_findings(p, pairs)],
-            "tasks": notes[0], "results": notes[1]}, indent=1, ensure_ascii=False)
-        if len(facts.encode("utf-8", "backslashreplace")) > INLINE_MAX // 2:  # the other half: the stage results
-            sys.exit(f"cannot report: the changed files, findings and excerpts are over the {INLINE_MAX >> 11} KiB "
-                     "a reporter's prompt holds besides the stage results")
+            "tasks": notes[0], "results": notes[1]}
+        if fit(facts, INLINE_MAX // 2)[0] is None:  # the other half: the stage results
+            sys.exit(f"cannot report: the changed files and findings do not fit {INLINE_MAX >> 11} KiB of a "
+                     "reporter's prompt even with every text cut")
         d.mkdir(parents=True)
         for i, job in stages:  # job.json first, statuses last: a stage without a status counts as failed
             (JOBS / p / i).mkdir(parents=True)
             (JOBS / p / i / "job.json").write_text(json.dumps(job, indent=2))
-        (d / "facts.json").write_text(facts, encoding="utf-8", errors="backslashreplace")  # a lone \ud800 stays JSON
+        (d / "facts.json").write_text(json.dumps(facts, indent=1, ensure_ascii=False), encoding="utf-8",
+                                      errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
         (d / "job.json").write_text(json.dumps({
             "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
             "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch,

@@ -57,17 +57,32 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_regular(f, limit, base):
-    """Bytes of a regular file below `base`, reached without any symlink under it, at most `limit`; else OSError."""
+def _read_regular(f, limit, base, single=False):
+    """Bytes of a regular file below `base`, reached without any symlink under it, at most `limit` (single: and no
+    other hard link to it); else OSError."""
     if Path(os.path.realpath(f)) != base.resolve() / f.relative_to(base):
         raise OSError(f"{f.name}: reached through a symlink")
     with os.fdopen(os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as h:
-        if not stat.S_ISREG(os.fstat(h.fileno()).st_mode):
-            raise OSError(f"{f.name} is not a regular file")
+        st = os.fstat(h.fileno())
+        if not stat.S_ISREG(st.st_mode) or single and st.st_nlink != 1:
+            raise OSError(f"{f.name} is not a regular file" + " of its own" * single)
         data = h.read(limit + 1)
     if len(data) > limit:
         raise OSError(f"{f.name} is too large")
     return data
+
+
+def write_new(p, text):
+    """Replace p by a new file in one rename: written to a fresh temporary file of the same folder (O_EXCL: never a
+    file or link someone left there), so a link at p is replaced, never written through."""
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, p)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def canvas_pin():
@@ -374,14 +389,36 @@ def report_tasks(project, pairs, root=None):
     return list(dict.fromkeys(f for j in orchs for f in project_job_tasks(project, j)))
 
 
-EXCERPTS_MAX = 96 << 10  # characters of task files and job results in a reporter's facts, all of them together
+INLINE_MAX = 256 << 10  # UTF-8 bytes of the JSON one prompt carries (pair.fit): every harness gets its prompt through
+#                         the command line, which with the environment must stay under ARG_MAX (macOS: 1 MiB)
+EXCERPTS_MAX = 96 << 10  # UTF-8 bytes of task files and job results that `agent report` keeps, all of them together
+CUT = "[… {} bytes cut …]"
+
+
+def fair_caps(sizes, total):
+    """Fair caps for sizes that add up to at most total: the smallest stay whole, the largest get equal shares."""
+    caps, left = [0] * len(sizes), total
+    for n, i in enumerate(sorted(range(len(sizes)), key=lambda i: sizes[i])):
+        caps[i] = min(sizes[i], left // (len(sizes) - n))
+        left -= caps[i]
+    return caps
+
+
+def clip_bytes(s, cap):
+    """s cut to at most cap UTF-8 bytes (or to the marker alone), head and tail kept, the marker saying how much."""
+    b = s.encode("utf-8", "surrogatepass")
+    if len(b) <= cap:
+        return s
+    half = max(cap - len(CUT.format(len(b)).encode()) - 2, 0) // 2
+    head, tail = b[:half].decode("utf-8", "ignore"), b[len(b) - half:].decode("utf-8", "ignore")
+    return f"{head}\n{CUT.format(len(b) - len(head.encode()) - len(tail.encode()))}\n{tail}"
 
 
 def report_excerpts(pairs, tasks, forms):
     """facts.json's tasks [{name, text}] and results [{job, role, text}]: the checked task files and the results of the
     branch jobs (pairs), read here as regular files below the hub (never through a link), local paths scrubbed; beyond
-    EXCERPTS_MAX characters in all, the longest are cut to a fair share, head and tail kept. The reporter gets them in
-    its prompt and reads no file outside its checkout."""
+    EXCERPTS_MAX bytes in all, the longest are cut to a fair share, head and tail kept. The reporter gets them in its
+    prompt and reads no file outside its checkout."""
     items = [({"name": Path(f).name}, Path(f)) for f in tasks] + \
         [({"job": d.name, "role": j.get("role")}, d / "result.md") for d, j in pairs if j.get("role") != "reporter"]
     texts = {}
@@ -390,13 +427,8 @@ def report_excerpts(pairs, tasks, forms):
             texts[n] = scrub(_read_regular(f, 4 << 20, HOME).decode("utf-8", "replace"), forms)
         except (OSError, ValueError):  # missing, a link, too large, or outside the hub: left out
             pass
-    left = EXCERPTS_MAX
-    for k, n in enumerate(sorted(texts, key=lambda n: len(texts[n]))):  # shortest first, each at most a fair share
-        t, share = texts[n], left // (len(texts) - k)
-        if len(t) > share:
-            half = max(share // 2 - 20, 0)
-            texts[n] = t = f"{t[:half]}\n[… {len(t) - 2 * half} characters cut …]\n{t[len(t) - half:]}"
-        left -= len(t)
+    caps = fair_caps([len(t.encode()) for t in texts.values()], EXCERPTS_MAX)
+    texts = {n: clip_bytes(t, cap) for (n, t), cap in zip(texts.items(), caps, strict=True)}
     out = [{**m, "text": texts[n]} for n, (m, _) in enumerate(items) if n in texts]
     return [x for x in out if "name" in x], [x for x in out if "job" in x]
 

@@ -32,8 +32,8 @@ def refuse_start(d, job, why):
     finish(d, job, "blocked")  # saves the job
 
 
-def start_job(d, job, cfg):
-    """Start turn 1 of a job, or the next turn when a reply is pending."""
+def start_job(d, job, cfg, given=None):
+    """Start turn 1 of a job, or the next turn when a reply is pending; given: a report job's input from its gate."""
     pending = d / "pending_reply.json"
     request = None  # (history file, text) of a reply turn: written once the turn really starts
     record_checkout = not job.get("branch") and not has_started(job)
@@ -43,7 +43,7 @@ def start_job(d, job, cfg):
             msg = json.loads(read(pending))  # blocked by the server before any harness ran: start it now
             turn = job.get("turn", 0) + 1
             workdir = workdir_for(job)
-            prompt = build_prompt(job, d, workdir) + (
+            prompt = build_prompt(job, d, workdir, given) + (
                 f"\n\n# Message from {msg['from']}\nThis job was held by the server before it started; it is starting "
                 f"now. {msg['message']}" + "".join(f"\n- input: {i}" for i in msg["inputs"]))
             (d / "prompt.md").write_text(prompt)
@@ -63,7 +63,7 @@ def start_job(d, job, cfg):
         else:
             turn = 1
             workdir = workdir_for(job)
-            prompt = build_prompt(job, d, workdir)
+            prompt = build_prompt(job, d, workdir, given)
             (d / "prompt.md").write_text(prompt)
             cmd = harness_cmd(job, prompt, workdir, d)
         before = None if ROLES[job["role"]][1] else git_state(workdir)
@@ -752,7 +752,8 @@ def schedule(running, rr, drain=False):
                             (d / "result.md").write_text(f"Rejected by the server: {why}\n\nSTATUS: blocked — {why}")
                             finish(d, job, "rejected")
                     continue
-                gate = report_gate(d, job)  # report requests: stages in order, then the reporter
+                given = {}  # a report job's input, from its gate straight into its prompt
+                gate = report_gate(d, job, given)  # report requests: stages in order, then the reporter
                 if gate == "wait":
                     queued[name].remove(d)
                     continue
@@ -813,7 +814,7 @@ def schedule(running, rr, drain=False):
                 with job_lock(d):  # `agent cancel` may have run since the queue was read
                     if read(d / "status").strip() != "queued":
                         continue
-                    r = start_job(d, job, cfg)
+                    r = start_job(d, job, cfg, given.get("inline"))
                 if r:
                     running.append(r)
                 rr[0] = name
