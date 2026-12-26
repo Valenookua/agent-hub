@@ -63,6 +63,8 @@ def reporter(prompt):
         {"id": "T1", "kind": "text", "section": "tests", "content": f"2 passed {x}"},
         {"id": "A1", "kind": "explain", "section": "appendix", "text": {"en": f"process {x}", "uk": "процес"}}],
         "tours": [{"id": "walk", "steps": [{"caption": {"en": "The fix.", "uk": "Виправлення."}, "focus": ["C1"]}]}]}
+    order = ("description", "problems", "suggestions", "tests", "appendix")  # no columns: the list is the reading order
+    block["blocks"].sort(key=lambda b: order.index(b["section"]))
     return f"Summary: report of {facts['branch']}\n```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```\nSTATUS: done"
 
 

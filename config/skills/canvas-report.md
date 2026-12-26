@@ -26,7 +26,7 @@ Every block names its `section`; the report has five, in this order:
 
 Description, tests and appendix need at least one block each. The server puts a heading block at the start of each section (ids `Z1`–`Z5`: the section's title, and whether the review and the suggestions are available, or why not); a section whose stage is not available holds only what else belongs there. The server's other blocks are the diff blocks `Z101`, `Z102`, … after code blocks with removed lines. Refs and tours may point at any `Z` block as a whole block (`"Z101"`, never `"Z101:3"`).
 
-Set the reading order with `arrange.columns`, read top to bottom, then left to right; the columns follow the section order: `"arrange": {"columns": [["E1", "E2", "C1"], ["K2", "K3", "T1"], ["K1", "E4"]]}`. Every block is in one column, or beside a block of its own section with `near`. Without `columns` the server makes one column in section order.
+Set the reading order with `arrange.columns`, read top to bottom, then left to right; the columns follow the section order: `"arrange": {"columns": [["E1", "E2", "C1"], ["K2", "K3", "T1"], ["K1", "E4"]]}`. Every block is in one column, or beside a block of its own section with `near`. Without `columns` the `blocks` list, in its order, is the one column: list the blocks in section order, or the server refuses the first one out of order (`blocks[i].section`).
 
 Tours: a tour `review`, titled "Review this PR" / "Перегляд PR", walks the description in reading order: entry points → core → edges → tests. Add others (such as the open findings) only when they help.
 

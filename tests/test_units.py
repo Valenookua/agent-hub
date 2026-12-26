@@ -4111,7 +4111,8 @@ class Reports(unittest.TestCase):
     @staticmethod
     def _v3(src, findings=()):
         """A source of the tests before format 3, with sections: cards by their finding's outcome or item, other blocks
-        in the description, and a tests and an appendix block when none is given. Explicit sections are kept."""
+        in the description, and a tests and an appendix block when none is given. Explicit sections are kept; without
+        arrange.columns it gets one column in section order (the blocks list keeps its order: refusals name blocks[i])."""
         out = {f"{f['job']}#{f['ref']}": report._out(f) for f in findings}
         blocks = src.get("blocks")
         if not isinstance(blocks, list) or not blocks or not all(isinstance(b, dict) for b in blocks):
@@ -4124,6 +4125,12 @@ class Reports(unittest.TestCase):
         blocks += [{"id": "Y98", "kind": "explain", "section": "tests", "text": {"en": "2 passed", "uk": "2 пройшли"}}] * ("tests" not in have) + \
             [{"id": "Y99", "kind": "explain", "section": "appendix", "text": {"en": "process", "uk": "процес"}}] * (
                 "appendix" not in have)
+        arr = src.get("arrange", {})
+        if isinstance(arr, dict) and "columns" not in arr and all(  # else a refusal names the block or field as given
+                isinstance(b.get("id"), str) and b.get("section") in report.SECTIONS for b in blocks):
+            near = arr.get("near") if isinstance(arr.get("near"), dict) else {}
+            src = {**src, "arrange": {**arr, "columns": [[b["id"] for b in sorted(
+                blocks, key=lambda b: report.SECTIONS.index(b["section"])) if b["id"] not in near]]}}
         return {**src, "blocks": blocks}
 
     @classmethod
@@ -4248,10 +4255,11 @@ class Reports(unittest.TestCase):
         ids = lambda doc: [b["id"] for b in doc["blocks"]]
         self.assertEqual(ids(build(src(k1, k2, t1, a1), (), fx)["en"]),  # Z101: C1's inline diff
                          ["Z1", "E1", "C1", "Z101", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
-        mixed = build({"blocks": [t1, k2, a1, ex("E1", "description", refs=["C1"]), c1, k1]}, (), fx)["en"]
-        self.assertEqual((ids(mixed), mixed["arrange"]), (  # without columns: one, in section order
-            ["Z1", "E1", "C1", "Z101", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"],
-            {"columns": [["Z1", "E1", "C1", "Z101", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"]]}))
+        one = build(src(k1, k2, t1, a1), (), fx)["en"]  # without columns: the blocks list, in its order, is one column
+        self.assertEqual(one["arrange"], {"columns": [ids(one)]})
+        beside = build(src(k1, k2, t1, a1, ex("K3", "problems"), arrange={"near": {"K3": "K1"}}), (), fx)["en"]
+        self.assertEqual((ids(beside), beside["arrange"]["near"]), (  # a near key may stand anywhere in the list
+            ["Z1", "E1", "C1", "Z101", "Z2", "K1", "K3", "Z3", "K2", "Z4", "T1", "Z5", "A1"], {"K3": "K1"}))
         cols = lambda *c: {"arrange": {"columns": [list(x) for x in c]}}
         fixed = {**f1, "outcome": "fixed"}
         cases = [(src({**k1, "section": None}, k2, t1, a1), (), fx, "blocks[2].section: description, problems"),
@@ -4284,7 +4292,10 @@ class Reports(unittest.TestCase):
                  (src(k1, k2, t1, a1, arrange={"columns": [["E1", "C1", "K1", "K2", "A1"]], "near": {"T1": "C1:2"}}),
                   (), fx, "arrange.near.T1: a block beside a block of its own section"),
                  (src(k1, k2, t1, a1, layout={"C1": {"x": 0, "y": 0}}), (), fx, "layout: not in report format 3"),
-                 (src(k1, k2, t1, a1, arrange={"rows": [["E1"]]}), (), fx, "arrange.rows: not in report format 3")]
+                 (src(k1, k2, t1, a1, arrange={"rows": [["E1"]]}), (), fx, "arrange.rows: not in report format 3"),
+                 ({"blocks": [t1, k2, a1, ex("E1", "description", refs=["C1"]), c1, k1]}, (), fx,
+                  "blocks[1].section: without arrange.columns the blocks, in their order, follow the section order"),
+                 (src(k1, k2, a1, t1), (), fx, "blocks[5].section: without arrange.columns the blocks")]
         for s, fs, pair_, field in cases:
             with self.subTest(field=field):
                 with self.assertRaises(report.Refused) as cm:
@@ -4415,17 +4426,20 @@ class Reports(unittest.TestCase):
         w("gone.py", "old1", "old2")
         w("big.py", *(f"b{i}" for i in range(1, 301)))
         (repo / "bin.dat").write_bytes(b"\x00\x01")
+        (repo / "flip.py").write_bytes(b"\x00binary\n")  # binary at base, text at head: git shows no hunks
+        w("same.py", "s1")  # unchanged
         g("add", "."); g("commit", "-qm", "base")
         rec["base"] = g("rev-parse", "HEAD")
         # head: two lines removed at the start, line 5 changed, a line added after l7, the last line removed
         w("m.py", "l3", "l4", "L5", "l6", "l7", "new", "l8", "l9")
         w("new.py", "n1", "n2")
+        w("flip.py", "x = 1")
         w("big.py", *(f"b{i}" for i in range(1, 301) if not 101 <= i <= 150))
         g("rm", "-q", "gone.py", "bin.dat"); g("add", "."); g("commit", "-qm", "head")
         rec["head"] = g("rev-parse", "HEAD")
         code = lambda i, path, *rs: {"id": f"C{i}", "kind": "code", "path": path, "lines": [list(r) for r in rs]}
         rest = {"id": "E9", "kind": "explain", "text": {"en": "a", "uk": "б"},
-                "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat")]}
+                "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat", "flip.py")]}
         blocks = [code(1, "m.py", (1, 8)), code(2, "m.py", (1, 2), (3, 4)), code(3, "m.py", (6, 7)),
                   code(4, "gone.py", (1, 2)), code(5, "new.py", (1, 2)), code(6, "m.py", (8, 8)), rest]
         src = {"blocks": blocks, "arrange": {"columns": [["C1", "C2", "C3", "C4", "C5", "E9", "Y98", "Y99"]],
@@ -4466,13 +4480,23 @@ class Reports(unittest.TestCase):
         cases = [(code(1, "bin.dat", (1, 1)), "blocks[0].path: is not a regular UTF-8 file"),
                  (code(1, "gone.py", (1, 3)), f"blocks[0].lines: past the end of the file (2 lines at {rec['base'][:12]})"),
                  (code(1, "big.py", (1, 151)), "blocks[0].lines: at most 200 lines across the block's ranges, removed"),
-                 (code(1, "big.py", (90, 100), (101, 240)), "blocks[0].lines: at most 200")]  # 151 + 50 removed
+                 (code(1, "big.py", (90, 100), (101, 240)), "blocks[0].lines: at most 200"),  # 151 + 50 removed
+                 (code(1, "flip.py", (1, 1)), f"blocks[0].path: its changes since {rec['base'][:12]} cannot be read")]
+        listed = {**rest, "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat", "flip.py", "gone.py",
+                                                                         "m.py", "new.py")]}
         for block, field in cases:
             with self.subTest(field=field):
                 with self.assertRaises(report.Refused) as cm:
-                    self._docs(cfg, rec, {"blocks": [block, {**rest, "not_shown": [
-                        {"path": p, "why": "x"} for p in ("big.py", "bin.dat", "gone.py", "m.py", "new.py")]}]})
+                    self._docs(cfg, rec, {"blocks": [block, listed]})
                 self.assertIn(field, str(cm.exception))
+        real = report._git  # a failed or capped git diff: the changes are unknown, never shown as none
+        with patch.object(report, "_git", lambda repo, args, cap=1 << 20: None if args[0] == "diff" else real(
+                repo, args, cap)), self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [code(1, "m.py", (1, 8)), listed]})
+        self.assertIn("blocks[0].path: its changes since", str(cm.exception))
+        same = self._docs(cfg, rec, {"blocks": [code(1, "same.py", (1, 1)), listed]})["en"]  # unchanged: valid, no diff
+        self.assertEqual(([x["added"] for x in self._b(same, "C1")["segments"][0]["lines"]],
+                          [b["id"] for b in same["blocks"] if b["id"].startswith("Z1")]), ([False], ["Z1"]))
         # big.py removed 50 lines before head line 101: 150 head and 50 removed lines a block, 4000 in 20 blocks;
         # the six blocks above have 27 lines: 19 more fit (5 headings, 28 blocks, 22 diffs), 20 do not
         more = [code(i, "big.py", (51, 200)) for i in range(7, 27)]
@@ -5377,6 +5401,8 @@ class Reports(unittest.TestCase):
                  ("r1 two blocks", swap(0, "```json canvas-pair\n{}\n```\n```json canvas-pair\n{}\n```"), None, None,
                   False, False, "exactly one"),
                  ("r1 not json", swap(0, "```json canvas-pair\n{x\n```"), None, None, False, False, "not JSON"),
+                 ("r1 too deep", swap(0, "```json canvas-pair\n" + "[" * 131071 + "]" * 131071 + "\n```"), None, None,
+                  False, False, "not JSON"),  # the deepest block under 256 KiB: RecursionError, this stage only
                  ("r1 no block", swap(0, None), None, None, False, False, "exactly one"),
                  ("r1 hidden", swap(0, {"problems": [{**base[0]["problems"][0], "why": "a\u202eb"}]}), None, None,
                   False, False, "hidden"),
@@ -5417,6 +5443,27 @@ class Reports(unittest.TestCase):
                     st = pair.stages("pr2", rid, rec, cfg)
                     self.assertEqual((pair.stage_input(2, st, rec)["review"], pair.stage_input(2, st, rec)["problems"]),
                                      ("not available", []))
+        no_sugg = swap(2, {"suggestions": []})
+        no_sugg[3] = {"corrections": [], "suggestions": []}
+        no_sugg[4] = {"verdicts": [agree("P3")]}
+        rid = "20261224-000096-reporter-0f02"  # no suggestion, but job 5 had P3 to answer and failed
+        self._pair(cfg, rec, rid, no_sugg, ("done",) * 4 + ("failed",))
+        facts = pair.pair_facts("pr2", rid, rec, cfg)
+        self.assertEqual((facts["suggestions"], [(p["id"], p["verdict"]) for p in facts["review"]["problems"]][2:]),
+                         ({"available": False, "why": "reviewer.third failed"}, [("P3", None)]))
+        no_sugg[1] = {**base[1], "problems": []}
+        rid = "20261224-000097-reporter-0f02"  # nothing for job 5 to answer: skipped, the (empty) suggestions stand
+        self._pair(cfg, rec, rid, no_sugg, ("done",) * 4 + ("cancelled",))
+        self.assertEqual(pair.pair_facts("pr2", rid, rec, cfg)["suggestions"], {"available": True, "items": []})
+        rid = "20261224-000098-reporter-0f02"  # an unreadable result: that stage only, never the scheduler
+        self._pair(cfg, rec, rid)
+        (config.JOBS / "pr2" / rec["pair"][0] / "result.md").write_bytes(b"Summary: \xff\n")
+        bad = config.JOBS / "pr2" / rec["pair"][2] / "result.md"
+        bad.unlink(); bad.mkdir()
+        facts = pair.pair_facts("pr2", rid, rec, cfg)
+        self.assertEqual((facts["review"], facts["suggestions"]), (
+            {"available": False, "why": "reviewer.main: result.md cannot be read as UTF-8 text"},
+            {"available": False, "why": "architect.main: result.md cannot be read as UTF-8 text"}))
         rid = "20261224-000099-reporter-0f02"  # the review unchecked: the suggestions get its list, unverified
         self._pair(cfg, rec, rid, r2([agree("P1")]))
         st = pair.stages("pr2", rid, rec, cfg)

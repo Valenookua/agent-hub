@@ -64,7 +64,7 @@ def _parse(k, text, st, forms, private):
           "of at most 256 KiB")
     try:
         data = json.loads(found[0])
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested deeper than the decoder allows
         raise Refused("result: the canvas-pair block is not JSON") from None
     step = STEPS[k][0]
     _keys(data, FIELDS[step], step)
@@ -157,8 +157,10 @@ def stages(p, rid, rec, cfg):
         run = next((r for r in reversed(job.get("runs") or []) if isinstance(r, dict) and r.get("status") == "done"), {})
         s.update(model=job_model(job, "done"), label=f"{role}.{slot} · " + model_label(model_key(
             run.get("harness"), run_model(run, job.get("model")), run.get("provider"))))
-        try:
-            s["data"], s["why"] = _parse(k, read(d / "result.md"), st, forms, private), None
+        try:  # an unreadable or invalid result invalidates this stage only
+            s["data"], s["why"] = _parse(k, (d / "result.md").read_bytes().decode("utf-8"), st, forms, private), None
+        except (OSError, UnicodeDecodeError):
+            s["why"] = f"{role}.{slot}: result.md cannot be read as UTF-8 text"
         except Refused as e:
             s["why"] = f"{role}.{slot}: {e}"
     return st
@@ -204,7 +206,7 @@ def pair_facts(p, rid, rec, cfg):
     review = {"available": True, "problems": probs, "notes": [{"text": x, "by": s["label"]} for s in st[:2]
                                                                for x in s["data"]["notes"]]} \
         if state == "checked" else {"available": False, "why": why(0, 1)}
-    ok = st[2]["data"] and st[3]["data"] and (st[4]["data"] or not sugg)  # no suggestion: nothing for job 5 to answer
+    ok = st[2]["data"] and st[3]["data"] and (st[4]["data"] or not answer_ids(st))  # job 5 skipped: nothing to answer
     return {"review": review, "suggestions": {"available": True, "items": sugg} if ok else {
         "available": False, "why": why(2, 3, 4)}}
 

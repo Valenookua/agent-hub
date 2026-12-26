@@ -191,11 +191,14 @@ def blob_lines(repo, head, path):
 
 def diff_hunks(repo, base, head, path):
     """[(a, b, c, d)] of base..head in path, top to bottom: each hunk @@ -a,b +c,d @@ replaces base lines a…a+b-1
-    by head lines c…c+d-1 (no context, no renames)."""
+    by head lines c…c+d-1 (no context, no renames); None when git fails, its output is capped or the diff is binary
+    (the changes are unknown: never shown as none)."""
     out = _git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", base, head, "--",
                       path], 4 << 20)
+    if out is None or re.search(rb"^Binary files ", out, re.M):
+        return None
     return [tuple(int(x or 1) for x in h)
-            for h in re.findall(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", out or b"", re.M)]
+            for h in re.findall(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", out, re.M)]
 
 
 def changed_files(repo, base, head):
@@ -444,11 +447,12 @@ def _check_blocks(blocks, known, items):
             _need(s is None or card.get(s) == i, at, f"{k} is a duplicate of {s}: list it on that finding's card")
 
 
-def _check_sections(blocks, arr, known):
-    """Sections: the columns, read left to right, follow SECTIONS; an open or deferred finding and a problem go to
-    problems, other findings to the appendix, a suggestion to suggestions, and every card there carries one of them
-    (the reporter adds no problem of its own); description, tests and appendix are never empty. Every block is in one
-    column or beside a block of its own section (near). Refs may cross sections."""
+def _check_sections(blocks, arr, known, implicit=False):
+    """Sections: the columns, read left to right, follow SECTIONS (implicit: the server's one column in the blocks'
+    order, refused at blocks[i].section); an open or deferred finding and a problem go to problems, other findings to
+    the appendix, a suggestion to suggestions, and every card there carries one of them (the reporter adds no problem
+    of its own); description, tests and appendix are never empty. Every block is in one column or beside a block of
+    its own section (near). Refs may cross sections."""
     sec = {b["id"]: SECTIONS.index(b["section"]) for b in blocks}
     for i, b in enumerate(blocks):
         at, ids = f"blocks[{i}]", _ids(b)
@@ -460,12 +464,14 @@ def _check_sections(blocks, arr, known):
               "a card in problems or suggestions carries a finding or an item")
     for s in ("description", "tests", "appendix"):
         _need(any(b["section"] == s for b in blocks), "blocks", f"section {s} needs at least one block")
-    near, seen, last = arr.get("near", {}), set(), 0
+    near, seen, last, idx = arr.get("near", {}), set(), 0, {b["id"]: i for i, b in enumerate(blocks)}
     for c, col in enumerate(arr["columns"]):
         for k, x in enumerate(col):
             at = f"arrange.columns[{c}][{k}]"
             _need(x in sec and x not in seen and x not in near, at, "a block of the report, listed once, not a near key")
-            _need(sec[x] >= last, at, "the columns, read left to right, follow the section order: " + ", ".join(SECTIONS))
+            _need(sec[x] >= last, f"blocks[{idx[x]}].section" if implicit else at, (
+                "without arrange.columns the blocks, in their order," if implicit else "the columns, read left to right,")
+                + " follow the section order: " + ", ".join(SECTIONS))
             seen.add(x)
             last = sec[x]
     for k, t in near.items():
@@ -543,6 +549,8 @@ def _code(blocks, repo, base, head):
         stamp = base if deleted else head
         _need(rs[-1][1] <= len(lines), f"{at}.lines", f"past the end of the file ({len(lines)} lines at {stamp[:12]})")
         hunks = [] if deleted else diff_hunks(repo, base, head, p)
+        _need(hunks is not None, f"{at}.path", f"its changes since {base[:12]} cannot be read (git failed, or the diff "
+              "is too large or binary): list it in not_shown")
         added = {c + j for _, _, c, d in hunks for j in range(d)}
         gone = {c if d else c + 1: range(a, a + n) for a, n, c, d in hunks if n}
         pts = [[q for q in gone if a <= q <= z + 1 and q != nxt]
@@ -895,10 +903,10 @@ def build_docs(src, findings, cfg, rec, forms, private, pair=None):
     blocks, known = src.get("blocks"), {f"{f['job']}#{f['ref']}": f for f in findings}
     _check_blocks(blocks, known, items)
     arr = src.get("arrange", {})
-    if isinstance(arr, dict) and "columns" not in arr:  # one column in section order; near keys stay beside it
+    implicit = isinstance(arr, dict) and "columns" not in arr
+    if implicit:  # one column in the blocks' own order (checked against the sections); near keys stay beside it
         near = arr.get("near") if isinstance(arr.get("near"), dict) else {}
-        src = {**src, "arrange": {**arr, "columns": [[b["id"] for b in sorted(blocks, key=lambda b: SECTIONS.index(
-            b["section"])) if b["id"] not in near]]}}
+        src = {**src, "arrange": {**arr, "columns": [[b["id"] for b in blocks if b["id"] not in near]]}}
     code, diffs = _code(blocks, cfg["repo"], rec["base"], rec["head"])
     comp = {c: f"Z{101 + k}" for k, c in enumerate(diffs)}  # a code block's inline diff companion, a server block
     for i, b in enumerate(blocks):  # a problem in a file a code block shows refers to that block
@@ -920,7 +928,7 @@ def build_docs(src, findings, cfg, rec, forms, private, pair=None):
     _check_places(src)
     arr = src["arrange"]
     _need("rows" not in arr, "arrange.rows", "not in report format 3: list the reading order in arrange.columns")
-    _check_sections(blocks, arr, known)
+    _check_sections(blocks, arr, known, implicit)
     blocks = [{**b, "diagram": _clean(b["diagram"], f"blocks[{i}].diagram", forms, private)} if "diagram" in b else b
               for i, b in enumerate(blocks)]  # whole labels scrubbed and checked before wrapping splits them
     sec, beside, near = {b["id"]: SECTIONS.index(b["section"]) for b in blocks}, {}, {}
