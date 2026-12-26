@@ -4427,6 +4427,8 @@ class Reports(unittest.TestCase):
         w("big.py", *(f"b{i}" for i in range(1, 301)))
         (repo / "bin.dat").write_bytes(b"\x00\x01")
         (repo / "flip.py").write_bytes(b"\x00binary\n")  # binary at base, text at head: git shows no hunks
+        (repo / "sub").mkdir()
+        (repo / "sub" / "flop.py").write_bytes(b"\x00binary\n")  # the same, listed as a folder
         w("same.py", "s1")  # unchanged
         g("add", "."); g("commit", "-qm", "base")
         rec["base"] = g("rev-parse", "HEAD")
@@ -4434,12 +4436,13 @@ class Reports(unittest.TestCase):
         w("m.py", "l3", "l4", "L5", "l6", "l7", "new", "l8", "l9")
         w("new.py", "n1", "n2")
         w("flip.py", "x = 1")
+        w("sub/flop.py", "y = 2")
         w("big.py", *(f"b{i}" for i in range(1, 301) if not 101 <= i <= 150))
         g("rm", "-q", "gone.py", "bin.dat"); g("add", "."); g("commit", "-qm", "head")
         rec["head"] = g("rev-parse", "HEAD")
         code = lambda i, path, *rs: {"id": f"C{i}", "kind": "code", "path": path, "lines": [list(r) for r in rs]}
         rest = {"id": "E9", "kind": "explain", "text": {"en": "a", "uk": "б"},
-                "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat", "flip.py")]}
+                "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat", "flip.py", "sub/")]}
         blocks = [code(1, "m.py", (1, 8)), code(2, "m.py", (1, 2), (3, 4)), code(3, "m.py", (6, 7)),
                   code(4, "gone.py", (1, 2)), code(5, "new.py", (1, 2)), code(6, "m.py", (8, 8)), rest]
         src = {"blocks": blocks, "arrange": {"columns": [["C1", "C2", "C3", "C4", "C5", "E9", "Y98", "Y99"]],
@@ -4483,7 +4486,7 @@ class Reports(unittest.TestCase):
                  (code(1, "big.py", (90, 100), (101, 240)), "blocks[0].lines: at most 200"),  # 151 + 50 removed
                  (code(1, "flip.py", (1, 1)), f"blocks[0].path: its changes since {rec['base'][:12]} cannot be read")]
         listed = {**rest, "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat", "flip.py", "gone.py",
-                                                                         "m.py", "new.py")]}
+                                                                         "m.py", "new.py", "sub/")]}
         for block, field in cases:
             with self.subTest(field=field):
                 with self.assertRaises(report.Refused) as cm:
@@ -4497,6 +4500,18 @@ class Reports(unittest.TestCase):
         same = self._docs(cfg, rec, {"blocks": [code(1, "same.py", (1, 1)), listed]})["en"]  # unchanged: valid, no diff
         self.assertEqual(([x["added"] for x in self._b(same, "C1")["segments"][0]["lines"]],
                           [b["id"] for b in same["blocks"] if b["id"].startswith("Z1")]), ([False], ["Z1"]))
+        # a finding in a listed file whose changes cannot be read refers to any code or text block; a readable diff
+        # still needs a block of that file
+        card = lambda refs: {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1", "refs": refs,
+                             "text": {"en": "a", "uk": "б"}}
+        cite = lambda loc, refs: self._docs(cfg, rec, {"blocks": [code(1, "same.py", (1, 1)), card(refs), listed]},
+                                            [self._finding(text=f"sign `{loc}`")])
+        for loc in ("flip.py:1", "sub/flop.py:1"):
+            self.assertEqual(self._b(cite(loc, ["C1"])["en"], "K1")["refs"], ["C1"])
+        for loc, refs in (("flip.py:1", []), ("flip.py:1", ["Y98"]), ("m.py:3", ["C1"])):  # Y98: an explain block
+            with self.subTest(loc=loc, refs=refs), self.assertRaises(report.Refused) as cm:
+                cite(loc, refs)
+            self.assertIn(f"blocks[1].refs: finding {self.RV}#F1 names a location", str(cm.exception))
         # big.py removed 50 lines before head line 101: 150 head and 50 removed lines a block, 4000 in 20 blocks;
         # the six blocks above have 27 lines: 19 more fit (5 headings, 28 blocks, 22 diffs), 20 do not
         more = [code(i, "big.py", (51, 200)) for i in range(7, 27)]

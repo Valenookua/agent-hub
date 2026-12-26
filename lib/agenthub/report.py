@@ -921,7 +921,10 @@ def build_docs(src, findings, cfg, rec, forms, private, pair=None):
             if not want:
                 entry = _git(cfg["repo"], ["ls-tree", "--end-of-options", rec["head"], "--", path], 4096)
                 _need(entry is not None, f"blocks[{i}].refs", f"cannot check file {n} of the finding at head")
-                if entry == b"" or not blob_lines(cfg["repo"], rec["head"], path):  # absent, or no line to show as code
+                listed = any(path == e or e.endswith("/") and path.startswith(e)
+                             for x in blocks for e in (y["path"] for y in x.get("not_shown", [])))
+                if entry == b"" or not blob_lines(cfg["repo"], rec["head"], path) or listed and diff_hunks(
+                        cfg["repo"], rec["base"], rec["head"], path) is None:  # absent, no line, or changes unreadable
                     want = {x["id"] for x in blocks if x["kind"] in ("code", "text")}
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
                   f"finding {k} names a location (file {n} in its text): refer to a code block that shows it")
