@@ -2054,8 +2054,8 @@ class ServerTest(unittest.TestCase):
         rid = self._report()
         self.assertTrue(self.h.wait_status(rid, "done", 30), self.h.result(rid))
         job, reports = self.h.job(rid), self.h.hub / "state" / "reports" / "repo"
-        self.assertEqual((job["role"], job["branch"], job["route"]["slot"], [Path(i).name for i in job["inputs"]]),
-                         ("reporter", "feat/sum", "main", ["facts.json"]))
+        self.assertEqual((job["role"], job["branch"], job["route"]["slot"], job["inputs"]),
+                         ("reporter", "feat/sum", "main", []))  # no task files; its facts are in the prompt
         self.assertIn("published the Canvas report of feat/sum: http://127.0.0.1:", self.h.result(rid))
         pub = reports / rid
         self.assertEqual(sorted(str(p.relative_to(pub)) for p in pub.rglob("*") if p.is_file()),
@@ -2158,11 +2158,9 @@ class ServerTest(unittest.TestCase):
         rid2 = self._report()
         ids = self._stages(rid2)
         self.assertTrue(self.h.wait_status(ids[0], "running", 30))
-        self.h.agent("cancel", rid2)
-        self.assertTrue(self.h.wait_status(ids[4], "cancelled", 30), self.h.status(ids[4]))
-        self.assertTrue(self.h.wait_status(ids[0], "done", 30))  # the running stage finishes, the queued are skipped
-        self.assertEqual([self.h.status(i) for i in ids], ["done", "cancelled", "cancelled", "cancelled", "cancelled"])
-        self.assertIn("its report request was cancelled", self.h.result(ids[2]))
+        self.h.agent("cancel", rid2)  # the reporter's cancel reaches its stages: the running one is stopped too
+        self.assertTrue(self.h.wait_status(ids[0], "cancelled", 30), self.h.status(ids[0]))
+        self.assertEqual([self.h.status(i) for i in ids], ["cancelled"] * 5)
         self.assertEqual(self.h.status(rid2), "cancelled")
 
     def test_a_report_build_runs_beside_other_jobs_survives_a_restart_and_cancels(self):

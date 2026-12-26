@@ -374,6 +374,33 @@ def report_tasks(project, pairs, root=None):
     return list(dict.fromkeys(f for j in orchs for f in project_job_tasks(project, j)))
 
 
+EXCERPTS_MAX = 96 << 10  # characters of task files and job results in a reporter's facts, all of them together
+
+
+def report_excerpts(pairs, tasks, forms):
+    """facts.json's tasks [{name, text}] and results [{job, role, text}]: the checked task files and the results of the
+    branch jobs (pairs), read here as regular files below the hub (never through a link), local paths scrubbed; beyond
+    EXCERPTS_MAX characters in all, the longest are cut to a fair share, head and tail kept. The reporter gets them in
+    its prompt and reads no file outside its checkout."""
+    items = [({"name": Path(f).name}, Path(f)) for f in tasks] + \
+        [({"job": d.name, "role": j.get("role")}, d / "result.md") for d, j in pairs if j.get("role") != "reporter"]
+    texts = {}
+    for n, (_, f) in enumerate(items):
+        try:
+            texts[n] = scrub(_read_regular(f, 4 << 20, HOME).decode("utf-8", "replace"), forms)
+        except (OSError, ValueError):  # missing, a link, too large, or outside the hub: left out
+            pass
+    left = EXCERPTS_MAX
+    for k, n in enumerate(sorted(texts, key=lambda n: len(texts[n]))):  # shortest first, each at most a fair share
+        t, share = texts[n], left // (len(texts) - k)
+        if len(t) > share:
+            half = max(share // 2 - 20, 0)
+            texts[n] = t = f"{t[:half]}\n[… {len(t) - 2 * half} characters cut …]\n{t[len(t) - half:]}"
+        left -= len(t)
+    out = [{**m, "text": texts[n]} for n, (m, _) in enumerate(items) if n in texts]
+    return [x for x in out if "name" in x], [x for x in out if "job" in x]
+
+
 def branch_findings(project, rec):
     """Numbered findings of those jobs with their ledger outcomes (stats.task_findings)."""
     return task_findings(project, branch_jobs(project, rec))
@@ -1026,6 +1053,11 @@ def page_leaks(text, forms):
     return any(f in t for t in pages for p, _ in forms for f in (p, p.replace("/", "\\/")))
 
 
+def fenced(kind, text):
+    """The bodies of a result's ```json <kind> blocks (canvas-report, canvas-pair), with LF or CRLF line ends."""
+    return re.findall(rf"^```json {kind}[ \t]*\r?\n(.*?)^```[ \t]*\r?$", text, re.M | re.S)
+
+
 def report_url(project, rid, lang="en"):
     return f"http://127.0.0.1:{UI_PORT}/canvas/{project}/{rid}/{lang}/index.html"
 
@@ -1083,7 +1115,7 @@ def publish_report(d, job, build):
         check_revs(cfg["repo"], rec["base"], rec["head"])
     if why:
         return "blocked", why
-    found = re.findall(r"^```json canvas-report[ \t]*\n(.*?)^```[ \t]*$", read(d / "result.md"), re.M | re.S)
+    found = fenced("canvas-report", read(d / "result.md"))
     if len(found) != 1 or len(found[0]) > 1 << 20:
         return "blocked", "the result needs exactly one ```json canvas-report block of at most 1 MiB"
     try:

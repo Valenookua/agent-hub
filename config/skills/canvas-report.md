@@ -8,11 +8,11 @@ description: Present a finished branch as a bilingual context-canvas PR review �
 Role: `reporter` (see `~/agent-hub/config/roles/reporter.md`). You present existing work so that a person can review the PR; you never review it again.
 
 ## Read
-1. `facts.json` (read it first): `branch`, `base`, `head`, `files` (the changed files of `base..head`: `path`, `added`, `removed` — `null` for binary files — and `test`), `findings` (id `<job>#F1`, severity, text, outcome, note, `same_as`, fixed-by job, commits), `tasks` and `results` (files to read), and what the stage jobs found before you started:
+1. Your input, the facts in the `# Input` section of your prompt (also called `facts.json`; read no file outside the work directory: some harness sandboxes abort the whole run on such a read): `branch`, `base`, `head`, `files` (the changed files of `base..head`: `path`, `added`, `removed` — `null` for binary files — and `test`), `findings` (id `<job>#F1`, severity, text, outcome, note, `same_as`, fixed-by job, commits), `tasks` (`name`, `text`) and `results` (`job`, `role`, `text`): the task files and job results, long ones cut to a head and a tail, and what the stage jobs found before you started:
    - `review`: the PR review pair (a reviewer, then a second reviewer who answers each problem and may add some): `problems` (`P1`…: `path`, `lines`?, `severity`, `what`, `why`, `proposed_by`, `verdict` agree, dispute or `null`, `reason`, `verdict_by`) and `notes` (`text`, `by`: facts about the change for the description) — or `{"available": false, "why"}`.
    - `suggestions`: the architect pair, answered by a reviewer: `items` (`S1`…: `area`, `what`, `why`, `effort`, `proposed_by`, `corrected_by`?, `correction`?, `verdict`, `reason`, `verdict_by`) — or `{"available": false, "why"}`.
 2. The change itself: `git diff <base>..<head>`, and the code at `git show <head>:<path>` (line numbers come from there). Describe the change from the diff and `files`, not from the task texts.
-3. The task files (brief, decisions, report) it lists and those in your inputs, and the job results it lists: for the why, the decisions, what was verified and what was not.
+3. The task files (brief, decisions, report) and the job results in `tasks` and `results`: for the why, the decisions, what was verified and what was not.
 
 ## Write for a reviewer
 The reader has not seen the tasks or the jobs. Write as a good author describes their own PR: what changes, why, how the parts fit together, and what the reader must understand to review it. Plain language, short sentences, concrete names (files, functions, commands). A big PR gets a long description; never shrink it into a log of tasks or jobs.

@@ -4,7 +4,7 @@
 
 **Purpose:** help a person review the PR in the Canvas tab of the Branches view: a plain-language description of the change, diagrams, code in its flow, risks and tests first, the findings and the process as an appendix. It presents existing work only; it never re-reviews, re-tests or judges the change.
 
-**Input:** `facts.json` (branch, base and head commits, the changed files with their line counts, the numbered findings with their ledger outcomes, the task files and job results of the branch, and what the five stage jobs of the request found before the reporter started: the PR review's problems `P1`… and notes, the architects' suggestions `S1`…, each with its verdict and the models that proposed and answered it, or why a part is not available) and the task files of the reported orchestrators, so the reporter shows in their task without becoming a child job.
+**Input:** `facts.json`, in its prompt (branch, base and head commits, the changed files with their line counts, the numbered findings with their ledger outcomes, excerpts of the task files and job results of the branch, and what the five stage jobs of the request found before the reporter started: the PR review's problems `P1`… and notes, the architects' suggestions `S1`…, each with its verdict and the models that proposed and answered it, or why a part is not available). Its job lists the task files of the reported orchestrators, so the reporter shows in their task without becoming a child job; it reads no file outside the repository.
 **Output:** one fenced ```` ```json canvas-report ```` block in its result. The server checks it, builds the English and Ukrainian pages with the pinned renderer and publishes them; the reporter writes no files.
 **Skills:** `canvas-report`.
 
@@ -12,7 +12,8 @@
 
 | Action | Allowed |
 |---|---|
-| Read the task files, job results, `facts.json`, `git diff <base>..<head>`, `git show <head>:<path>` | yes |
+| Read the facts in its prompt, `git diff <base>..<head>`, `git show <head>:<path>` | yes |
+| Read files outside the repository (job folders, logs, task files) | no (their content is in the facts) |
 | Edit project files, write files anywhere, commit | no |
 | Run tests or builds | no (report what the jobs ran) |
 | Harness | as `implementer.main` in `routing.json`; work projects never get the harnesses their tags forbid |

@@ -181,9 +181,16 @@ class Units(unittest.TestCase):
             r2 = {"role": "reviewer", "route": {"slot": "second"}, "report_step": "recheck"}
             self.assertEqual(routing.route_problems(r2, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
             self.assertIsNone(routing.route_problems({**v, "report_step": None}, {"model": "claude-sonnet-5-5"}))
-            routing.routing = lambda: {"constraints": {"reviewer.third": {"not_same_model_as": "reviewer.main"}}}
-            self.assertEqual(routing.route_problems(v, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")  # merged
+            routing.routing = lambda: {"constraints": {"reviewer.third": {
+                "not_same_model_as": ["reviewer.main", "reviewer.second"], "other_family_than": "implementer.main"}}}
+            bound[("implementer", "main")] = {"grok-4"}
+            self.assertIsNone(routing.route_problems(v, {"model": "gpt-6.2-sol"}))  # verdicts answers no reviewer.main item
             self.assertEqual(routing.route_problems(v, {"model": "gemini-4-neon"}), "same model as reviewer.second")
+            self.assertEqual(routing.route_problems(v, {"model": "gpt-6.3-astra"}), "same model as architect.helper")
+            self.assertEqual(routing.route_problems(v, {"model": "claude-sonnet-5-5"}), "same model family as architect.main")
+            self.assertEqual(routing.route_problems(v, {"model": "grok-4"}), "same model family as implementer.main")
+            third = {"role": "reviewer", "route": {"slot": "third"}}  # an ordinary third reviewer keeps the file's rule
+            self.assertEqual(routing.route_problems(third, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
         finally:
             routing.routing, routing.sibling_models = old
 
@@ -5366,6 +5373,113 @@ class Reports(unittest.TestCase):
             cli.cmd_wait(argparse.Namespace(ids=[rd.name], timeout=0, max_chars=100))
         self.assertIn(dirs[4].name, out.getvalue())  # a reporter's wait lists its stages
 
+    def test_stages_and_reporters_get_their_input_in_the_prompt_and_no_path_outside_the_checkout(self):
+        """agy's sandbox aborts a headless run on a read outside the work directory: a stage's input.json and a
+        reporter's facts reach them in the prompt, and neither the job nor its prompt names a path of the hub."""
+        cfg, rec, _ = self._inputs("in1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0b01")
+        inline = lambda prompt: json.loads(re.search(r"^```json input\n(.*?)^```$", prompt, re.M | re.S).group(1))
+        hub, repo = str(config.HOME), Path(cfg["repo"])
+        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0])), "go")  # the gate writes input.json
+        job = jobs.load_job(dirs[0])
+        prompt = server.build_prompt(job, dirs[0], repo)
+        self.assertEqual(inline(prompt), json.loads((dirs[0] / "input.json").read_text()))
+        self.assertEqual(inline(prompt)["stage"], "review")
+        self.assertEqual(job["inputs"], [])
+        self.assertIn("- Inputs: in the `# Input` section below", prompt)
+        self.assertNotIn("Read input.json", prompt)
+        for text in (prompt, json.dumps(job)):  # no input, result or job folder path (the output contract too)
+            self.assertNotIn(hub, text)
+        tasks = config.LOGS / "in1" / "tasks"
+        tasks.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, tasks.parent)
+        (tasks / "a.md").write_text("# Brief\n")
+        facts = {"branch": "feat/sum", "findings": [], "tasks": [{"name": "a.md", "text": "# Brief\n"}], "results": []}
+        (rd / "facts.json").write_text(json.dumps(facts))
+        rj = {**jobs.load_job(rd), "inputs": [str(tasks / "a.md")], "task": "Canvas report of feat/sum"}
+        prompt = server.build_prompt(rj, rd, repo)
+        self.assertEqual(inline(prompt), facts)
+        self.assertNotIn(hub, prompt)  # neither facts.json nor the task file it links
+        self.assertEqual(jobs.job_task_files("in1", rj), ["a.md"])  # the task link stays, for the UI and agent usage
+        self.assertNotIn("This turn is a", server.build_reply_prompt(  # a resumed stage keeps its canvas-pair task
+            job, {"from": "agent-server", "message": "go on", "inputs": [], "scope": "full"}, 2))
+        for scope in ("full", "verify"):  # an ordinary reviewer keeps its scope line
+            self.assertIn("This turn is a", server.build_reply_prompt(
+                {"id": "r", "role": "reviewer"}, {"from": "o", "message": "go on", "inputs": [], "scope": scope}, 2))
+        (dirs[0] / "input.json").write_text(json.dumps({"x": "y" * (512 << 10)}))
+        with self.assertRaisesRegex(RuntimeError, "over the 512 KiB a prompt can carry"):  # never an overlong argv
+            server.build_prompt(job, dirs[0], repo)
+
+    def test_reporter_excerpts_are_bounded_scrubbed_and_never_follow_a_link(self):
+        cfg, rec, _ = self._inputs("ex1")
+        tasks = config.LOGS / "ex1" / "tasks"
+        tasks.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, tasks.parent)
+        (tasks / "a.md").write_text(f"brief {cfg['repo']}/calc.py\n")
+        secret = self.d / "secret.txt"
+        secret.write_text("SECRET")
+        long = "H" * 3000 + "M" * 20000 + "T" * 3000
+        common = {"project": "ex1", "harness": "codex", "model": "m", "branch": "feat/sum"}
+        pairs = []
+        for i, role, text in (("20261224-000100-implementer-0b02", "implementer", long),
+                              ("20261224-000200-reviewer-0b02", "reviewer", "Summary: ok\nSTATUS: done\n"),
+                              ("20261224-000300-reviewer-0b03", "reviewer", None),  # result.md links elsewhere
+                              ("20261224-000400-explorer-0b02", "explorer", "")):  # no result.md at all
+            d = self._job_dir("ex1", i, {"id": i, "role": role, **common}, "done")
+            if text is None:
+                (d / "result.md").symlink_to(secret)
+            elif text:
+                (d / "result.md").write_text(text)
+            pairs.append((d, jobs.load_job(d)))
+        with patch.object(report, "EXCERPTS_MAX", 4000):
+            t, r = report.report_excerpts(pairs, [str(tasks / "a.md")], report.path_forms(cfg))
+        self.assertEqual(t, [{"name": "a.md", "text": "brief <repo>/calc.py\n"}])  # short: whole, the path scrubbed
+        self.assertEqual([(x["job"], x["role"]) for x in r], [(pairs[0][0].name, "implementer"),
+                                                              (pairs[1][0].name, "reviewer")])
+        self.assertEqual(r[1]["text"], "Summary: ok\nSTATUS: done\n")
+        cut = r[0]["text"]
+        self.assertTrue(cut.startswith("H" * 100) and cut.endswith("T" * 100) and "characters cut" in cut, cut[:80])
+        self.assertLessEqual(sum(len(x["text"]) for x in t + r), 4000)
+        self.assertNotIn("SECRET", json.dumps(r))
+
+    def test_cancelling_a_reporter_cancels_its_unfinished_stages_and_nothing_else(self):
+        cfg, rec, _ = self._inputs("cn1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0c01")
+        for d, st in zip(dirs, ("done", "running", "blocked", "queued", "queued"), strict=True):
+            (d / "status").write_text(st)
+        jobs.save_job(dirs[2], {**jobs.load_job(dirs[2]), "not_started": True})  # held by the server, never started
+        jobs.save_job(dirs[4], {**jobs.load_job(dirs[4]), "parent": "20261224-000000-reporter-ffff"})  # not its stage
+        other = self._job_dir("cn1", "20261224-000000-implementer-0c01", {
+            "id": "20261224-000000-implementer-0c01", "project": "cn1", "role": "implementer", "parent": rd.name})
+        self.addCleanup(lambda: [(d / "status").write_text("cancelled") for d in (dirs[1], dirs[4], other)])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_cancel(argparse.Namespace(id=rd.name))
+        self.assertEqual([(d / "status").read_text() for d in [rd, *dirs, other]],
+                         ["cancelled", "done", "running", "cancelled", "cancelled", "queued", "queued"])
+        self.assertEqual([(d / "cancel").exists() for d in dirs], [False, True, False, False, False])  # the server
+        self.assertEqual(out.getvalue().splitlines(), [  # stops the running stage like any cancelled job
+            "cancelled", f"stage recheck {dirs[1].name}: cancel requested; the server stops it within a few seconds",
+            f"stage suggest {dirs[2].name}: cancelled", f"stage correct {dirs[3].name}: cancelled"])
+        (dirs[0] / "status").write_text("blocked")  # a stage that ran and ended blocked: finished, its result stays
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_cancel(argparse.Namespace(id=rd.name))  # again: the reporter already cancelled
+        self.assertEqual(((dirs[0] / "status").read_text(), out.getvalue().splitlines()[0]), ("blocked", "job already cancelled"))
+
+    def test_stage_and_report_fences_accept_crlf_line_ends(self):
+        cfg, rec, _ = self._inputs("cr1")
+        rid = "20261224-000000-reporter-0c02"
+        self._pair(cfg, rec, rid)
+        f = config.JOBS / "cr1" / rec["pair"][0] / "result.md"  # read as bytes: the CRLF ends stay
+        f.write_bytes(f.read_bytes().replace(b"\n", b"\r\n"))
+        st = pair.stages("cr1", rid, rec, cfg)
+        self.assertEqual((st[0]["why"], [p["id"] for p in st[0]["data"]["problems"]]), (None, ["P1", "P2"]))
+        body = '{"title": "x"}'
+        for kind in ("canvas-report", "canvas-pair"):
+            for end in ("\n", "\r\n"):
+                with self.subTest(kind=kind, end=repr(end)):
+                    text = end.join(["Summary: x", f"```json {kind} ", body, "``` ", "STATUS: done", ""])
+                    self.assertEqual(report.fenced(kind, text), [body + end])
+
     def test_stage_jobs_are_named_from_their_runs_and_their_results_merge(self):
         cfg, rec, _ = self._inputs("pr1")
         rid = "20261224-000000-reporter-0f01"
@@ -5461,11 +5575,11 @@ class Reports(unittest.TestCase):
         no_sugg = swap(2, {"suggestions": []})
         no_sugg[3] = {"corrections": [], "suggestions": []}
         no_sugg[4] = {"verdicts": [agree("P3")]}
-        rid = "20261224-000096-reporter-0f02"  # no suggestion, but job 5 had P3 to answer and failed
-        self._pair(cfg, rec, rid, no_sugg, ("done",) * 4 + ("failed",))
+        rid = "20261224-000096-reporter-0f02"  # no suggestion, but job 5 had P3 to answer and failed: "no suggestions",
+        self._pair(cfg, rec, rid, no_sugg, ("done",) * 4 + ("failed",))  # not "suggestions unavailable"
         facts = pair.pair_facts("pr2", rid, rec, cfg)
         self.assertEqual((facts["suggestions"], [(p["id"], p["verdict"]) for p in facts["review"]["problems"]][2:]),
-                         ({"available": False, "why": "reviewer.third failed"}, [("P3", None)]))
+                         ({"available": True, "items": []}, [("P3", None)]))
         no_sugg[1] = {**base[1], "problems": []}
         rid = "20261224-000097-reporter-0f02"  # nothing for job 5 to answer: skipped, the (empty) suggestions stand
         self._pair(cfg, rec, rid, no_sugg, ("done",) * 4 + ("cancelled",))
@@ -5663,6 +5777,11 @@ class Reports(unittest.TestCase):
                 cli.cmd_report(a)
             self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
                               sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))
+        with patch.object(cli, "INLINE_MAX", 512), self.assertRaisesRegex(  # facts that no prompt could carry
+                SystemExit, "cannot report: the changed files, findings and excerpts are over"):
+            cli.cmd_report(a)
+        self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
+                          sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)
         rid = out.getvalue().strip()
@@ -5672,12 +5791,15 @@ class Reports(unittest.TestCase):
         self.assertEqual([(k["role"], k["route"]["slot"], k["report_step"], k["parent"], k["branch"], k["harness"])
                           for k in kids], [(r, s, step, rid, "feat/sum", "auto") for step, r, s in pair.STEPS])
         self.assertEqual([(config.JOBS / "ar1" / i / "status").read_text() for i in req["pair"]], ["queued"] * 5)
-        self.assertEqual([k["inputs"] for k in kids], [[str(config.JOBS / "ar1" / i / "input.json")] for i in req["pair"]])
+        self.assertEqual([k["inputs"] for k in kids], [[]] * 5)  # their input.json reaches them in the prompt
         facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
         self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 3))  # branch jobs
         self.assertEqual(facts["files"], [{"path": "calc.py", "added": 1, "removed": 1, "test": False}])
         self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
-        self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
+        self.assertEqual(facts["results"], [{"job": imp, "role": "implementer",  # their text, not their path
+                                             "text": "Summary: x\n- [C1] major wrong sign\nSTATUS: done\n"}])
+        self.assertEqual((jobs.load_job(config.JOBS / "ar1" / rid)["model"], jobs.load_job(config.JOBS / "ar1" / rid)[
+            "inputs"]), ("reporter.main", []))
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
             cli.cmd_report(argparse.Namespace(target="feat/sum"))  # the same head, still queued: the same job
         self.assertEqual(out.getvalue().strip(), rid)
@@ -5759,7 +5881,7 @@ class Reports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(argparse.Namespace(target=orch))
         d = config.JOBS / "rd1" / out.getvalue().strip()
-        self.assertEqual(jobs.load_job(d)["inputs"], [str(d / "facts.json")])
+        self.assertEqual(jobs.load_job(d)["inputs"], [])
         self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [])
 
     def test_orchestrators_and_reporters_belong_to_checked_task_files_only(self):
@@ -5864,10 +5986,10 @@ class Reports(unittest.TestCase):
             cli.cmd_report(argparse.Namespace(target=o3))
         d = config.JOBS / "rt1" / out.getvalue().strip()
         job = jobs.load_job(d)
-        self.assertEqual((job["inputs"], job["parent"]), ([str(d / "facts.json"), t("d.md")], None))
+        self.assertEqual((job["inputs"], job["parent"]), ([t("d.md")], None))  # the task link, no facts.json path
         self.assertEqual((jobs.job_summary(d, job)["task_file"], jobs.job_summary(d, job)["task_files"]), ("d.md", ["d.md"]))
         self.assertTrue(job["task"].startswith("Canvas report of feat/sum at "))
-        self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [t("d.md")])
+        self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [{"name": "d.md", "text": "# t\n"}])
 
     def test_concurrent_agent_reports_queue_one_job_and_rejected_or_incomplete_requests_retry(self):
         """Every `agent report` of a project holds the request lock from the duplicate check to `queued`: two processes

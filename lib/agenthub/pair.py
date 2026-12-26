@@ -29,7 +29,8 @@ SEVERITIES, EFFORTS, VERDICTS = ("blocker", "major", "minor", "nit"), ("small", 
 
 def pair_jobs(p, rid, rec, repo, created):
     """The five stage jobs of request rid in STEPS order, [(id, job)], new distinct ids; they run in the repository
-    checkout and read the recorded commits (harness.workdir_for)."""
+    checkout and read the recorded commits (harness.workdir_for). No inputs: the gate's input.json reaches them in
+    the prompt (prompts.build_prompt), as no file outside the checkout may be read (agy's sandbox aborts the run)."""
     ids = []
     while len(ids) < len(STEPS):
         i = f"{rid[:15]}-{STEPS[len(ids)][1]}-{secrets.token_hex(2)}"
@@ -37,9 +38,9 @@ def pair_jobs(p, rid, rec, repo, created):
             ids.append(i)
     return [(i, {"id": i, "project": p, "role": role, "harness": "auto", "model": f"{role}.{slot}", "effort": None,
                  "route": {"slot": slot, "tried": [], "fallbacks": []}, "repo": repo, "branch": rec["branch"],
-                 "report_step": step, "inputs": [str(JOBS / p / i / "input.json")], "parent": rid,
+                 "report_step": step, "inputs": [], "parent": rid,
                  "task": f"Report stage {step} of {rec['branch']} at {rec['head'][:12]} (base {rec['base'][:12]}): "
-                         f"{TASKS[step]}. Read input.json first.",
+                         f"{TASKS[step]}. Your input is in this prompt.",
                  "created": created, "turn": 0, "session": None, "workdir": None})
             for i, (step, role, slot) in zip(ids, STEPS, strict=True)]
 
@@ -59,7 +60,7 @@ def _child(p, rid, rec, k):
 
 def _parse(k, text, st, forms, private):
     """Stage k's one canvas-pair block → its checked data with server-numbered ids, or Refused(field)."""
-    found = re.findall(r"^```json canvas-pair[ \t]*\n(.*?)^```[ \t]*$", text, re.M | re.S)
+    found = fenced("canvas-pair", text)  # read as bytes: CRLF line ends stay
     _need(len(found) == 1 and len(found[0]) <= 256 << 10, "result", "needs exactly one ```json canvas-pair block "
           "of at most 256 KiB")
     try:
@@ -206,7 +207,7 @@ def pair_facts(p, rid, rec, cfg):
     review = {"available": True, "problems": probs, "notes": [{"text": x, "by": s["label"]} for s in st[:2]
                                                                for x in s["data"]["notes"]]} \
         if state == "checked" else {"available": False, "why": why(0, 1)}
-    ok = st[2]["data"] and st[3]["data"] and (st[4]["data"] or not answer_ids(st))  # job 5 skipped: nothing to answer
+    ok = st[2]["data"] and st[3]["data"] and (st[4]["data"] or not sugg)  # no suggestion: none to answer
     return {"review": review, "suggestions": {"available": True, "items": sugg} if ok else {
         "available": False, "why": why(2, 3, 4)}}
 

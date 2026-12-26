@@ -398,11 +398,12 @@ def sibling_models(job, role, slot):
 
 
 # The stages of a Canvas report request (job.report_step, pair.STEPS): their rules live here, not in a routing file, so
-# a routing.local.json without them still keeps them; merged with the file's rule of the job's role and slot.
+# a routing.local.json without them still keeps them; merged with the file's rule of the job's role and slot, less the
+# slots in "drop": verdicts (reviewer.third) never answers reviewer.main's problems, so it may run on that model.
 STAGE_RULES = {"recheck": {"not_same_model_as": ["reviewer.main"]},
                "correct": {"other_family_than": ["architect.main"]},
                "verdicts": {"other_family_than": ["architect.main"],
-                            "not_same_model_as": ["reviewer.second", "architect.helper"]}}
+                            "not_same_model_as": ["reviewer.second", "architect.helper"], "drop": ["reviewer.main"]}}
 
 
 def route_problems(job, c, rules=None):
@@ -413,7 +414,8 @@ def route_problems(job, c, rules=None):
     constraints = (routing() if rules is None else rules).get("constraints") or {}
     as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
     file_rule, stage = constraints.get(f"{role}.{slot}") or {}, STAGE_RULES.get(job.get("report_step")) or {}
-    rule = {k: as_list(file_rule.get(k)) + stage.get(k, []) for k in ("other_family_than", "not_same_model_as")}
+    rule = {k: [r for r in as_list(file_rule.get(k)) if r not in stage.get("drop", [])] + stage.get(k, [])
+            for k in ("other_family_than", "not_same_model_as")}
     for ref in rule["other_family_than"]:  # "role.slot" each
         r2, s2 = (ref.split(".") + ["main"])[:2]
         if family(c["model"]) in {family(m) for m in sibling_models(job, r2, s2) if m}:

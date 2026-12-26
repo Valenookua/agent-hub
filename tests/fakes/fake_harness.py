@@ -7,8 +7,9 @@ Invoked through symlinks named after the harness. Prints output in the same form
   EMPTYME  empty response                         SLOWME   sleep $FAKE_SLOW (30) s first
   WRITEME  create touched.txt in the work dir     (default) a short result with STATUS: done
   NOSESSION  exit 1 before printing a session id  LATESESSION  sleep $FAKE_SLOW before printing it
-  "Canvas report of" (an `agent report` task) or REPORTAGAIN  a reporter's canvas-report block from its facts.json
-  "Report stage <step> of"  a report stage's canvas-pair block from its input.json ($FAKE_STATE/stage-<step>)
+  "Canvas report of" (an `agent report` task) or REPORTAGAIN  a reporter's canvas-report block from its facts
+  "Report stage <step> of"  a report stage's canvas-pair block from its input ($FAKE_STATE/stage-<step>)
+  (both read the prompt's ```json input block, as a real agent must: never a file outside the work directory)
 $FAKE_STATE/down-<harness> fails every run of a harness, down-provider-<p> the opencode runs on provider p.
 Memory: the first prompt of every session is stored, and a CIPHERTEXT message in a resumed session is decoded
 from it (see tests/memory_challenge.py), the way a real agent would answer from its context.
@@ -34,14 +35,19 @@ def after(argv, flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
 
 
+def inline_input(prompt):
+    """The JSON of the prompt's `# Input` section (prompts.inline_input)."""
+    import re
+    return json.loads(re.search(r"^```json input\n(.*?)^```$", prompt, re.M | re.S).group(1))
+
+
 def reporter(prompt):
-    """A reporter's result from its facts.json: one canvas-report block in the five sections, with the findings on
+    """A reporter's result from its facts: one canvas-report block in the five sections, with the findings on
     cards by the skill's rules (helpers.canvas_cards: duplicates folded, settled minor/nit grouped; open and deferred
     ones in problems, the others in the appendix), a card per problem and suggestion of the stage jobs, calc.py shown
     and the other changed non-test files listed as not shown, a diagram, and hostile text in its strings and labels;
     $FAKE_STATE/report-bad names a file that is not in the repository."""
-    import re
-    facts = json.loads(Path(re.search(r"(/\S+/facts\.json)", prompt).group(1)).read_text())
+    facts = inline_input(prompt)
     x = "<script>alert(1)</script>"
     out = {f["id"]: f.get("outcome") for f in facts["findings"]}
     cards = [{"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0], "refs": ["C1"], "label": x,
@@ -69,11 +75,11 @@ def reporter(prompt):
 
 
 def stage(prompt):
-    """A report stage's canvas-pair block from its input.json, answering every listed id (hostile text in it);
+    """A report stage's canvas-pair block from its input, answering every listed id (hostile text in it);
     $FAKE_STATE/stage-<step> holds "block" (STATUS: blocked), "bad" (no block) or "slow" (sleep $FAKE_SLOW first)."""
     import re
     step = re.search(r"Report stage (\w+) of", prompt).group(1)
-    data = json.loads(Path(re.search(r"(/\S+/input\.json)", prompt).group(1)).read_text())
+    data = inline_input(prompt)
     mode = (STATE / f"stage-{step}").read_text().strip() if (STATE / f"stage-{step}").exists() else ""
     if mode == "slow":
         time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
@@ -134,7 +140,7 @@ def answer(harness, prompt, session, resumed):
     if "Report stage " in prompt and not resumed:
         return stage(prompt)
     if "Canvas report of" in prompt or "REPORTAGAIN" in prompt:
-        return reporter(prompt if "facts.json" in prompt else store.read_text())
+        return reporter(prompt if "```json input\n" in prompt else store.read_text())
     if "FINDINGS" in prompt:  # a reviewer / helper result with numbered items
         return ("Summary: 3 findings\n### Findings\n- [F1] major `calc.py:2` — wrong sum\n- [F2] minor `calc.py:1` — name\n"
                 "- **[F3]** nit — spacing\n- [C1] major — plan misses a test\nSTATUS: done")
