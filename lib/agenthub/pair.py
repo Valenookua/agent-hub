@@ -306,7 +306,10 @@ def report_gate(d, job, out=None):
 
 
 def _go(f, data, out):
-    """report_gate's "go": data fitted, written to f and handed to the prompt; else ("skip", why), never an error."""
+    """report_gate's "go": data fitted, written to f and handed to the prompt; else ("skip", why), never an error. A
+    link or anything but a regular file at f is refused, not replaced."""
+    if f.is_symlink() or f.exists() and not f.is_file():
+        return "skip", f"its {f.name} is a link or not a regular file; the server never writes through one"
     try:
         text, cut = fit(data)
     except RecursionError:  # an edited facts.json nested too deep to write again

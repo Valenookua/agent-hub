@@ -5419,29 +5419,36 @@ class Reports(unittest.TestCase):
         return json.loads(re.search(r"^```json input\n(.*?)^```$", prompt, re.M | re.S).group(1))
 
     def test_report_inputs_are_never_read_or_written_through_a_link(self):
-        """The gate reads facts.json as a regular file of its own and replaces input.json and facts.json with fresh
-        files: a link (or a planted temporary link) is never followed, its target stays as it was and never reaches a
-        prompt; the prompt gets the gate's own JSON, never the file read back; nothing escapes schedule()."""
+        """The gate reads facts.json as a regular file of its own and refuses a link or a non-file at input.json or
+        facts.json; it writes a fresh file, so a planted temporary link is never followed: a target stays as it was
+        and never reaches a prompt; the prompt gets the gate's own JSON, never the file read back; nothing escapes
+        schedule()."""
         cfg, rec, _ = self._inputs("ln1")
         dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0b04")
         secret, other = self.d / "secret.json", self.d / "other.json"
         for f in (secret, other):
             f.write_text('{"private": "SECRET"}')
-        (dirs[0] / "input.json").symlink_to(secret)  # a link left in place of the input
+        refused = ("skip", "its input.json is a link or not a regular file; the server never writes through one")
+        inp = dirs[0] / "input.json"
+        for make in (lambda: inp.symlink_to(secret), inp.mkdir):  # a link or a folder left in place of the input
+            make()
+            with self.subTest(input="link" if inp.is_symlink() else "dir"):
+                given = {}
+                self.assertEqual((pair.report_gate(dirs[0], jobs.load_job(dirs[0]), given), given), (refused, {}))
+                self.assertEqual((secret.read_text(), inp.is_symlink() or inp.is_dir()), ('{"private": "SECRET"}', True))
+            inp.unlink() if inp.is_symlink() else inp.rmdir()
         (dirs[0] / f".input.json.{os.getpid()}.tmp").symlink_to(other)  # the old fixed temporary name, planted
         given = {}
         self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0]), given), "go")
-        self.assertEqual((secret.read_text(), other.read_text()), ('{"private": "SECRET"}',) * 2)
-        self.assertFalse((dirs[0] / "input.json").is_symlink())
-        self.assertEqual(json.loads((dirs[0] / "input.json").read_text())["stage"], "review")
-        (dirs[0] / "input.json").unlink()
-        (dirs[0] / "input.json").symlink_to(secret)  # swapped after the gate: the prompt does not read it back
+        self.assertEqual(other.read_text(), '{"private": "SECRET"}')
+        self.assertFalse(inp.is_symlink())
+        self.assertEqual(json.loads(inp.read_text())["stage"], "review")
+        self.assertEqual(json.loads(inp.read_text()), json.loads(given["inline"][0]))
+        inp.unlink()
+        inp.symlink_to(secret)  # swapped after the gate: the prompt does not read it back
         prompt = server.build_prompt(jobs.load_job(dirs[0]), dirs[0], Path(cfg["repo"]), given["inline"])
         self.assertNotIn("SECRET", prompt)
-        (dirs[0] / "input.json").unlink()
-        (dirs[0] / "input.json").mkdir()  # cannot be replaced: skipped with the reason, no exception
-        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0])), ("skip", "cannot write its input.json "
-                                                                                    "(Is a directory)"))
+        inp.unlink()
         for k, d in enumerate(dirs):
             self._end_stage(d, self._pair_blocks()[k], run=self.PAIR_RUNS[k])
         facts = rd / "facts.json"
@@ -5883,7 +5890,8 @@ class Reports(unittest.TestCase):
         self.assertIn("no candidates for reporter.main", str(cm.exception))
         config.ROUTING_LOCAL_FILE.write_text(shared)
         (config.JOBS / "ar1" / rv / "result.md").write_text("Summary: x\n- [F1] major elsewhere\nSTATUS: done\n")
-        (config.JOBS / "ar1" / imp / "result.md").write_text("Summary: x\n- [C1] major wrong sign\nSTATUS: done\n")
+        (config.JOBS / "ar1" / imp / "result.md").write_text("Summary: x\n- [C1] major wrong sign\n" + "z" * 20000 +
+                                                             "\nSTATUS: done\n")  # long: fitted before it is written
         (config.JOBS / "ar1" / orch / "outcomes.jsonl").write_text(json.dumps(  # a lone surrogate in a ledger field
             {"ref": f"{imp}#C1", "outcome": "duplicate", "same_as": "\ud800"}) + "\n")
         for name, value, why in (("check_revs", "base is not an ancestor of head", "base is not an ancestor"),
@@ -5898,8 +5906,8 @@ class Reports(unittest.TestCase):
             cli.cmd_report(a)
         self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
                           sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            cli.cmd_report(a)
+        with patch.object(cli, "INLINE_MAX", 16 << 10), contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(a)  # facts.json on disk is the fitted form: within half of that, for the gate's bounded read
         rid = out.getvalue().strip()
         req = json.loads((config.REPORTS / "ar1" / "requests" / f"{rid}.json").read_text())
         self.assertEqual(req, {**rec, "created": req["created"], "format": report.REPORT_FORMAT, "pair": req["pair"]})
@@ -5908,12 +5916,17 @@ class Reports(unittest.TestCase):
                           for k in kids], [(r, s, step, rid, "feat/sum", "auto") for step, r, s in pair.STEPS])
         self.assertEqual([(config.JOBS / "ar1" / i / "status").read_text() for i in req["pair"]], ["queued"] * 5)
         self.assertEqual([k["inputs"] for k in kids], [[]] * 5)  # their input.json reaches them in the prompt
-        facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
+        raw = report._read_regular(config.JOBS / "ar1" / rid / "facts.json", 4 << 20, config.HOME, single=True)
+        self.assertLessEqual(len(raw), 8 << 10)
+        facts = json.loads(raw.decode("utf-8"))
         self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 3))  # branch jobs
         self.assertEqual(facts["files"], [{"path": "calc.py", "added": 1, "removed": 1, "test": False}])
-        self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
-        self.assertEqual(facts["results"], [{"job": imp, "role": "implementer",  # their text, not their path
-                                             "text": "Summary: x\n- [C1] major wrong sign\nSTATUS: done\n"}])
+        self.assertEqual([(f["id"], f["text"], f["same_as"]) for f in facts["findings"]],
+                         [(f"{imp}#C1", "wrong sign", "\ud800")])  # whole: the excerpts are cut first
+        text = facts["results"][0]["text"]  # their text, not their path, cut to a head and a tail
+        self.assertEqual(([{k: r[k] for k in ("job", "role")} for r in facts["results"]], text[:34], text[-14:]),
+                         ([{"job": imp, "role": "implementer"}], "Summary: x\n- [C1] major wrong sign", "\nSTATUS: done\n"))
+        self.assertRegex(text, r"\n\[… \d+ bytes cut …\]\n")
         self.assertEqual((jobs.load_job(config.JOBS / "ar1" / rid)["model"], jobs.load_job(config.JOBS / "ar1" / rid)[
             "inputs"]), ("reporter.main", []))
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):

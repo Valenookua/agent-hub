@@ -446,15 +446,15 @@ def cmd_report(a):
             {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
                                                                   "commits", "commits_exact")}} for f in task_findings(p, pairs)],
             "tasks": notes[0], "results": notes[1]}
-        if fit(facts, INLINE_MAX // 2)[0] is None:  # the other half: the stage results
+        facts = fit(facts, INLINE_MAX // 2)[0]  # the other half: the stage results; within the gate's bounded read
+        if facts is None:
             sys.exit(f"cannot report: the changed files and findings do not fit {INLINE_MAX >> 11} KiB of a "
                      "reporter's prompt even with every text cut")
         d.mkdir(parents=True)
         for i, job in stages:  # job.json first, statuses last: a stage without a status counts as failed
             (JOBS / p / i).mkdir(parents=True)
             (JOBS / p / i / "job.json").write_text(json.dumps(job, indent=2))
-        (d / "facts.json").write_text(json.dumps(facts, indent=1, ensure_ascii=False), encoding="utf-8",
-                                      errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
+        write_new(d / "facts.json", facts)  # fit()'s JSON: a ledger's lone \ud800 stays an escape
         (d / "job.json").write_text(json.dumps({
             "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
             "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch,
