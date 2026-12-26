@@ -397,19 +397,30 @@ def sibling_models(job, role, slot):
     return out
 
 
+# The stages of a Canvas report request (job.report_step, pair.STEPS): their rules live here, not in a routing file, so
+# a routing.local.json without them still keeps them; merged with the file's rule of the job's role and slot, less the
+# slots in "drop": verdicts (reviewer.third) never answers reviewer.main's problems, so it may run on that model.
+STAGE_RULES = {"recheck": {"not_same_model_as": ["reviewer.main"]},
+               "correct": {"other_family_than": ["architect.main"]},
+               "verdicts": {"other_family_than": ["architect.main"],
+                            "not_same_model_as": ["reviewer.second", "architect.helper"], "drop": ["reviewer.main"]}}
+
+
 def route_problems(job, c, rules=None):
-    """Why candidate c may not run this routed job (constraints from rules, else the routing in effect), or None."""
+    """Why candidate c may not run this routed job (constraints from rules, else the routing in effect, plus a report
+    stage's STAGE_RULES), or None."""
     role, slot = job["role"], (job.get("route") or {}).get("slot", "main")
     model = canonical_model(c["model"])  # the same model through another harness is still the same model
     constraints = (routing() if rules is None else rules).get("constraints") or {}
-    rule = constraints.get(f"{role}.{slot}") or {}
-    others = rule.get("other_family_than") or []
-    for ref in [others] if isinstance(others, str) else others:  # one "role.slot" or a list of them
+    as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
+    file_rule, stage = constraints.get(f"{role}.{slot}") or {}, STAGE_RULES.get(job.get("report_step")) or {}
+    rule = {k: [r for r in as_list(file_rule.get(k)) if r not in stage.get("drop", [])] + stage.get(k, [])
+            for k in ("other_family_than", "not_same_model_as")}
+    for ref in rule["other_family_than"]:  # "role.slot" each
         r2, s2 = (ref.split(".") + ["main"])[:2]
         if family(c["model"]) in {family(m) for m in sibling_models(job, r2, s2) if m}:
             return f"same model family as {ref}"
-    as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
-    for ref in as_list(rule.get("not_same_model_as")):  # one "role.slot" or a list of them
+    for ref in rule["not_same_model_as"]:  # "role.slot" each
         r2, s2 = (ref.split(".") + ["main"])[:2]
         if model in {canonical_model(m) for m in sibling_models(job, r2, s2)}:
             return f"same model as {ref}"

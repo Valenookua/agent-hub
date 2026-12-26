@@ -7,7 +7,9 @@ Invoked through symlinks named after the harness. Prints output in the same form
   EMPTYME  empty response                         SLOWME   sleep $FAKE_SLOW (30) s first
   WRITEME  create touched.txt in the work dir     (default) a short result with STATUS: done
   NOSESSION  exit 1 before printing a session id  LATESESSION  sleep $FAKE_SLOW before printing it
-  "Canvas report of" (an `agent report` task) or REPORTAGAIN  a reporter's canvas-report block from its facts.json
+  "Canvas report of" (an `agent report` task) or REPORTAGAIN  a reporter's canvas-report block from its facts
+  "Report stage <step> of"  a report stage's canvas-pair block from its input ($FAKE_STATE/stage-<step>)
+  (both read the prompt's ```json input block, as a real agent must: never a file outside the work directory)
 $FAKE_STATE/down-<harness> fails every run of a harness, down-provider-<p> the opencode runs on provider p.
 Memory: the first prompt of every session is stored, and a CIPHERTEXT message in a resumed session is decoded
 from it (see tests/memory_challenge.py), the way a real agent would answer from its context.
@@ -33,27 +35,70 @@ def after(argv, flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
 
 
-def reporter(prompt):
-    """A reporter's result from its facts.json: one canvas-report block with the findings on cards by the skill's
-    rules (helpers.canvas_cards: duplicates folded, settled minor/nit grouped), calc.py shown and the other changed
-    non-test files listed as not shown, a diagram, and hostile text in its strings and labels; $FAKE_STATE/report-bad
-    names a file that is not in the repository."""
+def inline_input(prompt):
+    """The JSON of the prompt's `# Input` section (prompts.inline_input)."""
     import re
-    facts = json.loads(Path(re.search(r"(/\S+/facts\.json)", prompt).group(1)).read_text())
+    return json.loads(re.search(r"^```json input\n(.*?)^```$", prompt, re.M | re.S).group(1))
+
+
+def reporter(prompt):
+    """A reporter's result from its facts: one canvas-report block in the five sections, with the findings on
+    cards by the skill's rules (helpers.canvas_cards: duplicates folded, settled minor/nit grouped; open and deferred
+    ones in problems, the others in the appendix), a card per problem and suggestion of the stage jobs, calc.py shown
+    and the other changed non-test files listed as not shown, a diagram, and hostile text in its strings and labels;
+    $FAKE_STATE/report-bad names a file that is not in the repository."""
+    facts = inline_input(prompt)
     x = "<script>alert(1)</script>"
+    out = {f["id"]: f.get("outcome") for f in facts["findings"]}
     cards = [{"id": f"K{i}", "kind": "comment", "finding": ids if len(ids) > 1 else ids[0], "refs": ["C1"], "label": x,
+              "section": "problems" if out[ids[0]] in (None, "deferred") else "appendix",
               "text": {"en": f"card {x}", "uk": "картка"}} for i, ids in enumerate(canvas_cards(facts["findings"]))]
+    items = [it for k in (("review", "problems"), ("suggestions", "items")) for it in facts.get(k[0], {}).get(k[1], [])]
+    cards += [{"id": f"I{i}", "kind": "comment", "item": it["id"], "refs": ["C1"], "text": {"en": f"item {x}", "uk": "пункт"},
+               "section": "problems" if it["id"][0] == "P" else "suggestions"} for i, it in enumerate(items, 1)]
     rest = [{"path": f["path"], "why": x} for f in facts["files"] if not f["test"] and f["path"] != "calc.py"]
     flow = {"nodes": [{"id": "add", "label": {"en": x, "uk": "додавання"}, "group": x}, {"id": "out", "label": "[[C1|x]]"}],
             "edges": [{"from": "add", "to": "out", "label": "<b>sum</b>"}, {"from": "out", "to": "add"}]}
     block = {"title": {"en": f"Report of {facts['branch']} {x}", "uk": "Звіт"}, "blocks": [
-        {"id": "E1", "kind": "explain", "title": x, "text": {"en": f"`add` {x}", "uk": "`add` виправлено"}, "refs": ["C1"],
-         **({"not_shown": rest} if rest else {})},
-        {"id": "C1", "kind": "code", "path": "missing.py" if (STATE / "report-bad").exists() else "calc.py",
-         "lines": [[1, 2]], "note": x},
-        {"id": "E2", "kind": "explain", "text": {"en": f"flow {x}", "uk": "потік"}, "diagram": flow}, *cards],
+        {"id": "E1", "kind": "explain", "section": "description", "title": x,
+         "text": {"en": f"`add` {x}", "uk": "`add` виправлено"}, "refs": ["C1"], **({"not_shown": rest} if rest else {})},
+        {"id": "C1", "kind": "code", "section": "description", "lines": [[1, 2]], "note": x,
+         "path": "missing.py" if (STATE / "report-bad").exists() else "calc.py"},
+        {"id": "E2", "kind": "explain", "section": "description", "text": {"en": f"flow {x}", "uk": "потік"},
+         "diagram": flow}, *cards,
+        {"id": "T1", "kind": "text", "section": "tests", "content": f"2 passed {x}"},
+        {"id": "A1", "kind": "explain", "section": "appendix", "text": {"en": f"process {x}", "uk": "процес"}}],
         "tours": [{"id": "walk", "steps": [{"caption": {"en": "The fix.", "uk": "Виправлення."}, "focus": ["C1"]}]}]}
+    order = ("description", "problems", "suggestions", "tests", "appendix")  # no columns: the list is the reading order
+    block["blocks"].sort(key=lambda b: order.index(b["section"]))
     return f"Summary: report of {facts['branch']}\n```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```\nSTATUS: done"
+
+
+def stage(prompt):
+    """A report stage's canvas-pair block from its input, answering every listed id (hostile text in it);
+    $FAKE_STATE/stage-<step> holds "block" (STATUS: blocked), "bad" (no block) or "slow" (sleep $FAKE_SLOW first)."""
+    import re
+    step = re.search(r"Report stage (\w+) of", prompt).group(1)
+    data = inline_input(prompt)
+    mode = (STATE / f"stage-{step}").read_text().strip() if (STATE / f"stage-{step}").exists() else ""
+    if mode == "slow":
+        time.sleep(float(os.environ.get("FAKE_SLOW", "30")))
+    x = "<script>alert(1)</script> [[C1|x]]"
+    problem = {"path": "calc.py", "lines": [2, 2], "severity": "major", "what": f"sign {x}", "why": "sums differ"}
+    idea = {"area": "calc", "what": f"type hints {x}", "why": "clarity", "effort": "small"}
+    answers = [{"id": i, "verdict": "dispute" if n == 0 else "agree", "reason": f"reason {x}"}
+               for n, i in enumerate(data.get("answer", []))]
+    block = {"review": {"problems": [problem], "notes": [f"look at add {x}"]},
+             "recheck": {"verdicts": answers, "problems": [{**problem, "severity": "nit", "lines": None}],
+                         "notes": ["also the docs"]},
+             "suggest": {"suggestions": [idea]},
+             "correct": {"corrections": [{"id": "S1", "effort": "medium", "note": "bigger than it looks"}],
+                         "suggestions": [{**idea, "area": "tests"}]},
+             "verdicts": {"verdicts": answers}}[step]
+    if mode == "block":
+        return f"Summary: stage {step} blocked\nSTATUS: blocked — fake"
+    text = "no block" if mode == "bad" else f"```json canvas-pair\n{json.dumps(block)}\n```"
+    return f"Summary: stage {step}\n{text}\nSTATUS: done"
 
 
 def answer(harness, prompt, session, resumed):
@@ -92,8 +137,10 @@ def answer(harness, prompt, session, resumed):
             msg += ["-m", "Body.\n\nCo-Authored-By: Some Model <noreply@anthropic.com>"]
         c = subprocess.run(["git", "commit", "-q", *msg], capture_output=True, text=True)
         return f"Summary: commit exit {c.returncode} {c.stderr.strip()[:200]}\nSTATUS: {'done' if c.returncode == 0 else 'blocked — commit failed'}"
+    if "Report stage " in prompt and not resumed:
+        return stage(prompt)
     if "Canvas report of" in prompt or "REPORTAGAIN" in prompt:
-        return reporter(prompt if "facts.json" in prompt else store.read_text())
+        return reporter(prompt if "```json input\n" in prompt else store.read_text())
     if "FINDINGS" in prompt:  # a reviewer / helper result with numbered items
         return ("Summary: 3 findings\n### Findings\n- [F1] major `calc.py:2` — wrong sum\n- [F2] minor `calc.py:1` — name\n"
                 "- **[F3]** nit — spacing\n- [C1] major — plan misses a test\nSTATUS: done")

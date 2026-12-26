@@ -44,6 +44,7 @@ from .config import *  # noqa: F401,F403
 from .harness import *  # noqa: F401,F403
 from .jobs import *  # noqa: F401,F403
 from .live import *  # noqa: F401,F403
+from .pair import STEPS, _child
 from .projects import *  # noqa: F401,F403
 from .prompts import *  # noqa: F401,F403
 from .report import _real
@@ -298,6 +299,7 @@ def cmd_wait(a):
             prog = [l for l in read(d / "progress.md").splitlines() if l.strip()]
             if prog:
                 print("progress:\n" + "\n".join("  " + l for l in prog[-8:]))
+        if sm["role"] in ("orchestrator", "reporter"):  # a reporter's children: its review and suggestion stages
             print("jobs:\n" + jobs_table(d))
         if st[i] in FINAL:
             res = read(d / "result.md").strip() or f"(no result; see {d / 'run.log'})"
@@ -364,10 +366,14 @@ def reply_locked(a, d):
         sys.exit("refused: a reporter is continued by the project-owner only")
     if job.get("role") == "reporter" and os.path.lexists(REPORTS / d.parent.name / d.name):
         sys.exit("refused: already published (versions are immutable); `agent report` makes a new one for a new head")
+    if job.get("report_step") or RID.fullmatch(str(job.get("parent"))):
+        sys.exit("refused: a report stage runs once per report request; cancel the reporter and run `agent report`")
     why = validate(job, d)[1]  # the server checks again before it starts the turn
     if why:
         sys.exit(f"refused: {why}")
     rec = job.get("role") == "reporter" and report_record(d.parent.name, d.name)
+    if rec and rec["format"] != REPORT_FORMAT:
+        sys.exit(f"refused: requested for report format {rec['format']}; run `agent report` again")
     if rec and (other := head_owner(d.parent.name, rec["branch"], rec["head"], d.name, rec["format"])):
         sys.exit(f"refused: {other} holds this head now; a reply would build a second version")
     # best effort: inside a harness sandbox ps may be forbidden (proc_start gives None); the server checks again
@@ -432,21 +438,32 @@ def cmd_report(a):
         d = JOBS / p / rid
         pairs = branch_jobs(p, rec)
         tasks = report_tasks(p, pairs, a.target if root else None)
+        stages = pair_jobs(p, rid, rec, repo, created)  # the review and suggestion pairs, run before the reporter
+        rec["pair"] = [i for i, _ in stages]
+        notes = report_excerpts(pairs, sorted(set(tasks).union(f for _, j in pairs for f in project_job_tasks(p, j))),
+                                path_forms(cfg))  # the reporter gets them in its prompt (prompts.inline_input)
+        facts = {**rec, "files": files, "findings": [finding_fact(f) for f in task_findings(p, pairs)],
+                 "tasks": notes[0], "results": notes[1]}
+        facts = fit(facts, INLINE_MAX // 2)[0]  # the other half: the stage results; within the gate's bounded read
+        if facts is None:
+            sys.exit(f"cannot report: the changed files and findings do not fit {INLINE_MAX >> 11} KiB of a "
+                     "reporter's prompt even with every text cut")
         d.mkdir(parents=True)
-        (d / "facts.json").write_text(json.dumps({**rec, "files": files, "findings": [
-            {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
-                                                                  "commits", "commits_exact")}} for f in task_findings(p, pairs)],
-            "tasks": sorted(set(tasks).union(f for _, j in pairs for f in project_job_tasks(p, j))),
-            "results": [str(x / "result.md") for x, j in pairs if j.get("role") != "reporter" and (x / "result.md").exists()]},
-            indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")  # a ledger's lone \ud800 stays JSON
-        write_atomic(reqs / f"{rid}.json", json.dumps(rec))
+        for i, job in stages:  # job.json first, statuses last: a stage without a status counts as failed
+            (JOBS / p / i).mkdir(parents=True)
+            (JOBS / p / i / "job.json").write_text(json.dumps(job, indent=2))
+        write_new(d / "facts.json", facts)  # fit()'s JSON: a ledger's lone \ud800 stays an escape
         (d / "job.json").write_text(json.dumps({
             "id": rid, "project": p, "role": "reporter", "harness": "auto", "model": "reporter.main", "effort": None,
             "route": {"slot": "main", "tried": [], "fallbacks": []}, "repo": repo, "branch": branch,
-            "inputs": [str(d / "facts.json"), *tasks],
-            "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); read facts.json first: it lists the "
-                    "changed files (files), the findings, the task files and results.",
+            "inputs": tasks,  # its task links (job_task_files); their text is in the facts
+            "task": f"Canvas report of {branch} at {head[:12]} (base {base[:12]}); your input holds the changed files "
+                    "(files), the findings, the PR review (review), the suggestions, and excerpts of the task files "
+                    "(tasks) and job results (results).",
             "parent": None, "created": created, "turn": 0, "session": None, "workdir": None}, indent=2))
+        write_atomic(reqs / f"{rid}.json", json.dumps(rec))
+        for i, _ in stages:  # queued in order; the server starts each once the earlier ones are final
+            write_atomic(JOBS / p / i / "status", "queued")
         write_atomic(d / "status", "queued")
         print(rid)
 
@@ -460,21 +477,31 @@ def cmd_jobs(a):
               f"{j.get('harness')}/{j.get('model')}  {j.get('task', '')[:50]}")
 
 
-def cmd_cancel(a):
-    d = find_job(a.id)
-    if not d:
-        sys.exit(f"no such job: {a.id}")
+def cancel_job(d):
+    """Cancel one job folder → what happened."""
     with job_lock(d):  # the server re-checks the status under the same lock before it starts a job
         st = read(d / "status").strip()
         if st in ("queued", "interrupted", "blocked"):  # blocked: no harness to stop (also held, never started)
             (d / "pending_reply.json").unlink(missing_ok=True)
             (d / "status").write_text("cancelled")
-            print("cancelled")
-        elif st == "running":
+            return "cancelled"
+        if st == "running":
             (d / "cancel").write_text(now().isoformat())
-            print("cancel requested; the server stops it within a few seconds")
-        else:
-            print(f"job already {st}")
+            return "cancel requested; the server stops it within a few seconds"
+        return f"job already {st}"
+
+
+def cmd_cancel(a):
+    d = find_job(a.id)
+    if not d:
+        sys.exit(f"no such job: {a.id}")
+    print(cancel_job(d))
+    job = load_job(d) or {}
+    rec = report_job_record(d, job) if job.get("role") == "reporter" else None
+    for k, i in enumerate((rec or {}).get("pair") or []):  # a reporter's stages that match its record: queued, held
+        _, sj, st = _child(d.parent.name, d.name, rec, k)  # (blocked before it started) or running; finished ones stay
+        if st in ("queued", "interrupted", "running") or st == "blocked" and sj.get("not_started"):
+            print(f"stage {STEPS[k][0]} {i}: {cancel_job(JOBS / d.parent.name / i)}")
 
 
 def cmd_resign(a):

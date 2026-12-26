@@ -27,6 +27,7 @@ os.environ["AGENT_HUB"] = str(TMP / "hub")
 (TMP / "hub" / "local.json").write_text("{}")  # no work repositories (without the file nothing may start)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
+import agenthub.pair as pair  # noqa: E402
 import helpers  # noqa: E402
 from agenthub import cli, config, jobs, live, pipeline, projects, quota, report, routing, server, stats, usage, web  # noqa: E402
 
@@ -160,6 +161,36 @@ class Units(unittest.TestCase):
             self.assertEqual(routing.route_problems(job, {"model": "gpt-y"}), "same model as reviewer.second")
             self.assertEqual(routing.route_problems(job, {"model": "gemini-x"}), "same model as reviewer.main")
             self.assertIsNone(routing.route_problems(job, {"model": "grok-z"}))
+        finally:
+            routing.routing, routing.sibling_models = old
+
+    def test_report_stages_keep_their_rules_with_a_routing_file_that_lacks_them(self):
+        """STAGE_RULES live in code: a local routing file without constraints still keeps each stage apart."""
+        bound = {("architect", "main"): {"claude-opus-5-5"}, ("reviewer", "main"): {"gpt-6.2-sol"},
+                 ("reviewer", "second"): {"gemini-4-neon"}, ("architect", "helper"): {"gpt-6.3-astra"}}
+        old = routing.routing, routing.sibling_models
+        routing.routing, routing.sibling_models = (lambda: {"constraints": {}}), (lambda job, r, s: bound.get((r, s), set()))
+        try:
+            v = {"role": "reviewer", "route": {"slot": "third"}, "report_step": "verdicts"}
+            self.assertEqual(routing.route_problems(v, {"model": "claude-sonnet-5-5"}), "same model family as architect.main")
+            self.assertEqual(routing.route_problems(v, {"model": "gemini-4-neon"}), "same model as reviewer.second")
+            self.assertEqual(routing.route_problems(v, {"model": "gpt-6.3-astra"}), "same model as architect.helper")
+            self.assertIsNone(routing.route_problems(v, {"model": "mai-code-2"}))
+            h = {"role": "architect", "route": {"slot": "helper"}, "report_step": "correct"}
+            self.assertEqual(routing.route_problems(h, {"model": "claude-opus-5-5"}), "same model family as architect.main")
+            r2 = {"role": "reviewer", "route": {"slot": "second"}, "report_step": "recheck"}
+            self.assertEqual(routing.route_problems(r2, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
+            self.assertIsNone(routing.route_problems({**v, "report_step": None}, {"model": "claude-sonnet-5-5"}))
+            routing.routing = lambda: {"constraints": {"reviewer.third": {
+                "not_same_model_as": ["reviewer.main", "reviewer.second"], "other_family_than": "implementer.main"}}}
+            bound[("implementer", "main")] = {"grok-4"}
+            self.assertIsNone(routing.route_problems(v, {"model": "gpt-6.2-sol"}))  # verdicts answers no reviewer.main item
+            self.assertEqual(routing.route_problems(v, {"model": "gemini-4-neon"}), "same model as reviewer.second")
+            self.assertEqual(routing.route_problems(v, {"model": "gpt-6.3-astra"}), "same model as architect.helper")
+            self.assertEqual(routing.route_problems(v, {"model": "claude-sonnet-5-5"}), "same model family as architect.main")
+            self.assertEqual(routing.route_problems(v, {"model": "grok-4"}), "same model family as implementer.main")
+            third = {"role": "reviewer", "route": {"slot": "third"}}  # an ordinary third reviewer keeps the file's rule
+            self.assertEqual(routing.route_problems(third, {"model": "gpt-6.2-sol"}), "same model as reviewer.main")
         finally:
             routing.routing, routing.sibling_models = old
 
@@ -2715,7 +2746,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         f = self._job_dir("fr", "f", {**base, "id": "f", "harness": "opencode", "model": "gpt-6.2-sol",
                                       "route": {"slot": "second", "forced": True}})
         started, old = [], (server.start_job, routing.routing)
-        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"])
         routing.routing = lambda: {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
         try:
             server.schedule([], [None])
@@ -2743,7 +2774,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         (m1 / "status").write_text("queued")  # what `agent reply` leaves
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
         started, old = [], (server.start_job, routing.routing)
-        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"])
         routing.routing = lambda: rules
         try:
             server.schedule([], [None])
@@ -2772,7 +2803,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
                           (m1 / "pending_reply.json").exists()), ("queued", True, False))
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
         started, old = [], (server.start_job, routing.routing, server.route_problems)
-        server.start_job = lambda d, job, cfg: started.append(job["id"]) if job["project"] == "rs" else None
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"]) if job["project"] == "rs" else None
         routing.routing = lambda: rules
         try:
             server.schedule([], [None])
@@ -2818,7 +2849,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self._job_dir("dr", "child", {**base, "id": "child", "parent": "o"})
         self._job_dir("dr", "other", {**base, "id": "other"})
         started, old = [], server.start_job
-        server.start_job = lambda d, job, cfg: started.append(job["id"])
+        server.start_job = lambda d, job, cfg, given=None: started.append(job["id"])
         try:
             server.schedule([{"job": {"id": "o", "project": "dr", "role": "orchestrator", "harness": "codex"}}],
                             [None], drain=True)
@@ -4085,8 +4116,50 @@ class Reports(unittest.TestCase):
                 **over}
 
     @staticmethod
-    def _docs(cfg, rec, src, findings=()):
-        return report.build_docs(src, list(findings), cfg, rec, report.path_forms(cfg), report.private_names(cfg))
+    def _v3(src, findings=()):
+        """A source of the tests before format 3, with sections: cards by their finding's outcome or item, other blocks
+        in the description, and a tests and an appendix block when none is given. Explicit sections are kept; without
+        arrange.columns it gets one column in section order (the blocks list keeps its order: refusals name blocks[i])."""
+        out = {f"{f['job']}#{f['ref']}": report._out(f) for f in findings}
+        blocks = src.get("blocks")
+        if not isinstance(blocks, list) or not blocks or not all(isinstance(b, dict) for b in blocks):
+            return src
+        sec = lambda b: ("problems" if out.get(report._ids(b)[0]) in ("open", "deferred") else "appendix") \
+            if report._ids(b) and isinstance(report._ids(b)[0], str) else {"P": "problems", "S": "suggestions"}.get(
+                str(b.get("item", "-"))[0], "description")
+        blocks = [b if "section" in b else {**b, "section": sec(b)} for b in blocks]
+        have = {b.get("section") for b in blocks}
+        blocks += [{"id": "Y98", "kind": "explain", "section": "tests", "text": {"en": "2 passed", "uk": "2 пройшли"}}] * ("tests" not in have) + \
+            [{"id": "Y99", "kind": "explain", "section": "appendix", "text": {"en": "process", "uk": "процес"}}] * (
+                "appendix" not in have)
+        arr = src.get("arrange", {})
+        if isinstance(arr, dict) and "columns" not in arr and all(  # else a refusal names the block or field as given
+                isinstance(b.get("id"), str) and b.get("section") in report.SECTIONS for b in blocks):
+            near = arr.get("near") if isinstance(arr.get("near"), dict) else {}
+            src = {**src, "arrange": {**arr, "columns": [[b["id"] for b in sorted(
+                blocks, key=lambda b: report.SECTIONS.index(b["section"])) if b["id"] not in near]]}}
+        return {**src, "blocks": blocks}
+
+    @classmethod
+    def _docs(cls, cfg, rec, src, findings=(), pair=None):
+        return report.build_docs(cls._v3(src, findings), list(findings), cfg, rec, report.path_forms(cfg),
+                                 report.private_names(cfg), pair)
+
+    @staticmethod
+    def _b(doc, bid):
+        return next(b for b in doc["blocks"] if b["id"] == bid)
+
+    @staticmethod
+    def _facts(*ids, path="calc.py"):
+        """pair_facts with problems (P…) in path and suggestions (S…), each proposed and answered by a named job."""
+        p = lambda i: {"id": i, "path": path, "lines": [2, 2], "severity": "minor", "what": f"what {i}",
+                       "why": f"why {i}", "proposed_by": "reviewer.main · codex/gpt-6.2-sol", "verdict": "agree",
+                       "reason": "plausible", "verdict_by": "reviewer.second · agy/gemini-4-neon"}
+        s = lambda i: {"id": i, "area": "tests", "what": f"what {i}", "why": f"why {i}", "effort": "small",
+                       "proposed_by": "architect.main · codex/gpt-6.3-astra", "verdict": "dispute",
+                       "reason": "not needed", "verdict_by": "reviewer.third · opencode/mai-code-2"}
+        return {"review": {"available": True, "problems": [p(i) for i in ids if i[0] == "P"], "notes": []},
+                "suggestions": {"available": True, "items": [s(i) for i in ids if i[0] == "S"]}}
 
     def _finding(self, ref="F1", **over):
         return {"job": self.RV, "ref": ref, "role": "reviewer", "model": "codex/gpt-6.2-sol", "severity": "major",
@@ -4097,24 +4170,38 @@ class Reports(unittest.TestCase):
         cfg, rec, _ = self._inputs("in1")
         (Path(cfg["repo"]) / "calc.py").write_text("uncommitted\n")  # the working tree is never read
         docs = self._docs(cfg, rec, self._src(
-            {"id": "T1", "kind": "text", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
+            {"id": "T1", "kind": "text", "section": "tests", "title": {"en": "Tests", "uk": "Тести"}, "content": "2 passed"},
+            {"id": "E2", "kind": "explain", "text": {"en": "beside", "uk": "поруч"}},
+            {"id": "A1", "kind": "explain", "section": "appendix", "text": {"en": "process", "uk": "процес"}},
             tours=[{"id": "walk", "steps": [{"caption": {"en": "Here.", "uk": "Тут."}, "focus": ["C1:2", ["C1", 1, 2]]}]}],
-            layout={"C1": {"x": 10, "y": -2.5}}, arrange={"columns": [["E1", "C1"]], "near": {"T1": "C1:2"}}))
+            arrange={"columns": [["E1", "C1"], ["T1", "A1"]], "near": {"E2": "C1:2"}}))
         en, uk = docs["en"], docs["uk"]
         self.assertEqual((en["format"], en["id"], en["title"], uk["title"]),
                          ("canvas-review/1", f"report-{rec['head'][:12]}", "Sum fix", "Виправлення суми"))
         self.assertEqual(en["authors"], {"reporter": {"name": "reporter"}})
-        self.assertEqual(en["blocks"][0], {"id": "E1", "kind": "explain", "refs": ["C1"], "html":
+        self.assertEqual(self._b(en, "E1"), {"id": "E1", "kind": "explain", "refs": ["C1"], "html":
                          "<p><code>add</code> &lt;b&gt;fixed&lt;/b&gt; [[C1:2|here]]</p><p>next</p>"})
-        self.assertEqual(uk["blocks"][0]["html"], "<p><code>add</code> виправлено</p>")
-        self.assertEqual(en["blocks"][1], {
+        self.assertEqual(self._b(uk, "E1")["html"], "<p><code>add</code> виправлено</p>")
+        self.assertEqual(self._b(en, "C1"), {
             "id": "C1", "kind": "code", "note": "n", "path": "calc.py", "stamp": rec["head"][:12], "lang": "py",
             "segments": [{"start": 1, "lines": [{"n": 1, "text": "def add(a, b):", "added": False},
                                                 {"n": 2, "text": "    return a + b", "added": True}]}]})
-        self.assertEqual((en["blocks"][2]["content"], en["blocks"][2]["title"], uk["blocks"][2]["title"]),
+        self.assertEqual((self._b(en, "T1")["content"], self._b(en, "T1")["title"], self._b(uk, "T1")["title"]),
                          ("2 passed", "Tests", "Тести"))
-        self.assertEqual(uk["tours"], [{"id": "walk", "steps": [{"caption": "Тут.", "focus": ["C1:2", ["C1", 1, 2]]}]}])
-        self.assertEqual((en["layout"], en["arrange"]["near"]), ({"C1": {"x": 10, "y": -2.5}}, {"T1": "C1:2"}))
+        # the changed line 2: its old form in the inline diff after the code block, numbered at base only
+        span = f"{rec['base'][:12]}..{rec['head'][:12]}"
+        self.assertEqual(self._b(en, "Z101"), {"id": "Z101", "kind": "explain", "width": "wide", "title": "Diff of calc.py",
+                                               "meta": span, "html": "<pre>1 1   def add(a, b):\n2   -     return a - b\n"
+                                                                     "  2 +     return a + b</pre>"})
+        self.assertEqual(self._b(uk, "Z101")["title"], "Зміни в calc.py")
+        self.assertEqual(uk["tours"], [{"id": "walk", "steps": [{"caption": "Тут.", "focus": ["C1:2", ["C1", 1, 2],
+                                                                                              "Z101"]}]}])
+        # the reading order: the server's headings at each section start, near blocks after their target
+        self.assertEqual([b["id"] for b in en["blocks"]],
+                         ["Z1", "E1", "C1", "E2", "Z101", "Z2", "Z3", "Z4", "T1", "Z5", "A1"])
+        self.assertEqual(en["arrange"], {"columns": [["Z1", "E1", "C1", "Z101"], ["Z2", "Z3", "Z4", "T1", "Z5", "A1"]],
+                                         "near": {"E2": "C1:2"}})
+        self.assertNotIn("layout", en)
 
     def test_inputs_refuse_what_the_renderer_would_read_or_print_raw(self):
         cfg, rec, _ = self._inputs("in2")
@@ -4139,8 +4226,7 @@ class Reports(unittest.TestCase):
                  ({"layout": {f"E{i}": {"x": 0, "y": 0} for i in range(121)}}, "layout"),
                  ({"arrange": {"columns": [["E1"]] * 121}}, "arrange: rows and columns"),
                  ({"arrange": {"rows": [["E1"] * 121]}}, "arrange: rows and columns"),
-                 ({"arrange": {"rows": [["E1"]], "near": {"C1": "E1:2"}}},
-                  "arrange.near.C1: E1 is not in arrange.columns"),  # the server says so before any renderer run
+                 ({"arrange": {"rows": [["E1"]]}}, "arrange.rows: not in report format 3"),
                  ({"arrange": {"columns": [["E1"]], "near": {"C1": "E9"}}}, "arrange.near.C1: E9 is not in"),
                  ({"tours": [{"id": "t", "steps": [{"caption": {"en": "a"}, "focus": ["E1"]}]}]},
                   "tours[0].steps[0].caption"),
@@ -4154,11 +4240,137 @@ class Reports(unittest.TestCase):
                 with self.assertRaises(report.Refused) as cm:
                     self._docs(cfg, rec, src)
                 self.assertIn(field, str(cm.exception))
-        ids = [f"E{i}" for i in range(120)]  # at the limits: 120 blocks, positions, columns and ids per column
+        ids = [f"E{i}" for i in range(120)]  # at the limits: 120 blocks, columns and ids per column
         ns = [{"path": "calc.py", "why": "x"}]  # the changed file, listed rather than shown
-        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [e1(id=i, **({"not_shown": ns} if i == "E7" else {}))
-                                                              for i in ids], "layout": {
-            i: {"x": 0, "y": 0} for i in ids}, "arrange": {"columns": [ids] + [[i] for i in ids[1:]]}})["en"]["blocks"]), 120)
+        sec = {"E118": "tests", "E119": "appendix"}
+        full = [e1(id=i, section=sec.get(i, "description"), **({"not_shown": ns} if i == "E7" else {})) for i in ids]
+        for cols in ([ids], [[i] for i in ids]):  # the server's 5 headings come on top
+            self.assertEqual(len(self._docs(cfg, rec, {"blocks": full, "arrange": {"columns": cols}})["en"]["blocks"]),
+                             125)
+
+    def test_sections_keep_their_order_and_cards_under_the_server_headings(self):
+        cfg, rec, _ = self._inputs("sc1")
+        build = lambda src, fs=(), pair=None: report.build_docs(src, list(fs), cfg, rec, report.path_forms(cfg),
+                                                                report.private_names(cfg), pair)
+        ex = lambda i, sec, **kw: {"id": i, "kind": "explain", "section": sec, "text": {"en": "a", "uk": "б"}, **kw}
+        cd = lambda i, sec, **kw: {"id": i, "kind": "comment", "section": sec, "text": {"en": "c", "uk": "ц"}, **kw}
+        c1 = {"id": "C1", "kind": "code", "section": "description", "path": "calc.py", "lines": [[1, 2]]}
+        k1, k2 = cd("K1", "problems", item="P1", refs=["C1:2"]), cd("K2", "suggestions", item="S1")
+        t1, a1 = ex("T1", "tests"), ex("A1", "appendix")
+        src = lambda *mid, **kw: {"blocks": [ex("E1", "description", refs=["C1"]), c1, *mid], **kw}
+        fx, f1 = self._facts("P1", "S1"), self._finding()  # f1: open
+        ids = lambda doc: [b["id"] for b in doc["blocks"]]
+        self.assertEqual(ids(build(src(k1, k2, t1, a1), (), fx)["en"]),  # Z101: C1's inline diff
+                         ["Z1", "E1", "C1", "Z101", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
+        one = build(src(k1, k2, t1, a1), (), fx)["en"]  # without columns: the blocks list, in its order, is one column
+        self.assertEqual(one["arrange"], {"columns": [ids(one)]})
+        beside = build(src(k1, k2, t1, a1, ex("K3", "problems"), arrange={"near": {"K3": "K1"}}), (), fx)["en"]
+        self.assertEqual((ids(beside), beside["arrange"]["near"]), (  # a near key may stand anywhere in the list
+            ["Z1", "E1", "C1", "Z101", "Z2", "K1", "K3", "Z3", "K2", "Z4", "T1", "Z5", "A1"], {"K3": "K1"}))
+        cols = lambda *c: {"arrange": {"columns": [list(x) for x in c]}}
+        fixed = {**f1, "outcome": "fixed"}
+        cases = [(src({**k1, "section": None}, k2, t1, a1), (), fx, "blocks[2].section: description, problems"),
+                 (src(k1, k2, ex("T1", "risks"), a1), (), fx, "blocks[4].section"),
+                 (src(k1, k2, t1, ex("Z9", "appendix")), (), fx, "blocks[5].id: a capital letter (not P or Z"),
+                 (src({**k1, "item": "P9"}, k2, t1, a1), (), fx, "blocks[2].item: a problem or suggestion"),
+                 (src({**k1, "finding": f"{self.RV}#F1"}, k2, t1, a1), [f1], fx, "blocks[2].item"),
+                 (src(k1, k2, t1, a1), (), None, "blocks[2].item"),  # no review: there is no P1
+                 (src(k2, t1, a1), (), fx, "every finding, problem and suggestion needs exactly one card; missing: P1"),
+                 (src(k1, {**k1, "id": "K3"}, k2, t1, a1), (), fx, "has more than one card"),
+                 (src({**k1, "section": "suggestions"}, k2, t1, a1), (), fx, "blocks[2].section: problems for this card"),
+                 (src(k1, {**k2, "section": "problems"}, t1, a1), (), fx, "blocks[3].section: suggestions for this"),
+                 (src(k1, k2, t1, a1, cd("K3", "appendix", finding=f"{self.RV}#F1")), [f1], fx,
+                  "blocks[6].section: problems for this card"),
+                 (src(k1, cd("K3", "problems", finding=f"{self.RV}#F1"), k2, t1, a1), [fixed], fx,
+                  "blocks[3].section: appendix for this card"),
+                 (src(k1, cd("K3", "problems"), k2, t1, a1), (), fx, "blocks[3].item: a card in problems or suggestions"),
+                 (src(k1, k2, cd("K3", "suggestions"), t1, a1), (), fx, "blocks[4].item"),
+                 (src(k1, k2, a1), (), fx, "blocks: section tests needs at least one block"),
+                 (src(k1, k2, t1), (), fx, "blocks: section appendix needs at least one block"),
+                 (src({**k1, "refs": ["E1"]}, k2, t1, a1), (), fx, "blocks[2].refs: problem P1 is in a file a code"),
+                 (src(k1, k2, t1, a1, **cols(["E1", "C1", "T1"], ["K1", "K2", "A1"])), (), fx,
+                  "arrange.columns[1][0]: the columns, read left to right, follow the section order"),
+                 (src(k1, k2, t1, a1, **cols(["E1", "C1", "E1", "K1", "K2", "T1", "A1"])), (), fx,
+                  "arrange.columns[0][2]: a block of the report, listed once"),
+                 (src(k1, k2, t1, a1, arrange={"columns": [["E1", "C1", "K1", "K2", "T1", "A1"]], "near": {"C1": "E1"}}),
+                  (), fx, "arrange.columns[0][1]: a block of the report, listed once, not a near key"),
+                 (src(k1, k2, t1, a1, **cols(["E1", "C1", "K1", "K2", "T1"])), (), fx,
+                  "arrange.columns: every block is in a column or near one; missing: A1"),
+                 (src(k1, k2, t1, a1, arrange={"columns": [["E1", "C1", "K1", "K2", "A1"]], "near": {"T1": "C1:2"}}),
+                  (), fx, "arrange.near.T1: a block beside a block of its own section"),
+                 (src(k1, k2, t1, a1, layout={"C1": {"x": 0, "y": 0}}), (), fx, "layout: not in report format 3"),
+                 (src(k1, k2, t1, a1, arrange={"rows": [["E1"]]}), (), fx, "arrange.rows: not in report format 3"),
+                 ({"blocks": [t1, k2, a1, ex("E1", "description", refs=["C1"]), c1, k1]}, (), fx,
+                  "blocks[1].section: without arrange.columns the blocks, in their order, follow the section order"),
+                 (src(k1, k2, a1, t1), (), fx, "blocks[5].section: without arrange.columns the blocks")]
+        for s, fs, pair_, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    build(s, fs, pair_)
+                self.assertIn(field, str(cm.exception))
+        near = build(src(k1, ex("K3", "problems"), k2, t1, a1, arrange={
+            "columns": [["E1", "C1"], ["K1", "K2", "T1", "A1"]], "near": {"K3": "K1"}}), (), fx)["en"]
+        self.assertEqual(ids(near), ["Z1", "E1", "C1", "Z101", "Z2", "K1", "K3", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
+        self.assertEqual(near["arrange"], {"columns": [["Z1", "E1", "C1", "Z101"], ["Z2", "K1", "Z3", "K2", "Z4", "T1",
+                                                                                   "Z5", "A1"]], "near": {"K3": "K1"}})
+
+    def test_item_cards_and_headings_come_from_the_stage_jobs(self):
+        """Problem and suggestion cards: the stage's text literal, the names from the stage jobs' runs; the headings
+        say what each section holds and why a stage's section is not available."""
+        cfg, rec, _ = self._inputs("sc2")
+        fx = self._facts("P1", "S1", "S2")
+        fx["review"]["problems"][0]["what"] = "<img src=x>[[C1|x]]"
+        fx["suggestions"]["items"][0].update(corrected_by="architect.helper · agy/gemini-4-neon", correction="smaller")
+        fx["suggestions"]["items"][1].update(verdict=None, reason=None, verdict_by=None)
+        cd = lambda i, sec, item, refs=(): {"id": i, "kind": "comment", "section": sec, "item": item, "refs": list(refs),
+                                            "text": {"en": "plain [[C1:2|here]]", "uk": "просто"}}
+        src = self._src(cd("K1", "problems", "P1", ["C1:2"]), cd("K2", "suggestions", "S1"),
+                        cd("K3", "suggestions", "S2"))
+        docs = self._docs(cfg, rec, src, (), fx)
+        en, uk = docs["en"], docs["uk"]
+        k1 = self._b(en, "K1")
+        self.assertEqual(k1, {"id": "K1", "kind": "comment", "refs": ["C1:2"], "author": "a1", "badge": "minor · agreed",
+                              "label": "P1 · minor", "html":
+                              "<p><b>P1</b> <code>calc.py:2-2</code> &lt;img src=x&gt;&#91;&#91;C1|x&#93;&#93;</p>"
+                              "<p>why P1</p><p>plain [[C1:2|here]]</p><p><i>proposed by reviewer.main · "
+                              "codex/gpt-6.2-sol · agreed by reviewer.second · agy/gemini-4-neon: plausible</i></p>"})
+        self.assertEqual(en["authors"], {"reporter": {"name": "reporter"}, "a1": {"name": "reviewer.main · codex/gpt-6.2-sol"},
+                                         "a2": {"name": "architect.main · codex/gpt-6.3-astra"}})
+        self.assertIn("<p><i>запропонував reviewer.main · codex/gpt-6.2-sol · погодився reviewer.second · "
+                      "agy/gemini-4-neon: plausible</i></p>", self._b(uk, "K1")["html"])
+        k2, k3 = self._b(en, "K2"), self._b(en, "K3")
+        self.assertEqual((k2["author"], k2["badge"], k2["label"], k3["badge"]),
+                         ("a2", "small · disputed", "S1 · small", "small · not reviewed"))
+        self.assertTrue(k2["html"].startswith("<p><b>S1</b> <code>tests</code> what S1</p><p>why S1</p>"))
+        self.assertTrue(k2["html"].endswith(
+            "<p><i>proposed by architect.main · codex/gpt-6.3-astra · corrected by architect.helper · agy/gemini-4-neon: "
+            "smaller · disputed by reviewer.third · opencode/mai-code-2: not needed</i></p>"))
+        self.assertTrue(k3["html"].endswith("<p><i>proposed by architect.main · codex/gpt-6.3-astra · not reviewed</i></p>"))
+        z = {f"Z{k}" for k in range(1, 6)}  # the headings (Z101 is calc.py's inline diff)
+        heads = lambda doc: {b["id"]: (b["title"], b["html"]) for b in doc["blocks"] if b["id"] in z}
+        self.assertEqual(heads(en), {
+            "Z1": ("PR description", "<p>What the PR changes and why, how it works, and the review tour.</p>"),
+            "Z2": ("Potential problems", "<p>The PR review pair found 1 potential problem(s); each card names who "
+                                         "proposed and who answered it.</p>"),
+            "Z3": ("Suggestions", "<p>2 suggestion(s) of the architect pair, each answered by a reviewer.</p>"),
+            "Z4": ("Tests", "<p>What covers which part, and what was run.</p>"),
+            "Z5": ("Appendix", "<p>Settled findings and the process.</p>")})
+        self.assertEqual([t for t, _ in heads(uk).values()], ["Опис PR", "Можливі проблеми", "Пропозиції", "Тести",
+                                                              "Додаток"])
+        self.assertTrue(all(set(b) == {"id", "kind", "title", "width", "html"} and b["kind"] == "explain"
+                            for b in en["blocks"] if b["id"] in z))
+        failed = {"review": {"available": False, "why": "reviewer.main failed <b>"},
+                  "suggestions": {"available": False, "why": "the review is not available"}}
+        not_verified = {"id": "E2", "kind": "explain", "section": "problems", "text": {"en": "a", "uk": "б"}}
+        off = heads(self._docs(cfg, rec, self._src(not_verified), (), failed)["en"])  # an explain block is no problem
+        self.assertEqual((off["Z2"][1], off["Z3"][1]), (
+            "<p>The PR review is not available (reviewer.main failed &lt;b&gt;). No open problems.</p>",
+            "<p>Suggestions are not available (the review is not available).</p>"))
+        none = {"review": {"available": True, "problems": [], "notes": []}, "suggestions": {"available": True, "items": []}}
+        off = heads(self._docs(cfg, rec, self._src(), (), none)["uk"])
+        self.assertEqual((off["Z2"][1], off["Z3"][1]), (
+            "<p>Пара рецензентів знайшла можливих проблем: 0; на кожній картці — хто запропонував і хто відповів. "
+            "Відкритих проблем немає.</p>", "<p>Пропозицій немає.</p>"))
 
     def test_code_excerpts_come_only_from_regular_text_files_at_the_recorded_head(self):
         cfg, rec, g = self._inputs("in3")
@@ -4195,7 +4407,7 @@ class Reports(unittest.TestCase):
         with self.assertRaises(report.Refused) as cm:
             self._docs(cfg, rec, {"blocks": [code("big.py", [[i, i]], i) for i in range(1, 62)] + [rest]})
         self.assertIn("blocks[60]: past the budget", str(cm.exception))
-        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [code("big.py", runs), rest]})["en"]["blocks"][0][
+        self.assertEqual(len(self._b(self._docs(cfg, rec, {"blocks": [code("big.py", runs), rest]})["en"], "C1")[
             "segments"]), 8)
         self.assertIsNone(report.check_revs(repo, rec["base"], rec["head"]))
         g("checkout", "-q", "--orphan", "other"); g("commit", "-qm", "unrelated")
@@ -4209,6 +4421,112 @@ class Reports(unittest.TestCase):
         self.assertIn("cannot be read safely", report.check_revs(repo / "sub", rec["base"], rec["head"]))
         g("config", "remote.origin.promisor", "true")
         self.assertIn("cannot be read safely", report.check_revs(repo, rec["base"], rec["head"]))
+
+    def test_removed_lines_show_in_an_inline_diff_and_a_deleted_file_at_base(self):
+        """A code block keeps its head lines; the lines base..head removed inside or at the edge of its ranges come in
+        a server block right after it (Z101…): base and head numbers, -/+, the text escaped. A deleted file is a block
+        numbered at base, every line removed; both count toward the budgets and the coverage."""
+        cfg, rec, g = self._inputs("rm1")
+        repo = Path(cfg["repo"])
+        w = lambda name, *ls: (repo / name).write_text("".join(f"{x}\n" for x in ls))
+        w("m.py", "l1", f'l2 "{repo}/data"', "l3", "l4", "l5 </pre><img src=x>[[C1|x]]", "l6", "l7", "l8", "l9", "l10")
+        w("gone.py", "old1", "old2")
+        w("big.py", *(f"b{i}" for i in range(1, 301)))
+        (repo / "bin.dat").write_bytes(b"\x00\x01")
+        (repo / "flip.py").write_bytes(b"\x00binary\n")  # binary at base, text at head: git shows no hunks
+        (repo / "sub").mkdir()
+        (repo / "sub" / "flop.py").write_bytes(b"\x00binary\n")  # the same, listed as a folder
+        w("same.py", "s1")  # unchanged
+        g("add", "."); g("commit", "-qm", "base")
+        rec["base"] = g("rev-parse", "HEAD")
+        # head: two lines removed at the start, line 5 changed, a line added after l7, the last line removed
+        w("m.py", "l3", "l4", "L5", "l6", "l7", "new", "l8", "l9")
+        w("new.py", "n1", "n2")
+        w("flip.py", "x = 1")
+        w("sub/flop.py", "y = 2")
+        w("big.py", *(f"b{i}" for i in range(1, 301) if not 101 <= i <= 150))
+        g("rm", "-q", "gone.py", "bin.dat"); g("add", "."); g("commit", "-qm", "head")
+        rec["head"] = g("rev-parse", "HEAD")
+        code = lambda i, path, *rs: {"id": f"C{i}", "kind": "code", "path": path, "lines": [list(r) for r in rs]}
+        rest = {"id": "E9", "kind": "explain", "text": {"en": "a", "uk": "б"},
+                "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat", "flip.py", "sub/")]}
+        blocks = [code(1, "m.py", (1, 8)), code(2, "m.py", (1, 2), (3, 4)), code(3, "m.py", (6, 7)),
+                  code(4, "gone.py", (1, 2)), code(5, "new.py", (1, 2)), code(6, "m.py", (8, 8)), rest]
+        src = {"blocks": blocks, "arrange": {"columns": [["C1", "C2", "C3", "C4", "C5", "E9", "Y98", "Y99"]],
+                                             "near": {"C6": "C3:6"}},
+               "tours": [{"id": "t", "steps": [{"caption": {"en": "a", "uk": "б"}, "focus": [["C2", 1, 2], "C2:3", "C3"]},
+                                               {"caption": {"en": "c", "uk": "в"}, "focus": ["C6"]}]}]}
+        docs = self._docs(cfg, rec, src)  # Y98, Y99: the tests and appendix blocks of _v3
+        en, uk = docs["en"], docs["uk"]
+        self.assertEqual([b["id"] for b in en["blocks"]], ["Z1", "C1", "Z101", "C2", "Z102", "C3", "C6", "Z103", "C4",
+                                                           "C5", "E9", "Z2", "Z3", "Z4", "Y98", "Z5", "Y99"])
+        self.assertEqual(en["arrange"], {"columns": [["Z1", "C1", "Z101", "C2", "Z102", "C3", "C4", "C5", "E9", "Z2",
+                                                      "Z3", "Z4", "Y98", "Z5", "Y99"]],
+                                         "near": {"C6": "C3:6", "Z103": "C3:6"}})
+        self.assertEqual([s["focus"] for s in uk["tours"][0]["steps"]],
+                         [[["C2", 1, 2], "C2:3", "C3", "Z102"], ["C6", "Z103"]])  # C3 removes nothing: no diff
+        c1 = self._b(en, "C1")  # the native block: head lines only, the added ones marked
+        self.assertEqual((c1["stamp"], [(x["n"], x["text"], x["added"]) for x in c1["segments"][0]["lines"]]), (
+            rec["head"][:12], [(1, "l3", False), (2, "l4", False), (3, "L5", True), (4, "l6", False), (5, "l7", False),
+                               (6, "new", True), (7, "l8", False), (8, "l9", False)]))
+        z1 = self._b(en, "Z101")
+        self.assertEqual({k: v for k, v in z1.items() if k != "html"}, {
+            "id": "Z101", "kind": "explain", "width": "wide", "title": "Diff of m.py",
+            "meta": f"{rec['base'][:12]}..{rec['head'][:12]}"})
+        self.assertEqual(self._b(uk, "Z101")["title"], "Зміни в m.py")
+        self.assertEqual(z1["html"], "<pre>" + "\n".join([  # start of file, a changed line, an addition, end of file
+            " 1    - l1", " 2    - l2 &quot;&lt;repo&gt;/data&quot;", " 3  1   l3", " 4  2   l4",
+            " 5    - l5 &lt;/pre&gt;&lt;img src=x&gt;&#91;&#91;C1|x&#93;&#93;", "    3 + L5", " 6  4   l6", " 7  5   l7",
+            "    6 + new", " 8  7   l8", " 9  8   l9", "10    - l10"]) + "</pre>")
+        self.assertNotIn(str(repo), json.dumps(docs))
+        self.assertEqual(self._b(en, "Z102")["html"], "<pre>" + "\n".join([  # the shared edge, shown once
+            " 1    - l1", " 2    - l2 &quot;&lt;repo&gt;/data&quot;", " 3  1   l3", " 4  2   l4", "⋯",
+            " 5    - l5 &lt;/pre&gt;&lt;img src=x&gt;&#91;&#91;C1|x&#93;&#93;", "    3 + L5", " 6  4   l6"]) + "</pre>")
+        self.assertEqual(self._b(en, "Z103")["html"], "<pre> 9  8   l9\n10    - l10</pre>")  # C6, beside C3
+        c4, c5 = self._b(en, "C4"), self._b(en, "C5")  # the deleted file at base; a new file: no diff
+        self.assertEqual((c4["stamp"], c4["segments"]), (rec["base"][:12], [{"start": 1, "lines": [
+            {"n": 1, "text": "- old1", "added": False}, {"n": 2, "text": "- old2", "added": False}]}]))
+        self.assertEqual([x["added"] for x in c5["segments"][0]["lines"]], [True, True])
+        cases = [(code(1, "bin.dat", (1, 1)), "blocks[0].path: is not a regular UTF-8 file"),
+                 (code(1, "gone.py", (1, 3)), f"blocks[0].lines: past the end of the file (2 lines at {rec['base'][:12]})"),
+                 (code(1, "big.py", (1, 151)), "blocks[0].lines: at most 200 lines across the block's ranges, removed"),
+                 (code(1, "big.py", (90, 100), (101, 240)), "blocks[0].lines: at most 200"),  # 151 + 50 removed
+                 (code(1, "flip.py", (1, 1)), f"blocks[0].path: its changes since {rec['base'][:12]} cannot be read")]
+        listed = {**rest, "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat", "flip.py", "gone.py",
+                                                                         "m.py", "new.py", "sub/")]}
+        for block, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, {"blocks": [block, listed]})
+                self.assertIn(field, str(cm.exception))
+        real = report._git  # a failed or capped git diff: the changes are unknown, never shown as none
+        with patch.object(report, "_git", lambda repo, args, cap=1 << 20: None if args[0] == "diff" else real(
+                repo, args, cap)), self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [code(1, "m.py", (1, 8)), listed]})
+        self.assertIn("blocks[0].path: its changes since", str(cm.exception))
+        same = self._docs(cfg, rec, {"blocks": [code(1, "same.py", (1, 1)), listed]})["en"]  # unchanged: valid, no diff
+        self.assertEqual(([x["added"] for x in self._b(same, "C1")["segments"][0]["lines"]],
+                          [b["id"] for b in same["blocks"] if b["id"].startswith("Z1")]), ([False], ["Z1"]))
+        # a finding in a listed file whose changes cannot be read refers to any code or text block; a readable diff
+        # still needs a block of that file
+        card = lambda refs: {"id": "K1", "kind": "comment", "finding": f"{self.RV}#F1", "refs": refs,
+                             "text": {"en": "a", "uk": "б"}}
+        cite = lambda loc, refs: self._docs(cfg, rec, {"blocks": [code(1, "same.py", (1, 1)), card(refs), listed]},
+                                            [self._finding(text=f"sign `{loc}`")])
+        for loc in ("flip.py:1", "sub/flop.py:1"):
+            self.assertEqual(self._b(cite(loc, ["C1"])["en"], "K1")["refs"], ["C1"])
+        for loc, refs in (("flip.py:1", []), ("flip.py:1", ["Y98"]), ("m.py:3", ["C1"])):  # Y98: an explain block
+            with self.subTest(loc=loc, refs=refs), self.assertRaises(report.Refused) as cm:
+                cite(loc, refs)
+            self.assertIn(f"blocks[1].refs: finding {self.RV}#F1 names a location", str(cm.exception))
+        # big.py removed 50 lines before head line 101: 150 head and 50 removed lines a block, 4000 in 20 blocks;
+        # the six blocks above have 27 lines: 19 more fit (5 headings, 28 blocks, 22 diffs), 20 do not
+        more = [code(i, "big.py", (51, 200)) for i in range(7, 27)]
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [*blocks[:6], *more[:19], rest]})["en"]["blocks"]), 55)
+        with self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [*blocks[:6], *more, rest]})
+        self.assertIn("blocks[25]: past the budget of 60 code blocks and 4000 code lines (removed lines included)",
+                      str(cm.exception))
 
     def test_every_string_is_scrubbed_and_private_names_are_refused(self):
         cfg, rec, g = self._inputs("in4")
@@ -4225,10 +4543,10 @@ class Reports(unittest.TestCase):
         text = json.dumps(docs, ensure_ascii=False)
         for p in {str(repo), os.path.realpath(repo), str(config.HOME), home}:
             self.assertNotIn(p, text)
-        en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
-        self.assertEqual((en[2]["segments"][0]["lines"][0]["text"], en[2]["note"]), ('ROOT = "<repo>/data"', "<hub>/logs"))
-        self.assertIn("fixed in abc1234 fix &lt;repo&gt;/calc.py", en[3]["html"])  # escaped inside html
-        self.assertIn("<p>див. ~/x</p>", uk[3]["html"])
+        c2, k1, uk1 = self._b(docs["en"], "C2"), self._b(docs["en"], "K1"), self._b(docs["uk"], "K1")
+        self.assertEqual((c2["segments"][0]["lines"][0]["text"], c2["note"]), ('ROOT = "<repo>/data"', "<hub>/logs"))
+        self.assertIn("fixed in abc1234 fix &lt;repo&gt;/calc.py", k1["html"])  # escaped inside html
+        self.assertIn("<p>див. ~/x</p>", uk1["html"])
         self._project("secretproj", self.d)
         try:
             config.LOCAL_FILE.write_text(json.dumps({"work": {"github_orgs": ["acme-corp"],
@@ -4246,7 +4564,7 @@ class Reports(unittest.TestCase):
                 self._docs(cfg, rec, {**src, "SecretProj": "hidden"}, [f])
             self.assertNotIn("SecretProj", str(cm.exception))
             src["blocks"][0]["text"]["en"] = "secretprojects and acme-corporate are other words"
-            self.assertIn("secretprojects", self._docs(cfg, rec, src, [f])["en"]["blocks"][0]["html"])
+            self.assertIn("secretprojects", self._b(self._docs(cfg, rec, src, [f])["en"], "E1")["html"])
             src["blocks"][0]["text"]["en"] = "about acme-corp today"
             config.LOCAL_FILE.write_text("{broken")  # the policy cannot be read now: nothing passes, retry once fixed
             with self.assertRaisesRegex(report.Refused, "local.json: cannot be read"):
@@ -4395,7 +4713,7 @@ class Reports(unittest.TestCase):
         c3 = card(3, "F3", ["C1"])
         docs = self._docs(cfg, rec, self._src(card(1, "F1", ["C1:2"]), card(2, "F2", label='"quoted"'), c3),
                           [f1, f2, f3])
-        k1, k2 = docs["en"]["blocks"][2:4]
+        k1, k2 = self._b(docs["en"], "K1"), self._b(docs["en"], "K2")
         self.assertEqual(k1, {"id": "K1", "kind": "comment", "refs": ["C1:2"], "author": "a1", "badge": "major · fixed",
                               "label": "F1 · major", "html":
                               "<p><b>F1</b> `calc.py:2` subtracts &lt;script&gt;alert(1)&lt;/script&gt;</p>"
@@ -4406,20 +4724,20 @@ class Reports(unittest.TestCase):
         self.assertEqual((k2["badge"], k2["label"], k2["author"]), ("minor · duplicate", '"quoted"', "a1"))
         self.assertIn(f"<i>ledger: duplicate · duplicate of {other} · commits of the fixing job: def5678</i>", k2["html"])
         self.assertIn(f"<i>реєстр: duplicate · дублікат {other} · коміти виправлення: def5678</i>",
-                      docs["uk"]["blocks"][3]["html"])
+                      self._b(docs["uk"], "K2")["html"])
         with self.assertRaisesRegex(report.Refused, r"en\.blocks\[3\]\.html: must be valid Unicode"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")), [f1, {**f2, "same_as": "\ud800"}])
         f2["outcome"] = "accepted"
-        self.assertIn(f"also raised as {other}", self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")),
-                                                            [f1, f2])["en"]["blocks"][3]["html"])
-        k3 = self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["C1"])),
-                        [f1, f2, f3])["en"]["blocks"][4]  # gone.py is not at head: any shown code or text block
+        self.assertIn(f"also raised as {other}", self._b(self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2")),
+                                                            [f1, f2])["en"], "K2")["html"])
+        k3 = self._b(self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), card(3, "F3", ["C1"])),
+                        [f1, f2, f3])["en"], "K3")  # gone.py is not at head: any shown code or text block
         self.assertEqual(k3["badge"], "nit · open")
         t1 = {"id": "T1", "kind": "text", "content": "2 passed"}
         f3["text"] = "`gone.py:1` unused, `calc.py:9` too"  # every location counts; by path (calc.py has no line 9)
         self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1", "C1:2"])),
                    [f1, f2, f3])
-        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 2 in its text"):
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 2 of its locations"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
                        [f1, f2, f3])  # gone.py falls back to a shown text block; calc.py needs its code block
         f3["text"] = "`gone.py:1` unused"
@@ -4446,7 +4764,7 @@ class Reports(unittest.TestCase):
         self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"]),
                                        listed("binary.dat")),
                    [f1, f2, f3])  # a displayed code or text block, else the card could never pass
-        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 in its text"):
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 of its locations"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["E1"])),
                        [f1, f2, f3])
         (Path(cfg["repo"]) / "__init__.py").write_text("")
@@ -4478,11 +4796,11 @@ class Reports(unittest.TestCase):
         src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)), extra)
         docs = self._docs(cfg, rec, src(cards), fs)
         en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
-        self.assertEqual(len(en), 75)  # more than the old 60
-        self.assertEqual((en[-1]["html"], uk[-1]["html"]), ("<p>Not shown</p><ul><li><code>extra.py</code> a constant"
-                                                            "</li></ul>", "<p>Не показано</p><ul><li><code>extra.py"
-                                                            "</code> стала</li></ul>"))
-        k0, kf = en[2], en[2 + cards.index(fixed)]
+        self.assertEqual(len(en), 82)  # 75 of the source (more than the old 60), its tests block, 5 headings, a diff
+        self.assertEqual((self._b(docs["en"], "E2")["html"], self._b(docs["uk"], "E2")["html"]), (
+            "<p>Not shown</p><ul><li><code>extra.py</code> a constant</li></ul>",
+            "<p>Не показано</p><ul><li><code>extra.py</code> стала</li></ul>"))
+        k0, kf = self._b(docs["en"], "K0"), self._b(docs["en"], f"K{cards.index(fixed)}")
         self.assertEqual((k0["author"], k0["badge"], k0["label"]), ("a1", "major · fixed", "F1 · major +6"))
         self.assertEqual(docs["en"]["authors"]["a1"], {"name": "reviewer · codex/m"})
         self.assertEqual(k0["html"].split("</p>")[:3], [
@@ -4493,16 +4811,16 @@ class Reports(unittest.TestCase):
             f"<i>ledger: duplicate · duplicate of 20261224-000000-reviewer-ffff#F1 · attached to {r1(1)}</i>"])
         self.assertTrue(k0["html"].endswith(f"<i>ledger: duplicate · duplicate of {r1(1)}</i></p><p>why</p>"))
         self.assertIn(f"<p>також: <b>{r2(36)}</b> nit · reviewer · codex/m: `calc.py:2` finding F36 &lt;b&gt; "
-                      f"<i>реєстр: duplicate · приєднано до {r1(1)}</i></p>", uk[2]["html"])
+                      f"<i>реєстр: duplicate · приєднано до {r1(1)}</i></p>", self._b(docs["uk"], "K0")["html"])
         self.assertEqual((kf["author"], kf["badge"], kf["label"]), ("reporter", "fixed · 10 findings", "10 findings"))
         self.assertIn(f"<p><b>{r2(17)}</b> minor · reviewer · codex/m: `calc.py:2` finding F17 &lt;b&gt; "
                       "<i>ledger: fixed</i></p>", kf["html"])
         self.assertIn(f"<p>also raised: <b>{r2(31)}</b> minor · reviewer · codex/m: `calc.py:2` finding F31 &lt;b&gt; "
                       f"<i>ledger: duplicate · duplicate of {r2(16)}</i></p><p>also raised", kf["html"])
-        self.assertIn(f"<p>також: <b>{r2(31)}</b>", uk[2 + cards.index(fixed)]["html"])
-        self.assertEqual(en[3]["label"], "F2 · blocker +1")
+        self.assertIn(f"<p>також: <b>{r2(31)}</b>", self._b(docs["uk"], f"K{cards.index(fixed)}")["html"])
+        self.assertEqual(self._b(docs["en"], "K1")["label"], "F2 · blocker +1")
         self.assertEqual(set(re.findall(r"</?(\w+)", "".join(b.get("html", "") for b in en + uk))),
-                         {"p", "b", "i", "code", "ul", "li"})  # code: the reporter's own `x` markup; the not_shown list
+                         {"p", "b", "i", "code", "ul", "li", "pre"})  # code: the reporter's `x`; pre: calc.py's diff
         move = lambda k, to: [[*c, k] if c is to else [x for x in c if x != k] for c in cards]  # to None: off every card
         loose = [r2(n) for n in range(36, 41)]
         cases = [([[cards[0][-1], *cards[0][:-1]], *cards[1:]], "blocks[2].finding: a card with several findings starts"),
@@ -4515,7 +4833,7 @@ class Reports(unittest.TestCase):
                  ([*move(r2(31), None), [r2(31)]], f"{r2(31)} is a duplicate of {r2(16)}"),
                  (move(r2(33), deferred), f"{r2(33)} is a duplicate of {r2(18)}"),
                  ([[*cards[0], r1(1)], *cards[1:]], "blocks[2].finding: one finding id, or a list of different ids"),
-                 ([cards[0], [*cards[1], r1(1)], *cards[2:]], "a finding has more than one card"),
+                 ([cards[0], [*cards[1], r1(1)], *cards[2:]], "a finding, problem or suggestion has more than one card"),
                  ([cards[0][:-2] + cards[0][-1:], *cards[1:]], f"missing: {r2(40)}"),
                  ([[r1(1), "nope#F1"], *cards[1:]], "blocks[2].finding: is not a finding"),
                  ([[r1(1), 7], *cards[1:]], "blocks[2].finding: one finding id")]
@@ -4527,19 +4845,19 @@ class Reports(unittest.TestCase):
         for grouped, badge in (([cards[0] + cards[1], *cards[2:]], "fixed · 9 findings"),  # fixed major and blocker
                                ([cards[0] + cards[2], cards[1], *cards[3:]], "9 findings")):  # fixed and accepted
             with self.subTest(badge=badge):
-                k = self._docs(cfg, rec, src(grouped), fs)["en"]["blocks"][2]
+                k = self._b(self._docs(cfg, rec, src(grouped), fs)["en"], "K0")
                 self.assertEqual((k["author"], k["badge"], k["label"]), ("reporter", badge, "9 findings"))
         fs2 = [{**f, "same_as": r2(41)} if f"{f['job']}#{f['ref']}" == r2(36) else f for f in fs]  # dup of open F41
         with self.assertRaisesRegex(report.Refused, f"{r2(36)} is a duplicate of {r2(41)}"):
             self._docs(cfg, rec, src(cards), fs2)  # left on the first card
         on_open = helpers.canvas_cards([{"id": f"{f['job']}#{f['ref']}", **f} for f in fs2])
-        k = self._docs(cfg, rec, src(on_open), fs2)["en"]["blocks"][2 + on_open.index([r2(41), r2(36)])]
+        k = self._b(self._docs(cfg, rec, src(on_open), fs2)["en"], f"K{on_open.index([r2(41), r2(36)])}")
         self.assertEqual((k["badge"], k["label"]), ("minor · open", "F41 · minor +1"))  # on the open finding's card
         for k, i in ((r2(17), cards.index(fixed)), (r2(1), 0), (r2(37), 0)):  # every listed finding's files need refs
             fs2 = [{**f, "text": "`calc.py:2` and `extra.py:1`"} if f"{f['job']}#{f['ref']}" == k else f for f in fs]
             with self.subTest(second_file=k):
                 with self.assertRaisesRegex(report.Refused, re.escape(f"blocks[{2 + i}].refs: finding {k} names a "
-                                                                      "location (file 2 in its text)")):
+                                                                      "location (file 2 of its locations)")):
                     self._docs(cfg, rec, src(cards), fs2)
 
     def test_a_card_listing_several_findings_may_have_60_refs(self):
@@ -4560,7 +4878,7 @@ class Reports(unittest.TestCase):
         card = lambda r, finding=None: {"id": "K1", "kind": "comment", "refs": r, "finding": finding or fold,
                                         "text": {"en": "why", "uk": "чому"}}
         src = lambda *b: self._src(*code, *b)
-        self.assertEqual(self._docs(cfg, rec, src(card(refs)), fs)["en"]["blocks"][-1]["refs"], refs)
+        self.assertEqual(self._b(self._docs(cfg, rec, src(card(refs)), fs)["en"], "K1")["refs"], refs)
         self._docs(cfg, rec, src(card(refs + ["C2:1"] * 39)), fs)  # 60
         e21 = {"id": "E2", "kind": "explain", "refs": refs, "text": {"en": "x", "uk": "x"}}
         for blocks, field in [((card(refs[:-1]),), f"blocks[23].refs: finding {k(21)} names a location"),
@@ -4705,7 +5023,7 @@ class Reports(unittest.TestCase):
         e2 = lambda d, **kw: {"id": "E2", "kind": "explain", "text": {"en": "Flow", "uk": "Потік"}, "diagram": d, **kw}
         docs = self._docs(cfg, rec, self._src(e2(spec)))
         for lang in ("en", "uk"):
-            b = docs[lang]["blocks"][2]
+            b = self._b(docs[lang], "E2")
             self.assertTrue(b["html"].startswith(f"<p>{'Flow' if lang == 'en' else 'Потік'}</p><svg width="))
             root = self._svg(b["html"])
             texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in root.iter("text")]
@@ -4718,7 +5036,7 @@ class Reports(unittest.TestCase):
         two = lambda label: self._spec(nodes=[{"id": "a", "label": label}, {"id": "b", "label": "b"}],
                                        edges=[{"from": "a", "to": "b"}])
         b = self._docs(cfg, rec, self._src(e2(two({"en": f"reads {cfg['repo']}/calc.py", "uk": "читає"}))))
-        self.assertIn("reads &lt;repo&gt;/calc.py", b["en"]["blocks"][2]["html"])  # scrubbed before it is wrapped
+        self.assertIn("reads &lt;repo&gt;/calc.py", self._b(b["en"], "E2")["html"])  # scrubbed before it is wrapped
         self._project("secretproj", self.d)
         self.addCleanup((config.PROJECTS / "secretproj.json").unlink)
         with self.assertRaises(report.Refused) as cm:  # checked whole, before wrapping could split the name
@@ -4771,12 +5089,12 @@ class Reports(unittest.TestCase):
         for width, ok in (("wide", need <= 900), (need, True), (need - 1, False), (2400, True)):
             with self.subTest(width=width):
                 if ok:
-                    self.assertEqual(self._docs(cfg, rec, self._src(e2(wide, width=width)))["en"]["blocks"][2]["width"],
+                    self.assertEqual(self._b(self._docs(cfg, rec, self._src(e2(wide, width=width)))["en"], "E2")["width"],
                                      width)
                 else:
                     with self.assertRaisesRegex(report.Refused, rf"blocks\[2\]\.width: the diagram needs at least {need}"):
                         self._docs(cfg, rec, self._src(e2(wide, width=width)))
-        self.assertEqual(self._docs(cfg, rec, self._src(e2(self._spec(2))))["en"]["blocks"][2]["width"], 560)
+        self.assertEqual(self._b(self._docs(cfg, rec, self._src(e2(self._spec(2))))["en"], "E2")["width"], 560)
 
     def test_the_skill_examples_pass_the_server_checks(self):
         cfg, rec, g = self._inputs("sk1")
@@ -4789,9 +5107,12 @@ class Reports(unittest.TestCase):
         for lang in ("en", "uk"):
             self._svg(report._diagram(diagram, "d", lang)[0])
         src = json.loads(re.search(r"## Example\n```json canvas-report\n(.*?)\n```", text, re.S)[1])
-        docs = self._docs(cfg, rec, src, [{**self._finding(outcome="fixed"), "job": "20261224-101500-reviewer-ab12"}])
-        self.assertEqual([b["id"] for b in docs["uk"]["blocks"]], ["E1", "E2", "C1", "E3", "T1", "K1", "E4"])
-        self.assertEqual(docs["uk"]["arrange"], {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]})
+        docs = self._docs(cfg, rec, src, [{**self._finding(outcome="fixed"), "job": "20261224-101500-reviewer-ab12"}],
+                          self._facts("P1", "S1"))
+        self.assertEqual([b["id"] for b in docs["uk"]["blocks"]],
+                         ["Z1", "E1", "E2", "C1", "Z101", "Z2", "K2", "Z3", "K3", "Z4", "T1", "Z5", "K1", "E4"])
+        self.assertEqual(docs["uk"]["arrange"], {"columns": [["Z1", "E1", "E2", "C1", "Z101"], ["Z2", "K2", "Z3", "K3", "Z4", "T1"],
+                                                             ["Z5", "K1", "E4"]]})
         self.assertEqual(docs["en"]["tours"][0]["id"], "review")
 
     def test_a_diagram_keeps_its_text_size_and_no_edge_or_label_crosses_a_node(self):
@@ -4910,14 +5231,544 @@ class Reports(unittest.TestCase):
         f = st / name
         return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
 
+    # ------------------------------------------------------------ the review and suggestion pairs (pair.py)
+
+    PAIR_RUNS = (("codex", "gpt-6.2-sol"), ("agy", "gemini-4-neon"), ("claude-code", "claude-opus-5-5"),
+                 ("codex", "gpt-6.3-astra"), ("opencode", "mai-code-2"))
+
+    @staticmethod
+    def _pair_blocks():
+        """A valid canvas-pair block per stage; the texts claim other models, which must never become a name."""
+        return [{"problems": [{"path": "calc.py", "lines": [2, 2], "severity": "major", "what": "sign <b>[[C1|x]]</b>",
+                               "why": "by claude-opus"},
+                              {"path": "calc.py", "severity": "minor", "what": "name", "why": "unclear"}],
+                 "notes": ["look at add"]},
+                {"verdicts": [{"id": "P1", "verdict": "agree", "reason": "yes"},
+                              {"id": "P2", "verdict": "dispute", "reason": "fine\nas is"}],
+                 "problems": [{"path": "README.md", "severity": "nit", "what": "typo", "why": "reads badly"}],
+                 "notes": ["docs too"]},
+                {"suggestions": [{"area": "calc", "what": "type hints", "why": "clarity", "effort": "small"},
+                                 {"area": "docs", "what": "examples", "why": "onboarding", "effort": "large"}]},
+                {"corrections": [{"id": "S2", "effort": "medium", "note": "one example is enough"}],
+                 "suggestions": [{"area": "tests", "what": "a property test", "why": "signs", "effort": "small"}]},
+                {"verdicts": [{"id": i, "verdict": v, "reason": f"because {i}"} for i, v in
+                              (("S1", "agree"), ("S2", "dispute"), ("S3", "agree"), ("P3", "dispute"))]}]
+
+    def _pair(self, cfg, rec, rid, blocks=None, status=("done",) * 5, runs=PAIR_RUNS):
+        """The five finished stage jobs of request rid (pair.pair_jobs), each with a run and a result; rec gets the
+        pair list. blocks[k] is a dict, a raw result text, or None for a result without a block."""
+        children = pair.pair_jobs(cfg["name"], rid, rec, cfg["repo"], "2026-12-24T00:00:00")
+        rec["pair"] = [i for i, _ in children]
+        for k, (i, job) in enumerate(children):
+            self._end_stage(self._job_dir(cfg["name"], i, job), (blocks or self._pair_blocks())[k], status[k], runs[k])
+        return [i for i, _ in children]
+
+    @staticmethod
+    def _end_stage(d, b, status="done", run=PAIR_RUNS[0]):
+        """A stage job that ran on run (harness, model) and ended with status and the result of block b."""
+        (h, m), started = run, "2026-12-24T00:00:00"
+        jobs.save_job(d, {**jobs.load_job(d), "harness": h, "model": m, "turn": 1, "started": started, "runs": [
+            {"turn": 1, "harness": h, "model": m, "effort": None, "status": "done", "started": started,
+             "provider": usage.model_key(h, m)[1]}]})
+        text = b if isinstance(b, str) or b is None else f"```json canvas-pair\n{json.dumps(b)}\n```"
+        (d / "result.md").write_text(f"Summary: stage\n{text or ''}\nSTATUS: done\n")
+        (d / "status").write_text(status)
+
+    def _request(self, cfg, rec, rid):
+        """A format-3 request as `agent report` writes it (stage jobs and reporter queued) → (stage dirs, reporter
+        dir, record)."""
+        kids = pair.pair_jobs(cfg["name"], rid, rec, cfg["repo"], "2026-12-24T00:00:00")
+        rec = {**rec, "format": 3, "pair": [i for i, _ in kids]}
+        (config.REPORTS / cfg["name"] / "requests").mkdir(parents=True, exist_ok=True)
+        (config.REPORTS / cfg["name"] / "requests" / f"{rid}.json").write_text(json.dumps(rec))
+        rd = self._job_dir(cfg["name"], rid, {"id": rid, "project": cfg["name"], "role": "reporter", "harness": "codex",
+                                              "model": "m", "branch": rec["branch"], "repo": cfg["repo"]})
+        (rd / "facts.json").write_text(json.dumps({"branch": rec["branch"], "findings": []}))
+        dirs = [self._job_dir(cfg["name"], i, job) for i, job in kids]
+        self.addCleanup(lambda: [(d / "status").write_text("cancelled") for d in [*dirs, rd]  # never left for schedule()
+                                 if jobs.read(d / "status") in ("queued", "")])
+        return dirs, rd, rec
+
+    def test_the_gate_runs_the_stages_in_order_and_each_failure_alone(self):
+        cfg, rec, _ = self._inputs("gt1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0a01")
+        gate = lambda d: pair.report_gate(d, jobs.load_job(d))
+        blocks = self._pair_blocks()
+        self.assertEqual([gate(d) for d in dirs + [rd]], ["go"] + ["wait"] * 5)
+        self.assertEqual(json.loads((dirs[0] / "input.json").read_text()), {
+            "stage": "review", "branch": "feat/sum", "base": rec["base"], "head": rec["head"]})
+        self._end_stage(dirs[0], blocks[0])
+        self.assertEqual((gate(dirs[1]), gate(dirs[2])), ("go", "wait"))
+        self.assertEqual(json.loads((dirs[1] / "input.json").read_text())["answer"], ["P1", "P2"])
+        for st in ("running", "interrupted", "queued"):  # a fallback or recovery of an earlier stage: later ones wait
+            (dirs[1] / "status").write_text(st)
+            self.assertEqual(gate(dirs[2]), "wait")
+        self._end_stage(dirs[1], blocks[1], run=self.PAIR_RUNS[1])
+        self.assertEqual(gate(dirs[2]), "go")
+        self.assertEqual(json.loads((dirs[2] / "input.json").read_text())["review"], "checked")
+        for k in (2, 3):
+            self._end_stage(dirs[k], blocks[k], run=self.PAIR_RUNS[k])
+            self.assertEqual(gate(dirs[k + 1]), "go")
+        self.assertEqual(json.loads((dirs[4] / "input.json").read_text())["answer"], ["S1", "S2", "S3", "P3"])
+        self.assertEqual(gate(rd), "wait")
+        self._end_stage(dirs[4], blocks[4], run=self.PAIR_RUNS[4])
+        self.assertEqual(gate(rd), "go")
+        facts = json.loads((rd / "facts.json").read_text())
+        self.assertEqual((facts["findings"], len(facts["review"]["problems"]), len(facts["suggestions"]["items"])),
+                         ([], 3, 3))
+        # failures stay in their section: no review → no recheck; bad suggestions → no helper; nothing left → no job 5
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000001-reporter-0a01")
+        self._end_stage(dirs[0], blocks[0], "blocked")
+        self.assertEqual(gate(dirs[1]), ("skip", "the review is not available (reviewer.main blocked)"))
+        (dirs[1] / "status").write_text("cancelled")
+        self.assertEqual(gate(dirs[2]), "go")
+        self.assertEqual(json.loads((dirs[2] / "input.json").read_text())["review"], "not available")
+        self._end_stage(dirs[2], None, run=self.PAIR_RUNS[2])
+        self.assertEqual(gate(dirs[3])[0], "skip")
+        self.assertIn("the suggestions are not available (architect.main: result: needs exactly one", gate(dirs[3])[1])
+        (dirs[3] / "status").write_text("cancelled")
+        self.assertEqual(gate(dirs[4]), ("skip", "nothing to answer: no suggestion and no problem added by the recheck"))
+        (dirs[4] / "status").write_text("cancelled")
+        self.assertEqual(gate(rd), "go")
+        facts = json.loads((rd / "facts.json").read_text())
+        self.assertEqual((facts["review"], facts["suggestions"]["available"]),
+                         ({"available": False, "why": "reviewer.main blocked"}, False))
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000002-reporter-0a01")  # a cancelled request
+        (rd / "status").write_text("cancelled")
+        self.assertEqual(gate(dirs[0]), ("skip", "its report request was cancelled"))
+        (rd / "status").write_text("queued")
+        (dirs[0] / "status").unlink()  # a stage without a status counts as failed, a final status
+        self.assertEqual(gate(dirs[1]), ("skip", "the review is not available (reviewer.main failed)"))
+        forged = self._job_dir("gt1", "20261224-000003-reviewer-0a01", {
+            **jobs.load_job(dirs[2]), "id": "20261224-000003-reviewer-0a01"})
+        self.assertEqual(gate(forged), ("skip", "it is not a stage of a report request"))
+        jobs.save_job(dirs[2], {**jobs.load_job(dirs[2]), "route": {"slot": "helper"}})  # does not match STEPS
+        self.assertEqual(gate(dirs[2]), ("skip", "it is not a stage of a report request"))
+        self.assertIsNone(pair.report_gate(dirs[3], {"role": "reviewer", "parent": "20261224-000000-orchestrator-0a01"}))
+
+    def test_stage_jobs_get_a_fixed_prompt_run_in_the_checkout_and_never_become_findings(self):
+        cfg, rec, _ = self._inputs("gt2")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0a02")
+        job = jobs.load_job(dirs[3])  # the architect helper
+        (config.CONFIG / "skills").mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path(__file__).resolve().parents[1] / "config" / "skills" / "canvas-pair.md", config.CONFIG / "skills")
+        self.addCleanup((config.CONFIG / "skills" / "canvas-pair.md").unlink)
+        prompt = server.build_prompt(job, dirs[3], Path(cfg["repo"]), ("{}", False))
+        self.assertIn("# Skill\n---\nname: canvas-pair", prompt)
+        self.assertIn("A read-only stage of a Canvas report request", prompt)
+        self.assertIn("Report stage correct of feat/sum", prompt)
+        self.assertNotIn("# Pair helper", prompt)
+        self.assertNotIn((Path(__file__).resolve().parents[1] / "config" / "roles" / "architect.md").read_text()[:40],
+                         prompt)
+        self.assertEqual(server.workdir_for(job), Path(cfg["repo"]))  # no worktree: the recorded commits via git
+        self.assertFalse((config.WORKTREES / "gt2").exists())
+        (dirs[0] / "result.md").write_text("Summary: x\n- [F1] major `calc.py:2` sign\n[C1] major again\nSTATUS: done\n")
+        jobs.save_job(dirs[0], {**jobs.load_job(dirs[0]), "started": "2026-12-24T00:00:00", "session": "s"})
+        (dirs[0] / "status").write_text("done")
+        self.assertEqual(report.branch_findings("gt2", rec), [])  # no card needed for a stage's stray [F1]
+        self.assertNotIn(dirs[0].name, [d.name for d, _ in report.branch_jobs("gt2", rec)])
+        with self.assertRaisesRegex(SystemExit, "a report stage runs once per report request"):
+            cli.reply_locked(argparse.Namespace(id=dirs[0].name, message="again", inputs=[]), dirs[0])
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):  # 2: still running
+            cli.cmd_wait(argparse.Namespace(ids=[rd.name], timeout=0, max_chars=100))
+        self.assertIn(dirs[4].name, out.getvalue())  # a reporter's wait lists its stages
+
+    def test_stages_and_reporters_get_their_input_in_the_prompt_and_no_path_outside_the_checkout(self):
+        """agy's sandbox aborts a headless run on a read outside the work directory: a stage's input.json and a
+        reporter's facts reach them in the prompt, and neither the job nor its prompt names a path of the hub."""
+        cfg, rec, _ = self._inputs("in1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0b01")
+        hub, repo, given = str(config.HOME), Path(cfg["repo"]), {}
+        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0]), given), "go")  # input.json recorded too
+        job = jobs.load_job(dirs[0])
+        prompt = server.build_prompt(job, dirs[0], repo, given["inline"])
+        self.assertEqual(self._inline(prompt), json.loads((dirs[0] / "input.json").read_text()))
+        self.assertEqual(self._inline(prompt)["stage"], "review")
+        self.assertEqual(job["inputs"], [])
+        self.assertIn("- Inputs: in the `# Input` section below", prompt)
+        self.assertNotIn("Read input.json", prompt)
+        self.assertNotIn("were cut to fit", prompt)
+        for text in (prompt, json.dumps(job)):  # no input, result or job folder path (the output contract too)
+            self.assertNotIn(hub, text)
+        with self.assertRaisesRegex(RuntimeError, "no input from the report gate"):  # never a file read back instead
+            server.build_prompt(job, dirs[0], repo)
+        tasks = config.LOGS / "in1" / "tasks"
+        tasks.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, tasks.parent)
+        (tasks / "a.md").write_text("# Brief\n")
+        facts = {"branch": "feat/sum", "findings": [], "tasks": [{"name": "a.md", "text": "# Brief\n"}], "results": []}
+        (rd / "facts.json").write_text(json.dumps(facts))
+        for k, d in enumerate(dirs):
+            self._end_stage(d, self._pair_blocks()[k], run=self.PAIR_RUNS[k])
+        rj = {**jobs.load_job(rd), "inputs": [str(tasks / "a.md")], "task": "Canvas report of feat/sum"}
+        self.assertEqual(pair.report_gate(rd, rj, given), "go")
+        prompt = server.build_prompt(rj, rd, repo, given["inline"])
+        self.assertEqual({k: v for k, v in self._inline(prompt).items() if k in facts}, facts)
+        self.assertEqual([p["id"] for p in self._inline(prompt)["review"]["problems"]], ["P1", "P2", "P3"])
+        self.assertEqual(self._inline(prompt), json.loads((rd / "facts.json").read_text()))  # recorded as given
+        self.assertNotIn(hub, prompt)  # neither facts.json nor the task file it links
+        self.assertEqual(jobs.job_task_files("in1", rj), ["a.md"])  # the task link stays, for the UI and agent usage
+        self.assertNotIn("This turn is a", server.build_reply_prompt(  # a resumed stage keeps its canvas-pair task
+            job, {"from": "agent-server", "message": "go on", "inputs": [], "scope": "full"}, 2))
+        for scope in ("full", "verify"):  # an ordinary reviewer keeps its scope line
+            self.assertIn("This turn is a", server.build_reply_prompt(
+                {"id": "r", "role": "reviewer"}, {"from": "o", "message": "go on", "inputs": [], "scope": scope}, 2))
+
+    @staticmethod
+    def _inline(prompt):
+        return json.loads(re.search(r"^```json input\n(.*?)^```$", prompt, re.M | re.S).group(1))
+
+    def test_report_inputs_are_never_read_or_written_through_a_link(self):
+        """The gate reads facts.json as a regular file of its own and refuses a link or a non-file at input.json or
+        facts.json; it writes a fresh file, so a planted temporary link is never followed: a target stays as it was
+        and never reaches a prompt; the prompt gets the gate's own JSON, never the file read back; nothing escapes
+        schedule()."""
+        cfg, rec, _ = self._inputs("ln1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0b04")
+        secret, other = self.d / "secret.json", self.d / "other.json"
+        for f in (secret, other):
+            f.write_text('{"private": "SECRET"}')
+        refused = ("skip", "its input.json is a link or not a regular file; the server never writes through one")
+        inp = dirs[0] / "input.json"
+        for make in (lambda: inp.symlink_to(secret), inp.mkdir):  # a link or a folder left in place of the input
+            make()
+            with self.subTest(input="link" if inp.is_symlink() else "dir"):
+                given = {}
+                self.assertEqual((pair.report_gate(dirs[0], jobs.load_job(dirs[0]), given), given), (refused, {}))
+                self.assertEqual((secret.read_text(), inp.is_symlink() or inp.is_dir()), ('{"private": "SECRET"}', True))
+            inp.unlink() if inp.is_symlink() else inp.rmdir()
+        (dirs[0] / f".input.json.{os.getpid()}.tmp").symlink_to(other)  # the old fixed temporary name, planted
+        given = {}
+        self.assertEqual(pair.report_gate(dirs[0], jobs.load_job(dirs[0]), given), "go")
+        self.assertEqual(other.read_text(), '{"private": "SECRET"}')
+        self.assertFalse(inp.is_symlink())
+        self.assertEqual(json.loads(inp.read_text())["stage"], "review")
+        self.assertEqual(json.loads(inp.read_text()), json.loads(given["inline"][0]))
+        inp.unlink()
+        inp.symlink_to(secret)  # swapped after the gate: the prompt does not read it back
+        prompt = server.build_prompt(jobs.load_job(dirs[0]), dirs[0], Path(cfg["repo"]), given["inline"])
+        self.assertNotIn("SECRET", prompt)
+        inp.unlink()
+        for k, d in enumerate(dirs):
+            self._end_stage(d, self._pair_blocks()[k], run=self.PAIR_RUNS[k])
+        facts = rd / "facts.json"
+        hard = self.d / "hard.json"
+        hard.write_text('{"branch": "feat/sum", "findings": [], "private": "SECRET"}')
+        for make in (lambda: facts.symlink_to(secret), lambda: os.link(hard, facts), facts.mkdir):
+            facts.unlink() if facts.is_symlink() or facts.is_file() else facts.rmdir() if facts.is_dir() else None
+            make()
+            with self.subTest(facts="link" if facts.is_symlink() else "dir" if facts.is_dir() else "hard link"):
+                given = {}
+                self.assertEqual(pair.report_gate(rd, jobs.load_job(rd), given), ("skip", "its facts.json is not the "
+                                 "regular file `agent report` wrote; run `agent report` again"))
+                self.assertEqual((given, secret.read_text(), json.loads(hard.read_text())["private"]),
+                                 ({}, '{"private": "SECRET"}', "SECRET"))
+        facts.rmdir()
+        facts.symlink_to(secret)
+        started = []
+        with patch.object(server, "start_job", lambda *a: started.append(a)):  # the scheduler skips it, nothing raises
+            server.schedule([], [None])
+        self.assertEqual([a[0].name for a in started if a[0].parent.name == "ln1"], [])
+        self.assertEqual(((rd / "status").read_text(), secret.read_text()), ("cancelled", '{"private": "SECRET"}'))
+        self.assertIn("its facts.json is not the regular file", (rd / "result.md").read_text())
+
+    def test_inline_input_fits_its_budget_cutting_history_first_and_keeping_ids(self):
+        long = "é" * 30000  # two bytes a character: sizes are UTF-8 bytes
+        facts = {"branch": "feat/sum", "files": [{"path": f"lib/m{i}.py", "added": 1, "removed": 0, "test": False}
+                                                 for i in range(300)],
+                 "findings": [{"id": f"20261224-000100-reviewer-0b05#F{i}", "severity": "minor", "text": f"finding {i}",
+                               "outcome": "fixed", "same_as": "\ud800" if i == 0 else None} for i in range(1, 60)],
+                 "tasks": [{"name": "a.md", "text": "brief " + long}],
+                 "results": [{"job": f"20261224-0001{i:02d}-implementer-0b05", "role": "implementer",
+                              "text": f"Summary: {i} " + long} for i in range(10)],
+                 "review": {"available": True, "notes": [], "problems": [
+                     {"id": f"P{i}", "path": "lib/x.py", "lines": [1, 2], "severity": "major", "what": "w" * 900,
+                      "why": "y" * 900, "reason": "r" * 900} for i in range(1, 31)]}}
+        text, cut = pair.fit(facts)
+        size = len(text.encode())
+        self.assertTrue(cut and size <= report.INLINE_MAX, size)
+        got = json.loads(text)  # valid JSON; ids, paths, counts and the surrogate's escape whole
+        self.assertEqual((got["files"], [f["id"] for f in got["findings"]], got["findings"][0]["same_as"]),
+                         (facts["files"], [f["id"] for f in facts["findings"]], None))
+        self.assertIn('"same_as": null', text)
+        self.assertEqual([(p["id"], p["path"], p["what"]) for p in got["review"]["problems"]],
+                         [(p["id"], p["path"], p["what"]) for p in facts["review"]["problems"]])  # history cut first
+        self.assertTrue(all("bytes cut …]" in x["text"] for x in got["tasks"] + got["results"]))
+        self.assertTrue(got["results"][3]["text"].startswith("Summary: 3 "))  # head and tail kept
+        tight, cut = pair.fit(facts, 64 << 10)  # still too long: the other texts are cut too, ids never
+        self.assertTrue(cut and len(tight.encode()) <= 64 << 10)
+        self.assertEqual([p["id"] for p in json.loads(tight)["review"]["problems"]], [f"P{i}" for i in range(1, 31)])
+        self.assertEqual(pair.fit(facts, 8 << 10), (None, True))  # the files alone do not fit
+        self.assertEqual(pair.fit({"a": "\ud800 b"}), ('{\n "a": "\\ud800 b"\n}', False))  # small: whole, an escape
+        stage = {"stage": "verdicts", "problems": [{"id": f"P{i}", "path": "x.py", "severity": "nit",
+                                                    "what": "𝕏" * 1000, "why": "𝕏" * 1000, "reason": "𝕏" * 1000}
+                                                   for i in range(1, 31)],
+                 "suggestions": [{"id": f"S{i}", "area": "a", "what": "𝕏" * 1000, "why": "𝕏" * 1000, "effort": "small",
+                                  "correction": "𝕏" * 1000} for i in range(1, 21)], "answer": ["S1", "P3"]}
+        text, cut = pair.fit(stage)  # the largest stage input (four bytes a character) fits, every id kept
+        self.assertTrue(cut and len(text.encode()) <= report.INLINE_MAX)
+        self.assertEqual(([p["id"] for p in json.loads(text)["problems"]], json.loads(text)["answer"]),
+                         ([f"P{i}" for i in range(1, 31)], ["S1", "P3"]))
+        prompt = server.build_prompt({"id": "s", "project": "x", "role": "reviewer", "report_step": "verdicts",
+                                      "inputs": [], "task": "t"}, self.d, self.d, (text, cut))
+        self.assertIn("Some long texts were cut to fit the prompt", prompt)
+
+    def test_a_cut_finding_keeps_the_locations_the_build_checks(self):
+        """A finding whose only `path:line` sits in the middle that fit() cuts keeps that file in locations (the
+        extraction build_docs checks refs with), whole through both passes: refs to those files pass the build."""
+        cfg, rec, _ = self._inputs("lc1")
+        side = "é" * 186  # 110 findings, two-byte characters around the location, and 300 changed paths
+        found = [self._finding(f"F{i}", text=f"{side}`calc.py:2`{side}", note=None) for i in range(1, 111)]
+        facts = {**rec, "files": [{"path": f"lib/agenthub/m{i:03}.py", "added": 1, "removed": 0, "test": False}
+                                  for i in range(300)], "findings": [report.finding_fact(f) for f in found],
+                 "tasks": [], "results": []}
+        first, cut = pair.fit(facts, report.INLINE_MAX // 2)  # agent report
+        second, cut2 = pair.fit({**json.loads(first), "review": {"problems": [{"id": "P1", "what": "w" * (200 << 10)}]}},
+                                report.INLINE_MAX)  # the gate, with the stage results
+        got = json.loads(second)["findings"]
+        self.assertTrue(cut and cut2)
+        self.assertEqual([("`calc.py:2`" in f["text"], f["locations"]) for f in got], [(False, ["calc.py"])] * 110)
+        shows = {"calc.py": "C1"}  # the code block of each file in _src
+        card = lambda refs: {"id": "K1", "kind": "comment", "finding": got[0]["id"], "refs": refs,
+                             "text": {"en": "a", "uk": "б"}}
+        self._docs(cfg, rec, self._src(card([shows[p] for p in got[0]["locations"]])), found[:1])
+        with self.assertRaisesRegex(report.Refused, r"blocks\[2\]\.refs: .* \(file 1 of its locations\)"):
+            self._docs(cfg, rec, self._src(card(["E1"])), found[:1])
+
+    def test_the_largest_prompt_and_environment_stay_well_under_arg_max(self):
+        """Every harness gets the prompt on its command line: with the real reporter role and skill and an input at
+        INLINE_MAX, argv and this environment take less than half of ARG_MAX (1 MiB here)."""
+        cfg, _, _ = self._inputs("am1")
+        root = Path(__file__).resolve().parents[1] / "config"
+        for sub, name in (("roles", "reporter.md"), ("skills", "canvas-report.md")):
+            (config.CONFIG / sub).mkdir(parents=True, exist_ok=True)
+            shutil.copy(root / sub / name, config.CONFIG / sub)
+            self.addCleanup((config.CONFIG / sub / name).unlink)
+        data = json.dumps({"x": "é" * ((report.INLINE_MAX - 20) // 2)}, ensure_ascii=False)
+        self.assertLessEqual(len(data.encode()), report.INLINE_MAX)
+        job = {"id": "20261224-000000-reporter-0b06", "project": "am1", "role": "reporter", "repo": cfg["repo"],
+               "inputs": [], "task": "Canvas report of feat/sum", "model": "m", "effort": "high"}
+        prompt = server.build_prompt(job, self.d, Path(cfg["repo"]), (data, True))
+        env = sum(len(k) + len(v) + 2 + 8 for k, v in os.environ.items())  # with the pointer to each
+        for h in ("codex", "agy", "opencode", "claude-code"):
+            with self.subTest(harness=h):
+                argv = server.harness_cmd({**job, "harness": h}, prompt, Path(cfg["repo"]), self.d)
+                self.assertLess(sum(len(a.encode()) + 1 + 8 for a in argv) + env, os.sysconf("SC_ARG_MAX") // 2)
+
+    def test_reporter_excerpts_are_bounded_scrubbed_and_never_follow_a_link(self):
+        cfg, rec, _ = self._inputs("ex1")
+        tasks = config.LOGS / "ex1" / "tasks"
+        tasks.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, tasks.parent)
+        (tasks / "a.md").write_text(f"brief {cfg['repo']}/calc.py\n")
+        secret = self.d / "secret.txt"
+        secret.write_text("SECRET")
+        long = "H" * 3000 + "M" * 20000 + "T" * 3000
+        common = {"project": "ex1", "harness": "codex", "model": "m", "branch": "feat/sum"}
+        pairs = []
+        for i, role, text in (("20261224-000100-implementer-0b02", "implementer", long),
+                              ("20261224-000200-reviewer-0b02", "reviewer", "Summary: ok\nSTATUS: done\n"),
+                              ("20261224-000300-reviewer-0b03", "reviewer", None),  # result.md links elsewhere
+                              ("20261224-000400-explorer-0b02", "explorer", "")):  # no result.md at all
+            d = self._job_dir("ex1", i, {"id": i, "role": role, **common}, "done")
+            if text is None:
+                (d / "result.md").symlink_to(secret)
+            elif text:
+                (d / "result.md").write_text(text)
+            pairs.append((d, jobs.load_job(d)))
+        with patch.object(report, "EXCERPTS_MAX", 4000):
+            t, r = report.report_excerpts(pairs, [str(tasks / "a.md")], report.path_forms(cfg))
+        self.assertEqual(t, [{"name": "a.md", "text": "brief <repo>/calc.py\n"}])  # short: whole, the path scrubbed
+        self.assertEqual([(x["job"], x["role"]) for x in r], [(pairs[0][0].name, "implementer"),
+                                                              (pairs[1][0].name, "reviewer")])
+        self.assertEqual(r[1]["text"], "Summary: ok\nSTATUS: done\n")
+        cut = r[0]["text"]
+        self.assertTrue(cut.startswith("H" * 100) and cut.endswith("T" * 100) and "bytes cut" in cut, cut[:80])
+        self.assertLessEqual(sum(len(x["text"]) for x in t + r), 4000)
+        self.assertNotIn("SECRET", json.dumps(r))
+
+    def test_cancelling_a_reporter_cancels_its_unfinished_stages_and_nothing_else(self):
+        cfg, rec, _ = self._inputs("cn1")
+        dirs, rd, rec = self._request(cfg, rec, "20261224-000000-reporter-0c01")
+        for d, st in zip(dirs, ("done", "running", "blocked", "queued", "queued"), strict=True):
+            (d / "status").write_text(st)
+        jobs.save_job(dirs[2], {**jobs.load_job(dirs[2]), "not_started": True})  # held by the server, never started
+        jobs.save_job(dirs[4], {**jobs.load_job(dirs[4]), "parent": "20261224-000000-reporter-ffff"})  # not its stage
+        other = self._job_dir("cn1", "20261224-000000-implementer-0c01", {
+            "id": "20261224-000000-implementer-0c01", "project": "cn1", "role": "implementer", "parent": rd.name})
+        self.addCleanup(lambda: [(d / "status").write_text("cancelled") for d in (dirs[1], dirs[4], other)])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_cancel(argparse.Namespace(id=rd.name))
+        self.assertEqual([(d / "status").read_text() for d in [rd, *dirs, other]],
+                         ["cancelled", "done", "running", "cancelled", "cancelled", "queued", "queued"])
+        self.assertEqual([(d / "cancel").exists() for d in dirs], [False, True, False, False, False])  # the server
+        self.assertEqual(out.getvalue().splitlines(), [  # stops the running stage like any cancelled job
+            "cancelled", f"stage recheck {dirs[1].name}: cancel requested; the server stops it within a few seconds",
+            f"stage suggest {dirs[2].name}: cancelled", f"stage correct {dirs[3].name}: cancelled"])
+        (dirs[0] / "status").write_text("blocked")  # a stage that ran and ended blocked: finished, its result stays
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_cancel(argparse.Namespace(id=rd.name))  # again: the reporter already cancelled
+        self.assertEqual(((dirs[0] / "status").read_text(), out.getvalue().splitlines()[0]), ("blocked", "job already cancelled"))
+
+    def test_stage_and_report_fences_accept_crlf_line_ends(self):
+        cfg, rec, _ = self._inputs("cr1")
+        rid = "20261224-000000-reporter-0c02"
+        self._pair(cfg, rec, rid)
+        f = config.JOBS / "cr1" / rec["pair"][0] / "result.md"  # read as bytes: the CRLF ends stay
+        f.write_bytes(f.read_bytes().replace(b"\n", b"\r\n"))
+        st = pair.stages("cr1", rid, rec, cfg)
+        self.assertEqual((st[0]["why"], [p["id"] for p in st[0]["data"]["problems"]]), (None, ["P1", "P2"]))
+        body = '{"title": "x"}'
+        for kind in ("canvas-report", "canvas-pair"):
+            for end in ("\n", "\r\n"):
+                with self.subTest(kind=kind, end=repr(end)):
+                    text = end.join(["Summary: x", f"```json {kind} ", body, "``` ", "STATUS: done", ""])
+                    self.assertEqual(report.fenced(kind, text), [body + end])
+
+    def test_stage_jobs_are_named_from_their_runs_and_their_results_merge(self):
+        cfg, rec, _ = self._inputs("pr1")
+        rid = "20261224-000000-reporter-0f01"
+        ids = self._pair(cfg, rec, rid)
+        self.assertEqual([i[:15] for i in ids], [rid[:15]] * 5)
+        self.assertEqual([jobs.load_job(config.JOBS / "pr1" / i)["report_step"] for i in ids],
+                         ["review", "recheck", "suggest", "correct", "verdicts"])
+        facts = pair.pair_facts("pr1", rid, rec, cfg)
+        names = ["reviewer.main · codex/gpt-6.2-sol", "reviewer.second · agy/gemini-4-neon",
+                 "architect.main · claude-code/claude-opus-5.5", "architect.helper · codex/gpt-6.3-astra",
+                 "reviewer.third · opencode/mai-code-2"]
+        r = facts["review"]
+        self.assertTrue(r["available"])
+        self.assertEqual([(p["id"], p["proposed_by"], p["verdict"], p["verdict_by"]) for p in r["problems"]],
+                         [("P1", names[0], "agree", names[1]), ("P2", names[0], "dispute", names[1]),
+                          ("P3", names[1], "dispute", names[4])])
+        self.assertEqual((r["problems"][0]["what"], r["problems"][1]["lines"], r["problems"][1]["reason"]),
+                         ("sign <b>[[C1|x]]</b>", None, "fine\nas is"))  # escaped only where shown
+        self.assertEqual(r["notes"], [{"text": "look at add", "by": names[0]}, {"text": "docs too", "by": names[1]}])
+        s = facts["suggestions"]
+        self.assertEqual([(x["id"], x["effort"], x["proposed_by"], x.get("corrected_by"), x["verdict"], x["verdict_by"])
+                          for x in s["items"]],
+                         [("S1", "small", names[2], None, "agree", names[4]),
+                          ("S2", "medium", names[2], names[3], "dispute", names[4]),
+                          ("S3", "small", names[3], None, "agree", names[4])])
+        self.assertEqual(s["items"][1]["correction"], "one example is enough")
+        st = pair.stages("pr1", rid, rec, cfg)
+        inputs = [pair.stage_input(k, st, rec) for k in range(5)]
+        self.assertEqual((inputs[1]["answer"], inputs[2]["review"], inputs[4]["answer"]),
+                         (["P1", "P2"], "checked", ["S1", "S2", "S3", "P3"]))
+        self.assertNotIn("codex", json.dumps(inputs))  # no model names reach the stage inputs
+        self.assertEqual([x["id"] for x in inputs[3]["suggestions"]], ["S1", "S2"])
+
+    def test_stage_results_are_checked_strictly_and_a_failure_stays_in_its_section(self):
+        cfg, rec, _ = self._inputs("pr2")
+        base = self._pair_blocks()
+        swap = lambda k, b: [b if j == k else x for j, x in enumerate(base)]
+        r2 = lambda vs: swap(1, {**base[1], "verdicts": vs})
+        agree = lambda i: {"id": i, "verdict": "agree", "reason": "ok"}
+        # (blocks, statuses, runs, review available, suggestions available, a word of the reason)
+        cases = [("r2 misses P2", r2([agree("P1")]), None, None, False, False, "answers every listed id"),
+                 ("r2 twice", r2([agree("P1"), agree("P1"), agree("P2")]), None, None, False, False, "exactly once"),
+                 ("r2 unknown", r2([agree("P1"), agree("P2"), agree("P9")]), None, None, False, False, "exactly once"),
+                 ("r2 lenient", r2([agree("P1"), {"id": "P2", "verdict": "maybe", "reason": "x"}]), None, None, False,
+                  False, "agree or dispute"),
+                 ("r2 empty reason", r2([agree("P1"), {**agree("P2"), "reason": " "}]), None, None, False, False,
+                  "reason"),
+                 ("r1 two blocks", swap(0, "```json canvas-pair\n{}\n```\n```json canvas-pair\n{}\n```"), None, None,
+                  False, False, "exactly one"),
+                 ("r1 not json", swap(0, "```json canvas-pair\n{x\n```"), None, None, False, False, "not JSON"),
+                 ("r1 too deep", swap(0, "```json canvas-pair\n" + "[" * 131071 + "]" * 131071 + "\n```"), None, None,
+                  False, False, "not JSON"),  # the deepest block under 256 KiB: RecursionError, this stage only
+                 ("r1 no block", swap(0, None), None, None, False, False, "exactly one"),
+                 ("r1 hidden", swap(0, {"problems": [{**base[0]["problems"][0], "why": "a\u202eb"}]}), None, None,
+                  False, False, "hidden"),
+                 ("r1 private", swap(0, {"problems": [{**base[0]["problems"][0], "why": "see pr1-other"}]}), None,
+                  None, False, False, "names another project"),
+                 ("r1 too many", swap(0, {"problems": [base[0]["problems"][1]] * 16}), None, None, False, False,
+                  "at most 15"),
+                 ("r1 failed", None, ("failed", "cancelled", "done", "done", "done"), None, False, True,
+                  "reviewer.main failed"),
+                 ("r2 same model", None, None, [self.PAIR_RUNS[0]] * 2 + list(self.PAIR_RUNS[2:]), False, False,
+                  "model of reviewer.main"),
+                 ("h same family", None, None, list(self.PAIR_RUNS[:3]) + [("claude-code", "claude-sonnet-5-5"),
+                                                                           self.PAIR_RUNS[4]], True, False,
+                  "family of architect.main"),
+                 ("v same model", None, None, list(self.PAIR_RUNS[:4]) + [("agy", "gemini-4-neon")], True, False,
+                  "model of reviewer.second"),
+                 ("h unknown id", swap(3, {"corrections": [{"id": "S7", "note": "x"}]}), None, None, True, False,
+                  "each names one"),
+                 ("v fails", None, ("done",) * 4 + ("failed",), None, True, False, "reviewer.third failed"),
+                 ("a fails", None, ("done", "done", "failed", "cancelled", "done"), None, True, False,
+                  "architect.main failed")]
+        projects.save_project({"name": "pr1-other", "repo": str(self.d), "tags": [], **config.PROJECT_DEFAULTS})
+        for n, (name, blocks, status, runs, review, sugg, why) in enumerate(cases):
+            with self.subTest(name):
+                rid = f"20261224-0000{n:02d}-reporter-0f02"
+                if name in ("a fails", "r1 failed"):  # job 5 then answers only P3, or only the suggestions
+                    blocks = swap(4, {"verdicts": [agree(i) for i in (("P3",) if name == "a fails" else ("S1", "S2", "S3"))]})
+                self._pair(cfg, rec, rid, blocks, status or ("done",) * 5, runs or self.PAIR_RUNS)
+                facts = pair.pair_facts("pr2", rid, rec, cfg)
+                self.assertEqual((facts["review"]["available"], facts["suggestions"]["available"]), (review, sugg))
+                self.assertIn(why, facts["review"].get("why") or facts["suggestions"].get("why") or "")
+                if name == "v fails":  # R2's addition shows, not reviewed, with no reviewer
+                    self.assertEqual([(p["id"], p["verdict"], p["verdict_by"]) for p in facts["review"]["problems"]][2:],
+                                     [("P3", None, None)])
+                if name == "a fails":
+                    self.assertEqual(facts["review"]["problems"][2]["verdict"], "agree")
+                if name == "r1 failed":  # the suggestions still come, with no problem list
+                    st = pair.stages("pr2", rid, rec, cfg)
+                    self.assertEqual((pair.stage_input(2, st, rec)["review"], pair.stage_input(2, st, rec)["problems"]),
+                                     ("not available", []))
+        no_sugg = swap(2, {"suggestions": []})
+        no_sugg[3] = {"corrections": [], "suggestions": []}
+        no_sugg[4] = {"verdicts": [agree("P3")]}
+        rid = "20261224-000096-reporter-0f02"  # no suggestion, but job 5 had P3 to answer and failed: "no suggestions",
+        self._pair(cfg, rec, rid, no_sugg, ("done",) * 4 + ("failed",))  # not "suggestions unavailable"
+        facts = pair.pair_facts("pr2", rid, rec, cfg)
+        self.assertEqual((facts["suggestions"], [(p["id"], p["verdict"]) for p in facts["review"]["problems"]][2:]),
+                         ({"available": True, "items": []}, [("P3", None)]))
+        no_sugg[1] = {**base[1], "problems": []}
+        rid = "20261224-000097-reporter-0f02"  # nothing for job 5 to answer: skipped, the (empty) suggestions stand
+        self._pair(cfg, rec, rid, no_sugg, ("done",) * 4 + ("cancelled",))
+        self.assertEqual(pair.pair_facts("pr2", rid, rec, cfg)["suggestions"], {"available": True, "items": []})
+        rid = "20261224-000098-reporter-0f02"  # an unreadable result: that stage only, never the scheduler
+        self._pair(cfg, rec, rid)
+        raw, bad = (config.JOBS / "pr2" / rec["pair"][i] / "result.md" for i in (0, 2))
+        kept = raw.read_bytes(), bad.read_bytes()
+
+        def restore():  # runs even when an assertion fails: no malformed stage result outlives this check
+            raw.write_bytes(kept[0])
+            if bad.is_dir():
+                bad.rmdir()
+            bad.write_bytes(kept[1])
+        self.addCleanup(restore)
+        raw.write_bytes(b"Summary: \xff\n")
+        bad.unlink(); bad.mkdir()
+        facts = pair.pair_facts("pr2", rid, rec, cfg)
+        self.assertEqual((facts["review"], facts["suggestions"]), (
+            {"available": False, "why": "reviewer.main: result.md cannot be read as UTF-8 text"},
+            {"available": False, "why": "architect.main: result.md cannot be read as UTF-8 text"}))
+        rid = "20261224-000099-reporter-0f02"  # the review unchecked: the suggestions get its list, unverified
+        self._pair(cfg, rec, rid, r2([agree("P1")]))
+        st = pair.stages("pr2", rid, rec, cfg)
+        self.assertEqual((pair.stage_input(2, st, rec)["review"], len(pair.stage_input(3, st, rec)["problems"])),
+                         ("unverified", 2))
+        self.assertEqual(pair.stage_input(4, st, rec)["answer"], ["S1", "S2", "S3"])
+        with open(config.JOBS / "pr2" / rec["pair"][0] / "job.json", "r+") as f:  # a child that does not match
+            job = json.load(f)
+            f.seek(0); f.truncate(); json.dump({**job, "parent": "20261224-000000-reporter-ffff"}, f)
+        self.assertEqual(pair.stages("pr2", rid, rec, cfg)[0]["status"], "failed")
+
     def _reporter(self, cfg, rec, rid, block):
-        """A finished reporter job of rec's branch with its provenance record: (dir, job)."""
+        """A finished reporter job of rec's branch with its format-3 provenance record: (dir, job). Without stage jobs
+        in rec["pair"] its stages count as failed: the review and the suggestions are not available."""
         req = config.REPORTS / cfg["name"] / "requests"
         req.mkdir(parents=True, exist_ok=True)
-        (req / f"{rid}.json").write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00"}))
+        pair_ids = rec.get("pair") or [f"{rid[:15]}-reviewer-ee0{k}" for k in range(5)]
+        (req / f"{rid}.json").write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00", "format": 3,
+                                                     "pair": pair_ids}))
         job = {"id": rid, "project": cfg["name"], "role": "reporter", "branch": rec["branch"], "repo": cfg["repo"]}
         d = self._job_dir(cfg["name"], rid, job, "running")
-        text = block if isinstance(block, str) else f"```json canvas-report\n{json.dumps(block, ensure_ascii=False)}\n```"
+        text = block if isinstance(block, str) else \
+            f"```json canvas-report\n{json.dumps(self._v3(block), ensure_ascii=False)}\n```"
         (d / "result.md").write_text(f"Summary: report\n\n{text}\n\nSTATUS: done\n")
         return d, job
 
@@ -5011,14 +5862,14 @@ class Reports(unittest.TestCase):
                  ("not a reporter", "no provenance record"), ("bad head", "no provenance record"),
                  ("bad input", "canvas-report refused: blocks[0].kind"), ("two blocks", "exactly one"),
                  ("no block", "exactly one"), ("not json", "canvas-report refused"), ("no node", "node is not"),
-                 ("bad revs", "not an ancestor"), ("bad near", "canvas-report refused: arrange.near.C1: E1 is not in")]
+                 ("bad revs", "not an ancestor"), ("bad near", "canvas-report refused: arrange.near.C1: E9 is not in")]
         for i, (case, want) in enumerate(cases):
             with self.subTest(case=case):
                 rid = f"20261224-0000{i:02}-reporter-00e{i:x}"
                 block = {"bad input": {"blocks": [{"id": "E1", "kind": "html"}]}, "two blocks": "```json canvas-report\n"
                          "{}\n```\n```json canvas-report\n{}\n```", "no block": "no report",
                          "not json": "```json canvas-report\n{nope\n```",
-                         "bad near": self._src(arrange={"rows": [["E1"]], "near": {"C1": "E1"}})}.get(case, self._src())
+                         "bad near": self._src(arrange={"columns": [["E1"]], "near": {"C1": "E9"}})}.get(case, self._src())
                 r = {**rec, "head": "nope"} if case == "bad head" else \
                     {**rec, "base": rec["head"], "head": rec["base"]} if case == "bad revs" else rec
                 d, job = self._reporter(cfg, r, rid, block)
@@ -5061,7 +5912,8 @@ class Reports(unittest.TestCase):
         self.assertIn("no candidates for reporter.main", str(cm.exception))
         config.ROUTING_LOCAL_FILE.write_text(shared)
         (config.JOBS / "ar1" / rv / "result.md").write_text("Summary: x\n- [F1] major elsewhere\nSTATUS: done\n")
-        (config.JOBS / "ar1" / imp / "result.md").write_text("Summary: x\n- [C1] major wrong sign\nSTATUS: done\n")
+        (config.JOBS / "ar1" / imp / "result.md").write_text("Summary: x\n- [C1] major wrong sign\n" + "z" * 20000 +
+                                                             "\nSTATUS: done\n")  # long: fitted before it is written
         (config.JOBS / "ar1" / orch / "outcomes.jsonl").write_text(json.dumps(  # a lone surrogate in a ledger field
             {"ref": f"{imp}#C1", "outcome": "duplicate", "same_as": "\ud800"}) + "\n")
         for name, value, why in (("check_revs", "base is not an ancestor of head", "base is not an ancestor"),
@@ -5071,16 +5923,34 @@ class Reports(unittest.TestCase):
                 cli.cmd_report(a)
             self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
                               sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))
-        with contextlib.redirect_stdout(io.StringIO()) as out:
+        with patch.object(cli, "INLINE_MAX", 512), self.assertRaisesRegex(  # facts that no prompt could carry
+                SystemExit, "cannot report: the changed files and findings do not fit 0 KiB of a reporter's prompt"):
             cli.cmd_report(a)
+        self.assertEqual((list((config.REPORTS / "ar1" / "requests").glob("*.json")),
+                          sorted(p.name for p in (config.JOBS / "ar1").iterdir())), ([], sorted([orch, imp, rv])))
+        with patch.object(cli, "INLINE_MAX", 16 << 10), contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(a)  # facts.json on disk is the fitted form: within half of that, for the gate's bounded read
         rid = out.getvalue().strip()
         req = json.loads((config.REPORTS / "ar1" / "requests" / f"{rid}.json").read_text())
-        self.assertEqual(req, {**rec, "created": req["created"], "format": report.REPORT_FORMAT})
-        facts = json.loads((config.JOBS / "ar1" / rid / "facts.json").read_text(encoding="utf-8"))
-        self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 2))  # branch jobs
+        self.assertEqual(req, {**rec, "created": req["created"], "format": report.REPORT_FORMAT, "pair": req["pair"]})
+        kids = [jobs.load_job(config.JOBS / "ar1" / i) for i in req["pair"]]  # the stages, queued with the reporter
+        self.assertEqual([(k["role"], k["route"]["slot"], k["report_step"], k["parent"], k["branch"], k["harness"])
+                          for k in kids], [(r, s, step, rid, "feat/sum", "auto") for step, r, s in pair.STEPS])
+        self.assertEqual([(config.JOBS / "ar1" / i / "status").read_text() for i in req["pair"]], ["queued"] * 5)
+        self.assertEqual([k["inputs"] for k in kids], [[]] * 5)  # their input.json reaches them in the prompt
+        raw = report._read_regular(config.JOBS / "ar1" / rid / "facts.json", 4 << 20, config.HOME, single=True)
+        self.assertLessEqual(len(raw), 8 << 10)
+        facts = json.loads(raw.decode("utf-8"))
+        self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 3))  # branch jobs
         self.assertEqual(facts["files"], [{"path": "calc.py", "added": 1, "removed": 1, "test": False}])
-        self.assertEqual([(f["id"], f["same_as"]) for f in facts["findings"]], [(f"{imp}#C1", "\ud800")])
-        self.assertEqual(jobs.load_job(config.JOBS / "ar1" / rid)["model"], "reporter.main")
+        self.assertEqual([(f["id"], f["text"], f["same_as"], f["locations"]) for f in facts["findings"]],
+                         [(f"{imp}#C1", "wrong sign", "\ud800", [])])  # whole: the excerpts are cut first
+        text = facts["results"][0]["text"]  # their text, not their path, cut to a head and a tail
+        self.assertEqual(([{k: r[k] for k in ("job", "role")} for r in facts["results"]], text[:34], text[-14:]),
+                         ([{"job": imp, "role": "implementer"}], "Summary: x\n- [C1] major wrong sign", "\nSTATUS: done\n"))
+        self.assertRegex(text, r"\n\[… \d+ bytes cut …\]\n")
+        self.assertEqual((jobs.load_job(config.JOBS / "ar1" / rid)["model"], jobs.load_job(config.JOBS / "ar1" / rid)[
+            "inputs"]), ("reporter.main", []))
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.chdir(cfg["repo"]):
             cli.cmd_report(argparse.Namespace(target="feat/sum"))  # the same head, still queued: the same job
         self.assertEqual(out.getvalue().strip(), rid)
@@ -5091,6 +5961,51 @@ class Reports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
         self.assertEqual(out.getvalue().strip(), rid)
+
+    def test_stages_of_a_request_stopped_before_its_reporter_was_queued_never_run(self):
+        """`agent report` queues the stages before their reporter, under the request lock: a stage whose reporter has
+        no status waits while the lock is held and is skipped once it is free; a retry's stages run instead."""
+        self._inputs("iq1")
+        orch, imp = "20261224-000000-orchestrator-00c8", "20261224-000100-implementer-00c8"
+        common = {"project": "iq1", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        self._job_dir("iq1", orch, {"id": orch, "role": "orchestrator", **common}, "done")
+        self._job_dir("iq1", imp, {"id": imp, "role": "implementer", "parent": orch, "branch": "feat/sum", **common},
+                      "done")
+        self._pin()
+        self._renderer()
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        self.addCleanup(lambda: [(d / "status").write_text("cancelled") for d in (config.JOBS / "iq1").iterdir()
+                                 if jobs.read(d / "status") == "queued"])  # never left for schedule()
+        real = cli.write_atomic
+
+        def stop(f, text):  # stopped after the stages were queued, before the reporter
+            if f.name == "status" and "-reporter-" in f.parent.name:
+                raise RuntimeError("stopped")
+            real(f, text)
+
+        with patch.object(cli, "write_atomic", stop), self.assertRaisesRegex(RuntimeError, "stopped"):
+            cli.cmd_report(argparse.Namespace(target=orch))
+        (old,) = [f.stem for f in (config.REPORTS / "iq1" / "requests").glob("*.json")]
+        kids = [config.JOBS / "iq1" / i for i in report.report_record("iq1", old)["pair"]]
+        self.assertEqual([jobs.read(d / "status") for d in kids] + [jobs.read(config.JOBS / "iq1" / old / "status", None)],
+                         ["queued"] * 5 + [None])
+        gate = lambda d: pair.report_gate(d, jobs.load_job(d))
+        with cli.request_lock("iq1"):  # `agent report` still queueing: the stage waits
+            self.assertEqual([gate(d) for d in kids], ["wait"] * 5)
+        self.assertEqual(gate(kids[0]), ("skip", "its report request stopped before it was queued; run `agent report` "
+                                                 "again"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(argparse.Namespace(target=orch))  # the retry: a request of its own
+        new = out.getvalue().strip()
+        self.assertNotEqual(new, old)
+        self.assertEqual(gate(config.JOBS / "iq1" / report.report_record("iq1", new)["pair"][0]), "go")
+        started = []
+        with patch.object(server, "start_job", lambda d, job, cfg, given=None: started.append(d.name)):
+            server.schedule([], [None])
+        self.assertEqual(([d.name for d in kids if d.name in started], [jobs.read(d / "status") for d in kids]),
+                         ([], ["cancelled"] * 5))  # no token spent on the stopped request
+        self.assertIn("stopped before it was queued", (kids[0] / "result.md").read_text())
 
     def test_task_paths_stay_in_the_projects_tasks_folder(self):
         tasks, other = config.LOGS / "tp1" / "tasks", config.LOGS / "tp2" / "tasks"
@@ -5162,7 +6077,7 @@ class Reports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(argparse.Namespace(target=orch))
         d = config.JOBS / "rd1" / out.getvalue().strip()
-        self.assertEqual(jobs.load_job(d)["inputs"], [str(d / "facts.json")])
+        self.assertEqual(jobs.load_job(d)["inputs"], [])
         self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [])
 
     def test_orchestrators_and_reporters_belong_to_checked_task_files_only(self):
@@ -5267,10 +6182,10 @@ class Reports(unittest.TestCase):
             cli.cmd_report(argparse.Namespace(target=o3))
         d = config.JOBS / "rt1" / out.getvalue().strip()
         job = jobs.load_job(d)
-        self.assertEqual((job["inputs"], job["parent"]), ([str(d / "facts.json"), t("d.md")], None))
+        self.assertEqual((job["inputs"], job["parent"]), ([t("d.md")], None))  # the task link, no facts.json path
         self.assertEqual((jobs.job_summary(d, job)["task_file"], jobs.job_summary(d, job)["task_files"]), ("d.md", ["d.md"]))
         self.assertTrue(job["task"].startswith("Canvas report of feat/sum at "))
-        self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [t("d.md")])
+        self.assertEqual(json.loads((d / "facts.json").read_text())["tasks"], [{"name": "d.md", "text": "# t\n"}])
 
     def test_concurrent_agent_reports_queue_one_job_and_rejected_or_incomplete_requests_retry(self):
         """Every `agent report` of a project holds the request lock from the duplicate check to `queued`: two processes
@@ -5371,15 +6286,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_a_head_gets_one_version_per_report_format(self):
         """A version published before formats (no format in its record: format 1) does not hold the head for format
-        2: `agent report` queues one more, which then holds it for requests and replies like any; retries keep the
-        per-format rule, and both versions stay published and listed."""
+        3: `agent report` queues one more, which then holds it for requests and replies like any; retries keep the
+        per-format rule, requests of an older format are neither continued nor built, and both versions stay
+        published and listed."""
         self._renderer()
         self._doubles()
         cfg, rec, _ = self._inputs("fm1")
         config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
         self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
         old = "20261224-000000-reporter-0f01"
-        self.assertEqual(self._publish(*self._reporter(cfg, rec, old, self._src()))[0], "done")  # a format-1 record
+        self.assertEqual(self._publish(*self._reporter(cfg, rec, old, self._src()))[0], "done")
+        req = config.REPORTS / "fm1" / "requests" / f"{old}.json"
+        req.write_text(json.dumps({**rec, "created": "2026-12-24T00:00:00"}))  # published before formats: format 1
         self.assertEqual(report.report_record("fm1", old)["format"], 1)
         old_pub = config.REPORTS / "fm1" / old
         old_files = {p: p.read_bytes() for p in old_pub.rglob("*") if p.is_file()}
@@ -5391,18 +6309,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         rid = again()
         self.assertTrue(report.RID.fullmatch(rid), rid)  # queued, not "already published"
         self.assertEqual((report.report_record("fm1", rid)["format"], cli.head_owner("fm1", "feat/sum", rec["head"]),
-                          cli.head_owner("fm1", "feat/sum", rec["head"], fmt=1)), (2, rid, old))
-        self.assertEqual(again(), rid)  # held by the format-2 request
+                          cli.head_owner("fm1", "feat/sum", rec["head"], fmt=1)), (3, rid, old))
+        self.assertEqual(again(), rid)  # held by the format-3 request
         legacy_retry = "20261224-000001-reporter-0f01"
         legacy_dir, legacy_job = self._reporter(cfg, rec, legacy_retry, self._src())
+        (config.REPORTS / "fm1" / "requests" / f"{legacy_retry}.json").write_text(json.dumps({**rec, "format": 2}))
         jobs.save_job(legacy_dir, {**legacy_job, "session": "legacy"})
         (legacy_dir / "status").write_text("failed")
-        with self.assertRaisesRegex(SystemExit, f"{old} holds this head"):
+        with self.assertRaisesRegex(SystemExit, "requested for report format 2; run `agent report` again"):
             cli.cmd_reply(argparse.Namespace(id=legacy_retry, message="again", inputs=[]))
+        self.assertEqual(self._publish(legacy_dir, legacy_job), (
+            "blocked", "requested for report format 2; run `agent report` again"))
+        self.assertEqual(pair.report_gate(legacy_dir, legacy_job), (
+            "skip", "requested for report format 2; run `agent report` again"))
         d = config.JOBS / "fm1" / rid
         facts = json.loads((d / "facts.json").read_text())
         self.assertEqual((facts["format"], facts["files"]),
-                         (2, [{"path": "calc.py", "added": 1, "removed": 1, "test": False}]))
+                         (3, [{"path": "calc.py", "added": 1, "removed": 1, "test": False}]))
         jobs.save_job(d, {**jobs.load_job(d), "session": "s"})
         (d / "status").write_text("failed")
         rid2 = again()  # a failed request does not hold the head
@@ -5412,16 +6335,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         (config.JOBS / "fm1" / rid2 / "status").write_text("cancelled")
         with contextlib.redirect_stdout(io.StringIO()):  # the format-1 version does not hold format 2's head
             cli.cmd_reply(argparse.Namespace(id=rid, message="again", inputs=[]))
-        (d / "result.md").write_text(f"Summary: r\n```json canvas-report\n{json.dumps(self._src())}\n```\nSTATUS: done\n")
+        (d / "result.md").write_text(f"Summary: r\n```json canvas-report\n{json.dumps(self._v3(self._src()))}\n```\n"
+                                     "STATUS: done\n")
         self.assertEqual(self._publish(d, jobs.load_job(d))[0], "done")
         self.assertEqual(again(), f"already published for {rec['head'][:12]}: {report.report_url('fm1', rid)}")
         self.assertEqual([v["id"] for v in report.report_versions("fm1", "feat/sum")["versions"]], [rid, old])
         self.assertEqual({p: p.read_bytes() for p in old_pub.rglob("*") if p.is_file()}, old_files)
-        req = config.REPORTS / "fm1" / "requests" / f"{old}.json"
-        for bad in ("2", 0, 3, True, 2.0, None):
-            with self.subTest(format=bad):
-                req.write_text(json.dumps({**rec, "format": bad}))
+        ids = [f"20261224-000000-reviewer-000{k}" for k in range(5)]
+        for bad in ({"format": "2"}, {"format": 0}, {"format": 4}, {"format": True}, {"format": 2.0}, {"format": None},
+                    {"format": 3}, {"format": 3, "pair": ids[:4]}, {"format": 3, "pair": ids[:4] + ids[:1]},
+                    {"format": 3, "pair": ids[:4] + ["../x"]}):  # format 3 needs five distinct stage ids
+            with self.subTest(record=bad):
+                req.write_text(json.dumps({**rec, **bad}))
                 self.assertIsNone(report.report_record("fm1", old))
+        req.write_text(json.dumps({**rec, "format": 3, "pair": ids}))
+        self.assertEqual(report.report_record("fm1", old)["pair"], ids)
         req.write_text(json.dumps({**rec, "format": 2}))
         self.assertEqual(report.report_record("fm1", old)["format"], 2)
 
@@ -5574,6 +6502,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self._doubles("deny", node)
         repo, base, _, git = self._repo("checkout [pb6]")
         cfg = self._project("pb6", repo)
+        x = "<x-hostile>"
+        git("checkout", "-q", "main")  # a file the branch deletes, with hostile text
+        (repo / "gone.txt").write_text(f"{x} [[C1|gone]] </pre>\n")
+        git("add", "gone.txt"); git("commit", "-qm", "a file to delete")
+        base = git("rev-parse", "HEAD")
+        git("checkout", "-q", "feat/sum"); git("rebase", "-q", "main"); git("rm", "-q", "gone.txt")
         omitted_path = "[[C1|literal]].txt"
         (repo / omitted_path).write_text("omitted\n")
         git("add", "--", omitted_path)
@@ -5582,7 +6516,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         rv = "20261224-000000-reviewer-00a6"
         d = self._job_dir("pb6", rv, {"id": rv, "project": "pb6", "role": "reviewer", "branch": "feat/sum", "harness": "codex",
                                       "model": "m", "started": "2026-12-24T00:00:00"}, "done")
-        x = "<x-hostile>"
         (d / "result.md").write_text(f"Summary: x\n- [F1] major {x} `calc.py:2`\nSTATUS: done\n")
         both = {"en": f"{x} en.", "uk": f"{x} uk."}
         owner = {"en": "owner", "uk": "власник"}
@@ -5595,31 +6528,55 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                              {"from": "build", "to": "page", "label": {"en": "renders", "uk": "будує"}},
                              {"from": "page", "to": "build", "label": "<foreignObject>"}]}
         title = lambda en, uk: {"en": f"{en} {x}", "uk": uk}
+        rid = "20261224-000000-reporter-00a6"
+        self._pair(cfg, rec, rid)  # P1, P2 in calc.py (P1's text tries a renderer link), P3 in README.md, S1–S3
+        item = lambda k, i, sec, refs=(): {"id": k, "kind": "comment", "section": sec, "item": i, "text": both,
+                                           "refs": list(refs)}
         src = {"title": x, "blocks": [
-            {"id": "E1", "kind": "explain", "title": x, "meta": x, "text": both, "refs": ["C1"]},
-            {"id": "E2", "kind": "explain", "title": title("How it fits", "Як це пов'язано"), "text": both,
-             "diagram": diagram},
-            {"id": "C1", "kind": "code", "path": "calc.py", "lines": [[1, 2]], "title": x, "note": x},
-            {"id": "E3", "kind": "explain", "title": title("Risks", "Ризики"), "text": both, "refs": ["C1:2"]},
-            {"id": "T1", "kind": "text", "title": x, "content": x, "note": x},
-            {"id": "K1", "kind": "comment", "finding": f"{rv}#F1", "label": x, "text": both, "refs": ["C1:2"]},
-            {"id": "E4", "kind": "explain", "title": title("Process", "Процес"), "text": both,
+            {"id": "E1", "kind": "explain", "section": "description", "title": x, "meta": x, "text": both, "refs": ["C1"]},
+            {"id": "E2", "kind": "explain", "section": "description", "title": title("How it fits", "Як це пов'язано"),
+             "text": both, "diagram": diagram},
+            {"id": "C1", "kind": "code", "section": "description", "path": "calc.py", "lines": [[1, 2]], "title": x,
+             "note": x},
+            {"id": "C2", "kind": "code", "section": "description", "path": "gone.txt", "lines": [[1, 1]]},
+            {"id": "E3", "kind": "explain", "section": "problems", "title": title("Not verified", "Не перевірено"),
+             "text": both, "refs": ["C1:2"]},
+            {"id": "K1", "kind": "comment", "section": "problems", "finding": f"{rv}#F1", "label": x, "text": both,
+             "refs": ["C1:2"]},
+            item("K2", "P1", "problems", ["C1:2"]), item("K3", "P2", "problems", ["C1"]), item("K4", "P3", "problems"),
+            item("K5", "S1", "suggestions"), item("K6", "S2", "suggestions"), item("K7", "S3", "suggestions"),
+            {"id": "T1", "kind": "text", "section": "tests", "title": x, "content": x, "note": x},
+            {"id": "E4", "kind": "explain", "section": "appendix", "title": title("Process", "Процес"), "text": both,
              "not_shown": [{"path": omitted_path, "why": f'{x} data-ref="E1" {repo}'}]}],
             "tours": [{"id": "review", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": [b]}
-                                                             for b in ("E1", "E2", "C1", "E3", "T1")]}],
-            "arrange": {"columns": [["E1", "E2", "C1", "E3", "T1", "K1", "E4"]]}}
-        rid = "20261224-000000-reporter-00a6"
+                                                             for b in ("E1", "E2", "C1", "K2", "T1")]}],
+            "arrange": {"columns": [["E1", "E2", "C1", "C2"], ["E3", "K1", "K2", "K3", "K4"], ["K5", "K6", "K7", "T1"],
+                                    ["E4"]]}}
         status, msg = self._publish(*self._reporter(cfg, rec, rid, src))
         self.assertEqual(status, "done", msg)
         for lang in ("en", "uk"):
             doc = json.loads((config.REPORTS / "pb6" / rid / lang / "review.json").read_text())
-            self.assertEqual([b["id"] for b in doc["blocks"]], ["E1", "E2", "C1", "E3", "T1", "K1", "E4"])
-            self.assertEqual([s["focus"] for s in doc["tours"][0]["steps"]], [["E1"], ["E2"], ["C1"], ["E3"], ["T1"]])
-            svg = self._svg(doc["blocks"][1]["html"])
+            self.assertEqual([b["id"] for b in doc["blocks"]], ["Z1", "E1", "E2", "C1", "Z101", "C2", "Z2", "E3", "K1",
+                                                               "K2", "K3", "K4", "Z3", "K5", "K6", "K7", "Z4", "T1",
+                                                               "Z5", "E4"])
+            self.assertEqual([s["focus"] for s in doc["tours"][0]["steps"]],
+                             [["E1"], ["E2"], ["C1", "Z101"], ["K2"], ["T1"]])
+            z1, c2 = self._b(doc, "Z101"), self._b(doc, "C2")  # calc.py's old line 2; the deleted file at base
+            self.assertEqual((z1["title"], z1["html"]), ({"en": "Diff of calc.py", "uk": "Зміни в calc.py"}[lang],
+                                                         "<pre>1 1   def add(a, b):\n2   -     return a - b\n"
+                                                         "  2 +     return a + b</pre>"))
+            self.assertEqual((c2["stamp"], c2["segments"]), (base[:12], [{"start": 1, "lines": [
+                {"n": 1, "text": f"- {x} [[C1|gone]] </pre>", "added": False}]}]))
+            svg = self._svg(self._b(doc, "E2")["html"])
             texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in svg.iter("text")]  # a node's lines
             self.assertLessEqual({report._text(v, "", lang) for v in labels.values()} | {x, "<foreignObject>"},
                                  set(texts))
-            appendix = doc["blocks"][-1]["html"]
+            k2 = self._b(doc, "K2")  # the stage's text is literal; the names come from the stage jobs' runs
+            self.assertIn("sign &lt;b&gt;&#91;&#91;C1|x&#93;&#93;&lt;/b&gt;", k2["html"])
+            self.assertNotIn("[[", k2["html"])
+            self.assertEqual((doc["authors"][k2["author"]]["name"], k2["badge"]),
+                             ("reviewer.main · codex/gpt-6.2-sol", "major · agreed"))
+            appendix = self._b(doc, "E4")["html"]
             for raw in ("[[", 'data-ref="', x):
                 self.assertNotIn(raw, appendix)
             item = ET.fromstring(f"<root>{appendix}</root>").find("ul/li")
@@ -5635,9 +6592,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
             pos, auto = json.loads(r.stdout)  # the page's own layout, as the reader's browser runs it
-            column = src["arrange"]["columns"][0]
-            self.assertEqual((set(pos), {pos[b]["x"] for b in column}), (set(column), {0}))
-            self.assertEqual(sorted(column, key=lambda b: pos[b]["y"]), column)  # read top to bottom, in this order
+            cols = doc["arrange"]["columns"]
+            self.assertEqual(set(pos), {b for c in cols for b in c})
+            for c in cols:  # each column read top to bottom, in this order; the columns left to right
+                self.assertEqual((len({pos[b]["x"] for b in c}), sorted(c, key=lambda b: pos[b]["y"])), (1, c))
+            self.assertEqual(sorted(cols, key=lambda c: pos[c[0]]["x"]), cols)
             self.assertLess(auto["E4"]["y"], auto["C1"]["y"])  # without arrange: every explain block above the code
 
     # The page's frontend with its autoLayout exposed, run on the page's DATA with stand-in block sizes (a browser
@@ -5650,7 +6609,7 @@ try { new Function(page.slice(js, page.indexOf("</script>", js)).replace("(() =>
   "(() => { globalThis.layout = autoLayout;"))(); } catch (e) { /* the page's start needs a document */ }
 const ids = DATA.blocks.map((b) => b.id);
 const input = {blocks: DATA.blocks, targets: [], groups: DATA.groups || {}, live: new Set(ids),
-  metrics: Object.fromEntries(ids.map((id, i) => [id, {w: 480 + 60 * i, h: 360 - 30 * i}]))};
+  metrics: Object.fromEntries(ids.map((id, i) => [id, {w: 480 + 60 * (i % 10), h: 360 - 30 * (i % 10)}]))};
 console.log(JSON.stringify([globalThis.layout({...input, arrange: DATA.arrange}), globalThis.layout(input)]));
 """
 

@@ -1,5 +1,6 @@
 """Canvas reports (context-canvas): the pinned renderer, the reporter's checked input, restricted builds and
 immutable versions under state/reports. Builds run in a server thread; the web UI serves published pages only."""
+import bisect
 import contextlib
 import hashlib
 import html
@@ -32,7 +33,7 @@ from .web import *  # noqa: F401,F403
 from .web import _git_capped, _is_partial_clone
 
 RENDERER, LANGS = "canvas-build.mjs", ("en", "uk")
-REPORT_FORMAT = 2  # 2: a PR review (description, diagrams, coverage); a head may be reported once more per new format
+REPORT_FORMAT = 3  # 3: sections, removed lines, review and suggestion pairs; a head is reported once more per new format
 OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 ID = re.compile(r"[A-OQ-Z]\d{1,4}", re.ASCII)  # renderer block ids; P is the reader's pins
 TARGET = re.compile(r"([A-OQ-Z]\d{1,4})(?::[1-9]\d{0,6}(?:-[1-9]\d{0,6})?)?", re.ASCII)
@@ -42,27 +43,57 @@ OUTCOMES = ("fixed", "accepted", "rejected", "deferred", "duplicate")
 # The reporter's fields per block kind, from the renderer audit (step 0): file-backed fields (file, sources, string
 # layout, images), raw html, ref labels, author colours and segment labels never reach the renderer. An explain block
 # may list the changed files it does not show (not_shown), as literal text, and carry a diagram spec the server draws.
-FIELDS = {"explain": {"id", "kind", "title", "meta", "text", "refs", "width", "not_shown", "diagram"},
-          "comment": {"id", "kind", "finding", "label", "text", "refs", "width"},
-          "code": {"id", "kind", "path", "lines", "title", "note", "width"},
-          "text": {"id", "kind", "content", "title", "note", "width"}}
+FIELDS = {"explain": {"id", "kind", "section", "title", "meta", "text", "refs", "width", "not_shown", "diagram"},
+          "comment": {"id", "kind", "section", "finding", "item", "label", "text", "refs", "width"},
+          "code": {"id", "kind", "section", "path", "lines", "title", "note", "width"},
+          "text": {"id", "kind", "section", "content", "title", "note", "width"}}
+# Format 3: every reporter block belongs to one section, in this order; the server puts a heading (Z1–Z5) at each start.
+SECTIONS = ("description", "problems", "suggestions", "tests", "appendix")
+HEADINGS = {"description": ("PR description", "Опис PR"), "problems": ("Potential problems", "Можливі проблеми"),
+            "suggestions": ("Suggestions", "Пропозиції"), "tests": ("Tests", "Тести"), "appendix": ("Appendix", "Додаток")}
 
 
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _read_regular(f, limit, base):
-    """Bytes of a regular file below `base`, reached without any symlink under it, at most `limit`; else OSError."""
+def locations(text):
+    """The files a finding's text names as `path:line` (LOC), each once in order: build_docs needs a ref for each."""
+    return list(dict.fromkeys(LOC.findall(text or "")))
+
+
+def finding_fact(f):
+    """A ledger finding in the reporter's facts; locations come from its whole text and stay whole when fit() cuts it."""
+    return {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
+                                                                 "commits", "commits_exact")}, "locations": locations(f["text"])}
+
+
+def _read_regular(f, limit, base, single=False):
+    """Bytes of a regular file below `base`, reached without any symlink under it, at most `limit` (single: and no
+    other hard link to it); else OSError."""
     if Path(os.path.realpath(f)) != base.resolve() / f.relative_to(base):
         raise OSError(f"{f.name}: reached through a symlink")
     with os.fdopen(os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as h:
-        if not stat.S_ISREG(os.fstat(h.fileno()).st_mode):
-            raise OSError(f"{f.name} is not a regular file")
+        st = os.fstat(h.fileno())
+        if not stat.S_ISREG(st.st_mode) or single and st.st_nlink != 1:
+            raise OSError(f"{f.name} is not a regular file" + " of its own" * single)
         data = h.read(limit + 1)
     if len(data) > limit:
         raise OSError(f"{f.name} is too large")
     return data
+
+
+def write_new(p, text):
+    """Replace p by a new file in one rename: written to a fresh temporary file of the same folder (O_EXCL: never a
+    file or link someone left there), so a link at p is replaced, never written through."""
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, p)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def canvas_pin():
@@ -184,11 +215,16 @@ def blob_lines(repo, head, path):
     return lines[:-1] if lines[-1] == "" else lines
 
 
-def added_lines(repo, base, head, path):
-    """Line numbers at head that base..head added or changed in path."""
-    out = _git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", base, head, "--", path], 4 << 20)
-    return {int(a) + i for a, n in re.findall(rb"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", out or b"", re.M)
-            for i in range(int(n or 1))}
+def diff_hunks(repo, base, head, path):
+    """[(a, b, c, d)] of base..head in path, top to bottom: each hunk @@ -a,b +c,d @@ replaces base lines a…a+b-1
+    by head lines c…c+d-1 (no context, no renames); None when git fails, its output is capped or the diff is binary
+    (the changes are unknown: never shown as none)."""
+    out = _git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", base, head, "--",
+                      path], 4 << 20)
+    if out is None or re.search(rb"^Binary files ", out, re.M):
+        return None
+    return [tuple(int(x or 1) for x in h)
+            for h in re.findall(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", out, re.M)]
 
 
 def changed_files(repo, base, head):
@@ -347,9 +383,11 @@ def _ledger(f, lang, project):
 
 
 def branch_jobs(project, rec):
-    """The jobs a report presents: every job that ran on the branch."""
+    """The jobs a report presents: every job that ran on the branch, except the stages of report requests (their
+    results are problems and suggestions, never findings or task results)."""
     jobs = _load(project)
-    return [(JOBS / project / i, jobs[i]) for i in sorted(jobs) if job_branch(project, jobs[i]) == rec["branch"]]
+    return [(JOBS / project / i, jobs[i]) for i in sorted(jobs) if job_branch(project, jobs[i]) == rec["branch"]
+            and not (isinstance(jobs[i].get("parent"), str) and RID.fullmatch(jobs[i]["parent"]))]
 
 
 def report_tasks(project, pairs, root=None):
@@ -360,6 +398,50 @@ def report_tasks(project, pairs, root=None):
                                       for i in (x.name, j.get("parent")) if isinstance(i, str)})
     orchs = [jobs[i] for i in ids if (jobs.get(i) or {}).get("role") == "orchestrator"]
     return list(dict.fromkeys(f for j in orchs for f in project_job_tasks(project, j)))
+
+
+INLINE_MAX = 256 << 10  # UTF-8 bytes of the JSON one prompt carries (pair.fit): every harness gets its prompt through
+#                         the command line, which with the environment must stay under ARG_MAX (macOS: 1 MiB)
+EXCERPTS_MAX = 96 << 10  # UTF-8 bytes of task files and job results that `agent report` keeps, all of them together
+CUT = "[… {} bytes cut …]"
+
+
+def fair_caps(sizes, total):
+    """Fair caps for sizes that add up to at most total: the smallest stay whole, the largest get equal shares."""
+    caps, left = [0] * len(sizes), total
+    for n, i in enumerate(sorted(range(len(sizes)), key=lambda i: sizes[i])):
+        caps[i] = min(sizes[i], left // (len(sizes) - n))
+        left -= caps[i]
+    return caps
+
+
+def clip_bytes(s, cap):
+    """s cut to at most cap UTF-8 bytes (or to the marker alone), head and tail kept, the marker saying how much."""
+    b = s.encode("utf-8", "surrogatepass")
+    if len(b) <= cap:
+        return s
+    half = max(cap - len(CUT.format(len(b)).encode()) - 2, 0) // 2
+    head, tail = b[:half].decode("utf-8", "ignore"), b[len(b) - half:].decode("utf-8", "ignore")
+    return f"{head}\n{CUT.format(len(b) - len(head.encode()) - len(tail.encode()))}\n{tail}"
+
+
+def report_excerpts(pairs, tasks, forms):
+    """facts.json's tasks [{name, text}] and results [{job, role, text}]: the checked task files and the results of the
+    branch jobs (pairs), read here as regular files below the hub (never through a link), local paths scrubbed; beyond
+    EXCERPTS_MAX bytes in all, the longest are cut to a fair share, head and tail kept. The reporter gets them in its
+    prompt and reads no file outside its checkout."""
+    items = [({"name": Path(f).name}, Path(f)) for f in tasks] + \
+        [({"job": d.name, "role": j.get("role")}, d / "result.md") for d, j in pairs if j.get("role") != "reporter"]
+    texts = {}
+    for n, (_, f) in enumerate(items):
+        try:
+            texts[n] = scrub(_read_regular(f, 4 << 20, HOME).decode("utf-8", "replace"), forms)
+        except (OSError, ValueError):  # missing, a link, too large, or outside the hub: left out
+            pass
+    caps = fair_caps([len(t.encode()) for t in texts.values()], EXCERPTS_MAX)
+    texts = {n: clip_bytes(t, cap) for (n, t), cap in zip(texts.items(), caps, strict=True)}
+    out = [{**m, "text": texts[n]} for n, (m, _) in enumerate(items) if n in texts]
+    return [x for x in out if "name" in x], [x for x in out if "job" in x]
 
 
 def branch_findings(project, rec):
@@ -383,14 +465,15 @@ def _linked(k, known):
     return s if _out(known[k]) == "duplicate" and isinstance(s, str) and s in known and s != k else None
 
 
-def _check_blocks(blocks, known):
+def _check_blocks(blocks, known, items):
     _need(isinstance(blocks, list) and 0 < len(blocks) <= 120, "blocks", "1 to 120 blocks")
     for i, b in enumerate(blocks):
         at, refs = f"blocks[{i}]", b.get("refs", []) if isinstance(b, dict) else []
         kind = b.get("kind") if isinstance(b, dict) else None
         _need(isinstance(kind, str) and kind in FIELDS, f"{at}.kind", "explain, comment, code or text")
         _keys(b, FIELDS[kind], at)
-        _need(isinstance(b.get("id"), str) and ID.fullmatch(b["id"]), f"{at}.id", "a capital letter (not P) and a number")
+        _need(isinstance(b.get("id"), str) and ID.fullmatch(b["id"]) and b["id"][0] != "Z", f"{at}.id",
+              "a capital letter (not P or Z: the reader's pins, the server's blocks) and a number")
         _need(b.get("width", "wide") == "wide" or type(b["width"]) is int and 200 <= b["width"] <= 2400, f"{at}.width",
               '"wide" or 200 to 2400')
         _need(isinstance(refs, list) and all(isinstance(r, str) and TARGET.fullmatch(r) for r in refs),
@@ -409,15 +492,19 @@ def _check_blocks(blocks, known):
             _keys(e, ("path", "why"), f"{at}.not_shown[{j}]")
             _need(isinstance(e.get("path"), str) and 0 < len(e["path"]) <= 300, f"{at}.not_shown[{j}].path",
                   "a changed file's path, or a folder ending in /, of 1 to 300 characters")
+        _need(b.get("section") in SECTIONS, f"{at}.section", ", ".join(SECTIONS))
+        _need("item" not in b or isinstance(b["item"], str) and b["item"] in items and "finding" not in b,
+              f"{at}.item", "a problem or suggestion of this report (P1, S1, as in facts.json), without finding")
     _need(len({b["id"] for b in blocks}) == len(blocks), "blocks", "a block id is used twice")
     _need(sum("not_shown" in b for b in blocks) <= 1, "blocks", "one block at most lists not_shown")
     card = {}
     for i, b in enumerate(blocks):
-        for k in _ids(b):
-            _need(k not in card, "blocks", "a finding has more than one card")
+        for k in _ids(b) + ([b["item"]] if "item" in b else []):
+            _need(k not in card, "blocks", "a finding, problem or suggestion has more than one card")
             card[k] = i
-    missing = [k for k in known if k not in card]
-    _need(not missing, "blocks", f"every finding needs exactly one card; missing: {', '.join(missing[:5])}")
+    missing = [k for k in [*known, *items] if k not in card]
+    _need(not missing, "blocks", f"every finding, problem and suggestion needs exactly one card; missing: "
+          f"{', '.join(missing[:5])}")
     for i, b in enumerate(blocks):  # a primary first; duplicates join it, settled findings may share a card
         ids, at = _ids(b), f"blocks[{i}].finding"
         heads = [known[k] for k in ids if _out(known[k]) != "duplicate"]
@@ -430,30 +517,140 @@ def _check_blocks(blocks, known):
             _need(s is None or card.get(s) == i, at, f"{k} is a duplicate of {s}: list it on that finding's card")
 
 
+def _check_sections(blocks, arr, known, implicit=False):
+    """Sections: the columns, read left to right, follow SECTIONS (implicit: the server's one column in the blocks'
+    order, refused at blocks[i].section); an open or deferred finding and a problem go to problems, other findings to
+    the appendix, a suggestion to suggestions, and every card there carries one of them (the reporter adds no problem
+    of its own); description, tests and appendix are never empty. Every block is in one column or beside a block of
+    its own section (near). Refs may cross sections."""
+    sec = {b["id"]: SECTIONS.index(b["section"]) for b in blocks}
+    for i, b in enumerate(blocks):
+        at, ids = f"blocks[{i}]", _ids(b)
+        want = ids and ("problems" if _out(known[ids[0]]) in ("open", "deferred") else "appendix") or \
+            "item" in b and ("problems" if b["item"][0] == "P" else "suggestions")
+        _need(not want or b["section"] == want, f"{at}.section", f"{want} for this card (open and deferred findings and "
+              "problems: problems; other findings: appendix; suggestions: suggestions)")
+        _need(want or b["kind"] != "comment" or b["section"] not in ("problems", "suggestions"), f"{at}.item",
+              "a card in problems or suggestions carries a finding or an item")
+    for s in ("description", "tests", "appendix"):
+        _need(any(b["section"] == s for b in blocks), "blocks", f"section {s} needs at least one block")
+    near, seen, last, idx = arr.get("near", {}), set(), 0, {b["id"]: i for i, b in enumerate(blocks)}
+    for c, col in enumerate(arr["columns"]):
+        for k, x in enumerate(col):
+            at = f"arrange.columns[{c}][{k}]"
+            _need(x in sec and x not in seen and x not in near, at, "a block of the report, listed once, not a near key")
+            _need(sec[x] >= last, f"blocks[{idx[x]}].section" if implicit else at, (
+                "without arrange.columns the blocks, in their order," if implicit else "the columns, read left to right,")
+                + " follow the section order: " + ", ".join(SECTIONS))
+            seen.add(x)
+            last = sec[x]
+    for k, t in near.items():
+        _need(sec.get(k, -1) == sec.get(TARGET.fullmatch(t)[1]), f"arrange.near.{k}", "a block beside a block of its "
+              "own section")
+    missing = [x for x in sec if x not in seen and x not in near]
+    _need(not missing, "arrange.columns", f"every block is in a column or near one; missing: {', '.join(missing[:5])}")
+
+
+def _place(cols, sec, after):
+    """Columns of block ids with the server's blocks added: each section's heading (Z1–Z5) before its first block (a
+    section without blocks: before the next one's first, or at the end) and companions after their code block."""
+    cur, out = -1, []
+    for col in cols:
+        out.append([])
+        for x in col:
+            while cur < sec[x]:
+                cur += 1
+                out[-1].append(f"Z{cur + 1}")
+            out[-1] += [x, *after.get(x, [])]
+    if out:
+        out[-1] += [f"Z{k + 1}" for k in range(cur + 1, len(SECTIONS))]
+    return out
+
+
+def _headings(blocks, pair, lang):
+    """The section headings Z1–Z5, server text only: what each section holds, whether the review and suggestion
+    stages are available (with the reason), and what an empty problems section means."""
+    uk, rv, sg = lang == "uk", pair["review"], pair["suggestions"]
+    say = lambda en, ua: ua if uk else en
+    n, m = len(rv.get("problems", [])), len(sg.get("items", []))
+    text = {"description": say("What the PR changes and why, how it works, and the review tour.",
+                               "Що змінює PR і чому, як це працює, і тур рецензування."),
+            "problems": (say(f"The PR review is not available ({rv.get('why')}).", f"Рецензія PR недоступна "
+                             f"({rv.get('why')}).") if not rv["available"] else say(
+                f"The PR review pair found {n} potential problem(s); each card names who proposed and who answered it.",
+                f"Пара рецензентів знайшла можливих проблем: {n}; на кожній картці — хто запропонував і хто відповів."))
+            + ("" if any(b["section"] == "problems" and b["kind"] == "comment" for b in blocks)
+               else say(" No open problems.", " Відкритих проблем немає.")),
+            "suggestions": say(f"Suggestions are not available ({sg.get('why')}).", f"Пропозиції недоступні "
+                               f"({sg.get('why')}).") if not sg["available"] else say(
+                f"{m} suggestion(s) of the architect pair, each answered by a reviewer.",
+                f"Пропозицій пари архітекторів: {m}; на кожну відповів рецензент.") if m else say(
+                "No suggestions.", "Пропозицій немає."),
+            "tests": say("What covers which part, and what was run.", "Що покриває яку частину і що запускали."),
+            "appendix": say("Settled findings and the process.", "Закриті зауваження і процес.")}
+    return {f"Z{k + 1}": {"id": f"Z{k + 1}", "kind": "explain", "title": HEADINGS[s][uk], "width": "wide",
+                          "html": f"<p>{_lit(text[s])}</p>"} for k, s in enumerate(SECTIONS)}
+
+
 def _code(blocks, repo, base, head):
-    """{block id: path and segments} frozen from git at head, with the lines base..head added marked."""
-    code, total = {}, 0
+    """({block id: path, stamp and segments}, {block id: its inline diff rows}) frozen from git. A file at head has the
+    lines base..head added marked; removed lines inside or at the edge of its ranges (a hunk's removals sit before
+    the head line after them; a point two ranges share goes to the one starting there) make the rows of its diff:
+    base number, head number, -/+/space, text. A file the branch deleted (none at head, a changed file, text at base)
+    is numbered at base, every line prefixed "- ". Removed lines count toward the budgets, head lines once."""
+    code, diffs, total, files = {}, {}, 0, None
     for i, b in enumerate(blocks):
         if b["kind"] != "code":
             continue
         at, p, rs = f"blocks[{i}]", b.get("path"), b.get("lines")
         _need(isinstance(p, str) and len(p) <= 300 and re.fullmatch(r"[A-Za-z0-9_.+@-]+(/[A-Za-z0-9_.+@-]+)*", p)
               and not {".", ".."} & set(p.split("/")), f"{at}.path", "a relative path inside the repository")
-        lines = blob_lines(repo, head, p)
-        _need(lines is not None, f"{at}.path", f"is not a regular UTF-8 file of at most 1 MiB at {head[:12]}")
+        lines, deleted = blob_lines(repo, head, p), False
+        if lines is None and _git(repo, ["ls-tree", "--end-of-options", head, "--", p], 4096) == b"":
+            files = changed_files(repo, base, head) if files is None else files
+            if p in {f["path"] for f in files or []}:
+                lines, deleted = blob_lines(repo, base, p), True
+        _need(lines is not None, f"{at}.path", f"is not a regular UTF-8 file of at most 1 MiB at {head[:12]}, nor such "
+              f"a file at {base[:12]} that the branch deleted")
         _need(isinstance(rs, list) and 0 < len(rs) <= 8 and all(
             isinstance(r, list) and len(r) == 2 and all(type(n) is int for n in r) and 1 <= r[0] <= r[1] < r[0] + 200
             for r in rs) and all(x[1] < y[0] for x, y in zip(rs, rs[1:], strict=False)), f"{at}.lines",
             "1 to 8 ranges [from, to], top to bottom, at most 200 lines each")
-        _need(rs[-1][1] <= len(lines), f"{at}.lines", f"past the end of the file ({len(lines)} lines at {head[:12]})")
-        length = sum(z - a + 1 for a, z in rs)
-        _need(length <= 200, f"{at}.lines", "at most 200 lines across the block's ranges")
+        stamp = base if deleted else head
+        _need(rs[-1][1] <= len(lines), f"{at}.lines", f"past the end of the file ({len(lines)} lines at {stamp[:12]})")
+        hunks = [] if deleted else diff_hunks(repo, base, head, p)
+        _need(hunks is not None, f"{at}.path", f"its changes since {base[:12]} cannot be read (git failed, or the diff "
+              "is too large or binary): list it in not_shown")
+        added = {c + j for _, _, c, d in hunks for j in range(d)}
+        gone = {c if d else c + 1: range(a, a + n) for a, n, c, d in hunks if n}
+        pts = [[q for q in gone if a <= q <= z + 1 and q != nxt]
+               for (a, z), nxt in zip(rs, [r[0] for r in rs[1:]] + [0], strict=True)]
+        length = sum(z - a + 1 for a, z in rs) + sum(len(gone[q]) for ps in pts for q in ps)
+        _need(length <= 200, f"{at}.lines", "at most 200 lines across the block's ranges, removed lines included")
         total += length
-        _need(len(code) < 60 and total <= 4000, at, "past the budget of 60 code blocks and 4000 code lines")
-        added = added_lines(repo, base, head, p)
-        code[b["id"]] = {"path": p, "segments": [{"start": a, "lines": [
-            {"n": n, "text": lines[n - 1], "added": n in added} for n in range(a, z + 1)]} for a, z in rs]}
-    return code
+        _need(len(code) < 60 and total <= 4000, at, "past the budget of 60 code blocks and 4000 code lines (removed "
+              "lines included)")
+        code[b["id"]] = {"path": p, "stamp": stamp[:12], "segments": [{"start": a, "lines": [
+            {"n": n, "text": "- " * deleted + lines[n - 1], "added": n in added} for n in range(a, z + 1)]}
+            for a, z in rs]}
+        if any(pts):
+            old = blob_lines(repo, base, p)
+            _need(old is not None, f"{at}.path", f"removes lines, but is not a regular UTF-8 file of at most 1 MiB at "
+                  f"{base[:12]}: list it in not_shown")
+            ends = [c + d if d else c + 1 for _, _, c, d in hunks]  # the first head line after each hunk
+            shift = [0] + [(a + n if n else a + 1) - e for (a, n, _, _), e in zip(hunks, ends, strict=True)]
+            w = len(str(max(len(lines), len(old))))
+            row = lambda bn, hn, m, t, w=w: f"{bn:>{w}} {hn:>{w}} {m} {t}"
+            rows = []
+            for (a, z), ps in zip(rs, pts, strict=True):
+                rows += ["⋯"] if rows else []
+                for n in range(a, z + 2):
+                    rows += [row(o, "", "-", old[o - 1]) for o in (gone[n] if n in ps else ())]
+                    if n <= z:  # an unchanged line n is base line n + the shift of the last hunk before it
+                        rows.append(row("", n, "+", lines[n - 1]) if n in added else row(
+                            n + shift[bisect.bisect_right(ends, n)], n, " ", lines[n - 1]))
+            diffs[b["id"]] = rows
+    return code, diffs
 
 
 def _coverage(blocks, repo, base, head):
@@ -693,14 +890,28 @@ def _diagram(d, at, lang):
     return "".join(o + texts) + "</svg>", W + 40
 
 
-def _block(b, i, lang, code, known, akeys, project, head):
-    ids = _ids(b)
+def _item(it, lang):
+    """An item card's server lines: the problem or suggestion as the stage proposed it, then who proposed, corrected
+    and answered it (names from the jobs' records). Model text is literal: escaped, no renderer link can form."""
+    en, v = lang == "en", {"agree": ("agreed by", "погодився"), "dispute": ("disputed by", "заперечив")}
+    where = (it.get("path") or it.get("area")) + (":{}-{}".format(*it["lines"]) if it.get("lines") else "")
+    by = [("proposed by " if en else "запропонував ") + it["proposed_by"]]
+    if it.get("corrected_by"):
+        by.append(("corrected by " if en else "виправив ") + f"{it['corrected_by']}: {it['correction']}")
+    by.append(f"{v[it['verdict']][not en]} {it['verdict_by']}: {it['reason']}" if it.get("verdict") in v
+              else "not reviewed" if en else "не перевірено")
+    return (f"<p><b>{_lit(it['id'])}</b> <code>{_lit(where)}</code> {_lit(it['what'])}</p><p>{_lit(it['why'])}</p>",
+            f"<p><i>{_lit(' · '.join(by))}</i></p>")
+
+
+def _block(b, i, lang, code, known, items, akeys, project):
+    ids, it = _ids(b), items.get(b.get("item"))
     fs = [known[k] for k in ids]
     f, group = fs[0] if fs else None, sum(_out(x) != "duplicate" for x in fs) > 1
     at, o = f"blocks[{i}]", {k: b[k] for k in ("id", "kind", "width", "refs") if k in b}
     o.update({k: _text(b[k], f"{at}.{k}", lang) for k in ("title", "meta", "label", "note") if k in b})
     if b["kind"] == "code":
-        o.update(code[b["id"]], stamp=head[:12], lang={".py": "py", ".md": "md"}.get(Path(b["path"]).suffix, "text"))
+        o.update(code[b["id"]], lang={".py": "py", ".md": "md"}.get(Path(b["path"]).suffix, "text"))
     elif b["kind"] == "text":
         o["content"] = _text(b.get("content"), f"{at}.content", lang, limit=4000)
     else:
@@ -718,8 +929,14 @@ def _block(b, i, lang, code, known, akeys, project, head):
             e.get("why"), f"{at}.not_shown[{j}].why", lang, limit=300)) + "</li>" for j, e in enumerate(b["not_shown"])) \
             + "</ul>"
     if b["kind"] == "comment":  # author and badge come from the server; names sanitised, no colours
-        o["author"] = akeys.setdefault(_who(f), f"a{len(akeys) + 1}") if f and not group else "reporter"
-    if len(fs) > 1:  # a group of settled findings (badge: their one outcome, if shared) or a primary and duplicates
+        who = it["proposed_by"] if it else _who(f) if f and not group else None  # a stage's label is kept whole
+        o["author"] = akeys.setdefault(who, f"a{len(akeys) + 1}") if who else "reporter"
+    if it:
+        kind, verdict = it.get("severity") or it.get("effort"), {"agree": "agreed", "dispute": "disputed"}
+        head_html, tail = _item(it, lang)
+        o.update(badge=f"{kind} · {verdict.get(it.get('verdict'), 'not reviewed')}",
+                 label=o.get("label") or f"{it['id']} · {kind}", html=head_html + o["html"] + tail)
+    elif len(fs) > 1:  # a group of settled findings (badge: their one outcome, if shared) or a primary and duplicates
         n, outs = len(fs), {_out(x) for x in fs} - {"duplicate"}
         o.update(badge=(f"{min(outs)} · " if len(outs) == 1 else "") + f"{n} findings" if group
                  else f"{f['severity']} · {_out(f)}",
@@ -732,48 +949,85 @@ def _block(b, i, lang, code, known, akeys, project, head):
     return o
 
 
-def _tour(t, i, lang):
+def _tour(t, i, lang, comp):
+    """A tour; a step that focuses a code block also focuses that block's diff companion (comp) as a whole block."""
+    ids = lambda s: dict.fromkeys(x[0] if isinstance(x, list) else TARGET.fullmatch(x)[1] for x in s["focus"])
     steps = [{"caption": _text(s.get("caption"), f"tours[{i}].steps[{k}].caption", lang, both=True),
-              "focus": s["focus"], **{x: _text(s[x], f"tours[{i}].steps[{k}].{x}", lang) for x in ("title", "note")
-                                      if x in s}} for k, s in enumerate(t["steps"])]
+              "focus": s["focus"] + [comp[x] for x in ids(s) if x in comp and comp[x] not in s["focus"]],
+              **{x: _text(s[x], f"tours[{i}].steps[{k}].{x}", lang) for x in ("title", "note") if x in s}}
+             for k, s in enumerate(t["steps"])]
     return {"id": t["id"], **({"title": _text(t["title"], f"tours[{i}].title", lang)} if "title" in t else {}),
             "steps": steps}
 
 
-def build_docs(src, findings, cfg, rec, forms, private):
+def build_docs(src, findings, cfg, rec, forms, private, pair=None):
     """{lang: the renderer's input}, rebuilt from the reporter's block through the allowlist (nothing is copied
-    through): code frozen from git at the recorded head, finding cards filled from the ledger, every string scrubbed
-    and checked for private names, every changed non-test file shown or listed. Raises Refused(field) before any
-    renderer process starts."""
+    through): code frozen from git at the recorded head, finding cards filled from the ledger, problem and suggestion
+    cards from the stage jobs (pair: pair_facts), sections with the server's headings in one reading order, every
+    string scrubbed and checked for private names, every changed non-test file shown or listed. Raises
+    Refused(field) before any renderer process starts."""
     _keys(src, ("title", "blocks", "tours", "layout", "arrange"), "top level")
+    _need("layout" not in src, "layout", "not in report format 3: arrange.columns sets the reading order")
+    pair = pair or {k: {"available": False, "why": "not run"} for k in ("review", "suggestions")}
+    items = {x["id"]: x for x in pair["review"].get("problems", []) + pair["suggestions"].get("items", [])}
     blocks, known = src.get("blocks"), {f"{f['job']}#{f['ref']}": f for f in findings}
-    _check_blocks(blocks, known)
-    code = _code(blocks, cfg["repo"], rec["base"], rec["head"])
+    _check_blocks(blocks, known, items)
+    arr = src.get("arrange", {})
+    implicit = isinstance(arr, dict) and "columns" not in arr
+    if implicit:  # one column in the blocks' own order (checked against the sections); near keys stay beside it
+        near = arr.get("near") if isinstance(arr.get("near"), dict) else {}
+        src = {**src, "arrange": {**arr, "columns": [[b["id"] for b in blocks if b["id"] not in near]]}}
+    code, diffs = _code(blocks, cfg["repo"], rec["base"], rec["head"])
+    comp = {c: f"Z{101 + k}" for k, c in enumerate(diffs)}  # a code block's inline diff companion, a server block
+    for i, b in enumerate(blocks):  # a problem in a file a code block shows refers to that block
+        want = {c_id for c_id, c in code.items() if c["path"] == (items.get(b.get("item")) or {}).get("path")}
+        _need(not want or any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
+              f"problem {b.get('item')} is in a file a code block shows: refer to that block")
     cards = [(i, b, k) for i, b in enumerate(blocks) for k in _ids(b)]
     for i, b, k in cards:  # every `path:line` a listed finding names is shown next to that file's code
-        locs = LOC.findall(known[k].get("text") or "")
-        for n, path in enumerate(dict.fromkeys(locs), 1):  # by path: a line number from before the fix may be gone
+        for n, path in enumerate(locations(known[k].get("text")), 1):  # by path: a line from before the fix may be gone
             want = {c_id for c_id, c in code.items() if c["path"] == path}
             if not want:
                 entry = _git(cfg["repo"], ["ls-tree", "--end-of-options", rec["head"], "--", path], 4096)
                 _need(entry is not None, f"blocks[{i}].refs", f"cannot check file {n} of the finding at head")
-                if entry == b"" or not blob_lines(cfg["repo"], rec["head"], path):  # absent, or no line to show as code
+                listed = any(path == e or e.endswith("/") and path.startswith(e)
+                             for x in blocks for e in (y["path"] for y in x.get("not_shown", [])))
+                if entry == b"" or not blob_lines(cfg["repo"], rec["head"], path) or listed and diff_hunks(
+                        cfg["repo"], rec["base"], rec["head"], path) is None:  # absent, no line, or changes unreadable
                     want = {x["id"] for x in blocks if x["kind"] in ("code", "text")}
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
-                  f"finding {k} names a location (file {n} in its text): refer to a code block that shows it")
+                  f"finding {k} names a location (file {n} of its locations): refer to a code block that shows it")
     _check_places(src)
+    arr = src["arrange"]
+    _need("rows" not in arr, "arrange.rows", "not in report format 3: list the reading order in arrange.columns")
+    _check_sections(blocks, arr, known, implicit)
     blocks = [{**b, "diagram": _clean(b["diagram"], f"blocks[{i}].diagram", forms, private)} if "diagram" in b else b
               for i, b in enumerate(blocks)]  # whole labels scrubbed and checked before wrapping splits them
-    akeys, docs = {}, {}
+    sec, beside, near = {b["id"]: SECTIONS.index(b["section"]) for b in blocks}, {}, {}
+    for k, t in arr.get("near", {}).items():  # a companion follows its code block: in its column, or beside its target
+        near.update({k: t, **({comp[k]: t} if k in comp else {})})
+    for k, t in near.items():
+        beside.setdefault(TARGET.fullmatch(t)[1], []).append(k)
+    cols = _place(arr["columns"], sec, {c: [z] for c, z in comp.items()})
+    order = [y for col in cols for x in col for y in (x, *beside.get(x, []))]  # the reading order; near keys follow
+    akeys, docs, idx = {}, {}, {b["id"]: i for i, b in enumerate(blocks)}
+    idx.update({z: idx[c] for c, z in comp.items()})  # a companion's refusal names its code block
     for lang in LANGS:
-        out = [_block(b, i, lang, code, known, akeys, cfg["name"], rec["head"]) for i, b in enumerate(blocks)]
+        out = {b["id"]: _block(b, i, lang, code, known, items, akeys, cfg["name"])
+               for i, b in enumerate(blocks)} | _headings(blocks, pair, lang) | {z: {
+                   "id": z, "kind": "explain", "width": "wide", "title": ("Зміни в " if lang == "uk" else "Diff of ")
+                   + code[c]["path"], "meta": f"{rec['base'][:12]}..{rec['head'][:12]}",
+                   "html": "<pre>" + "\n".join(map(_lit, diffs[c])) + "</pre>"} for c, z in comp.items()}
         doc = {"format": "canvas-review/1", "id": f"report-{rec['head'][:12]}",
                "title": _text(src.get("title", rec["branch"]), "title", lang),
                "authors": {"reporter": {"name": "reporter"}, **{k: {"name": n} for n, k in akeys.items()}},
-               "blocks": out, **({"tours": [_tour(t, i, lang) for i, t in enumerate(src["tours"])]}
-                                 if src.get("tours") else {}),
-               **{k: src[k] for k in ("layout", "arrange") if k in src}}
+               "blocks": None, **({"tours": [_tour(t, i, lang, comp) for i, t in enumerate(src["tours"])]}
+                                  if src.get("tours") else {}),
+               "arrange": {"columns": cols, **({"near": near} if near else {})}}
         docs[lang] = _clean(doc, lang, forms, private)
+        # refusals name the reporter's blocks[i] (the reading order differs from the block list) or a server block
+        docs[lang]["blocks"] = [_clean(out[x], f"{lang}.blocks[{idx[x]}]" if x in idx else f"{lang}.{x}", forms,
+                                       private) for x in order]
     _coverage(blocks, cfg["repo"], rec["base"], rec["head"])  # last: every other refusal names its own field first
     return docs
 
@@ -841,14 +1095,19 @@ def page_leaks(text, forms):
     return any(f in t for t in pages for p, _ in forms for f in (p, p.replace("/", "\\/")))
 
 
+def fenced(kind, text):
+    """The bodies of a result's ```json <kind> blocks (canvas-report, canvas-pair), with LF or CRLF line ends."""
+    return re.findall(rf"^```json {kind}[ \t]*\r?\n(.*?)^```[ \t]*\r?$", text, re.M | re.S)
+
+
 def report_url(project, rid, lang="en"):
     return f"http://127.0.0.1:{UI_PORT}/canvas/{project}/{rid}/{lang}/index.html"
 
 
 def report_record(project, rid):
-    """The provenance record `agent report` wrote ({branch, base, head, created, format}), or None: the names are
-    checked before any path is built; a regular file reached without symlinks. A record without format is format 1
-    (written before formats); one head has one version per format."""
+    """The provenance record `agent report` wrote ({branch, base, head, created, format}, from format 3 also pair: the
+    five stage job ids), or None: the names are checked before any path is built; a regular file reached without
+    symlinks. A record without format is format 1 (written before formats); one head has one version per format."""
     if not (isinstance(project, str) and PROJ.fullmatch(project) and isinstance(rid, str) and RID.fullmatch(rid)):
         return None
     try:
@@ -857,8 +1116,10 @@ def report_record(project, rid):
         return None
     ok = isinstance(rec, dict) and valid_branch(rec.get("branch")) and all(
         isinstance(rec.get(k), str) and OID.fullmatch(rec[k]) for k in ("base", "head"))
-    fmt = rec.get("format", 1) if ok else None
-    return {**rec, "format": fmt} if type(fmt) is int and 1 <= fmt <= REPORT_FORMAT else None
+    fmt, pair = rec.get("format", 1) if ok else None, rec.get("pair") if ok else None
+    ok = type(fmt) is int and 1 <= fmt <= REPORT_FORMAT and (fmt < 3 or isinstance(pair, list) and len(pair) == 5 and all(
+        isinstance(i, str) and JOB_ID.fullmatch(i) for i in pair) and len(set(pair)) == 5)
+    return {**rec, "format": fmt} if ok else None
 
 
 def report_job_record(d, job):
@@ -889,17 +1150,20 @@ def publish_report(d, job, build):
     if os.path.lexists(REPORTS / project / rid):
         return ("done", f"already published: {report_url(project, rid)}") if _version(project, rid) else (
             "blocked", "the existing version does not match its provenance record")
+    if rec["format"] != REPORT_FORMAT:
+        return "blocked", f"requested for report format {rec['format']}; run `agent report` again"
     renderer, why = verified_renderer()
     why = why or ("" if node_path() else "node is not on the server's PATH") or \
         check_revs(cfg["repo"], rec["base"], rec["head"])
     if why:
         return "blocked", why
-    found = re.findall(r"^```json canvas-report[ \t]*\n(.*?)^```[ \t]*$", read(d / "result.md"), re.M | re.S)
+    found = fenced("canvas-report", read(d / "result.md"))
     if len(found) != 1 or len(found[0]) > 1 << 20:
         return "blocked", "the result needs exactly one ```json canvas-report block of at most 1 MiB"
     try:
+        from .pair import pair_facts  # imported here: pair builds on this module
         docs = build_docs(json.loads(found[0]), branch_findings(project, rec), cfg, rec, path_forms(cfg),
-                          private_names(cfg))
+                          private_names(cfg), pair_facts(project, rid, rec, cfg))
     except ValueError as e:  # Refused names the field only, a JSON error only a position
         return "blocked", f"canvas-report refused: {e}"
     for p in (REPORTS / ".staging", REPORTS / project):
