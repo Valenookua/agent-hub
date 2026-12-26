@@ -442,10 +442,8 @@ def cmd_report(a):
         rec["pair"] = [i for i, _ in stages]
         notes = report_excerpts(pairs, sorted(set(tasks).union(f for _, j in pairs for f in project_job_tasks(p, j))),
                                 path_forms(cfg))  # the reporter gets them in its prompt (prompts.inline_input)
-        facts = {**rec, "files": files, "findings": [
-            {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
-                                                                  "commits", "commits_exact")}} for f in task_findings(p, pairs)],
-            "tasks": notes[0], "results": notes[1]}
+        facts = {**rec, "files": files, "findings": [finding_fact(f) for f in task_findings(p, pairs)],
+                 "tasks": notes[0], "results": notes[1]}
         facts = fit(facts, INLINE_MAX // 2)[0]  # the other half: the stage results; within the gate's bounded read
         if facts is None:
             sys.exit(f"cannot report: the changed files and findings do not fit {INLINE_MAX >> 11} KiB of a "

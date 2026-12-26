@@ -4737,7 +4737,7 @@ class Reports(unittest.TestCase):
         f3["text"] = "`gone.py:1` unused, `calc.py:9` too"  # every location counts; by path (calc.py has no line 9)
         self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1", "C1:2"])),
                    [f1, f2, f3])
-        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 2 in its text"):
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 2 of its locations"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"])),
                        [f1, f2, f3])  # gone.py falls back to a shown text block; calc.py needs its code block
         f3["text"] = "`gone.py:1` unused"
@@ -4764,7 +4764,7 @@ class Reports(unittest.TestCase):
         self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["T1"]),
                                        listed("binary.dat")),
                    [f1, f2, f3])  # a displayed code or text block, else the card could never pass
-        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 in its text"):
+        with self.assertRaisesRegex(report.Refused, r"blocks\[5\]\.refs: .*file 1 of its locations"):
             self._docs(cfg, rec, self._src(card(1, "F1", ["C1"]), card(2, "F2"), t1, card(4, "F3", ["E1"])),
                        [f1, f2, f3])
         (Path(cfg["repo"]) / "__init__.py").write_text("")
@@ -4857,7 +4857,7 @@ class Reports(unittest.TestCase):
             fs2 = [{**f, "text": "`calc.py:2` and `extra.py:1`"} if f"{f['job']}#{f['ref']}" == k else f for f in fs]
             with self.subTest(second_file=k):
                 with self.assertRaisesRegex(report.Refused, re.escape(f"blocks[{2 + i}].refs: finding {k} names a "
-                                                                      "location (file 2 in its text)")):
+                                                                      "location (file 2 of its locations)")):
                     self._docs(cfg, rec, src(cards), fs2)
 
     def test_a_card_listing_several_findings_may_have_60_refs(self):
@@ -5513,6 +5513,28 @@ class Reports(unittest.TestCase):
                                       "inputs": [], "task": "t"}, self.d, self.d, (text, cut))
         self.assertIn("Some long texts were cut to fit the prompt", prompt)
 
+    def test_a_cut_finding_keeps_the_locations_the_build_checks(self):
+        """A finding whose only `path:line` sits in the middle that fit() cuts keeps that file in locations (the
+        extraction build_docs checks refs with), whole through both passes: refs to those files pass the build."""
+        cfg, rec, _ = self._inputs("lc1")
+        side = "é" * 186  # 110 findings, two-byte characters around the location, and 300 changed paths
+        found = [self._finding(f"F{i}", text=f"{side}`calc.py:2`{side}", note=None) for i in range(1, 111)]
+        facts = {**rec, "files": [{"path": f"lib/agenthub/m{i:03}.py", "added": 1, "removed": 0, "test": False}
+                                  for i in range(300)], "findings": [report.finding_fact(f) for f in found],
+                 "tasks": [], "results": []}
+        first, cut = pair.fit(facts, report.INLINE_MAX // 2)  # agent report
+        second, cut2 = pair.fit({**json.loads(first), "review": {"problems": [{"id": "P1", "what": "w" * (200 << 10)}]}},
+                                report.INLINE_MAX)  # the gate, with the stage results
+        got = json.loads(second)["findings"]
+        self.assertTrue(cut and cut2)
+        self.assertEqual([("`calc.py:2`" in f["text"], f["locations"]) for f in got], [(False, ["calc.py"])] * 110)
+        shows = {"calc.py": "C1"}  # the code block of each file in _src
+        card = lambda refs: {"id": "K1", "kind": "comment", "finding": got[0]["id"], "refs": refs,
+                             "text": {"en": "a", "uk": "б"}}
+        self._docs(cfg, rec, self._src(card([shows[p] for p in got[0]["locations"]])), found[:1])
+        with self.assertRaisesRegex(report.Refused, r"blocks\[2\]\.refs: .* \(file 1 of its locations\)"):
+            self._docs(cfg, rec, self._src(card(["E1"])), found[:1])
+
     def test_the_largest_prompt_and_environment_stay_well_under_arg_max(self):
         """Every harness gets the prompt on its command line: with the real reporter role and skill and an input at
         INLINE_MAX, argv and this environment take less than half of ARG_MAX (1 MiB here)."""
@@ -5921,8 +5943,8 @@ class Reports(unittest.TestCase):
         facts = json.loads(raw.decode("utf-8"))
         self.assertEqual((facts["branch"], facts["head"], facts["format"]), ("feat/sum", rec["head"], 3))  # branch jobs
         self.assertEqual(facts["files"], [{"path": "calc.py", "added": 1, "removed": 1, "test": False}])
-        self.assertEqual([(f["id"], f["text"], f["same_as"]) for f in facts["findings"]],
-                         [(f"{imp}#C1", "wrong sign", "\ud800")])  # whole: the excerpts are cut first
+        self.assertEqual([(f["id"], f["text"], f["same_as"], f["locations"]) for f in facts["findings"]],
+                         [(f"{imp}#C1", "wrong sign", "\ud800", [])])  # whole: the excerpts are cut first
         text = facts["results"][0]["text"]  # their text, not their path, cut to a head and a tail
         self.assertEqual(([{k: r[k] for k in ("job", "role")} for r in facts["results"]], text[:34], text[-14:]),
                          ([{"job": imp, "role": "implementer"}], "Summary: x\n- [C1] major wrong sign", "\nSTATUS: done\n"))
@@ -5939,6 +5961,51 @@ class Reports(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.cmd_report(a)  # the orchestrator's recorded branch takes precedence
         self.assertEqual(out.getvalue().strip(), rid)
+
+    def test_stages_of_a_request_stopped_before_its_reporter_was_queued_never_run(self):
+        """`agent report` queues the stages before their reporter, under the request lock: a stage whose reporter has
+        no status waits while the lock is held and is skipped once it is free; a retry's stages run instead."""
+        self._inputs("iq1")
+        orch, imp = "20261224-000000-orchestrator-00c8", "20261224-000100-implementer-00c8"
+        common = {"project": "iq1", "harness": "codex", "model": "m", "started": "2026-12-24T00:00:00"}
+        self._job_dir("iq1", orch, {"id": orch, "role": "orchestrator", **common}, "done")
+        self._job_dir("iq1", imp, {"id": imp, "role": "implementer", "parent": orch, "branch": "feat/sum", **common},
+                      "done")
+        self._pin()
+        self._renderer()
+        config.ROUTING_LOCAL_FILE.write_text((Path(__file__).resolve().parents[1] / "config" / "routing.json").read_text())
+        self.addCleanup(config.ROUTING_LOCAL_FILE.unlink, missing_ok=True)
+        self.addCleanup(lambda: [(d / "status").write_text("cancelled") for d in (config.JOBS / "iq1").iterdir()
+                                 if jobs.read(d / "status") == "queued"])  # never left for schedule()
+        real = cli.write_atomic
+
+        def stop(f, text):  # stopped after the stages were queued, before the reporter
+            if f.name == "status" and "-reporter-" in f.parent.name:
+                raise RuntimeError("stopped")
+            real(f, text)
+
+        with patch.object(cli, "write_atomic", stop), self.assertRaisesRegex(RuntimeError, "stopped"):
+            cli.cmd_report(argparse.Namespace(target=orch))
+        (old,) = [f.stem for f in (config.REPORTS / "iq1" / "requests").glob("*.json")]
+        kids = [config.JOBS / "iq1" / i for i in report.report_record("iq1", old)["pair"]]
+        self.assertEqual([jobs.read(d / "status") for d in kids] + [jobs.read(config.JOBS / "iq1" / old / "status", None)],
+                         ["queued"] * 5 + [None])
+        gate = lambda d: pair.report_gate(d, jobs.load_job(d))
+        with cli.request_lock("iq1"):  # `agent report` still queueing: the stage waits
+            self.assertEqual([gate(d) for d in kids], ["wait"] * 5)
+        self.assertEqual(gate(kids[0]), ("skip", "its report request stopped before it was queued; run `agent report` "
+                                                 "again"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.cmd_report(argparse.Namespace(target=orch))  # the retry: a request of its own
+        new = out.getvalue().strip()
+        self.assertNotEqual(new, old)
+        self.assertEqual(gate(config.JOBS / "iq1" / report.report_record("iq1", new)["pair"][0]), "go")
+        started = []
+        with patch.object(server, "start_job", lambda d, job, cfg, given=None: started.append(d.name)):
+            server.schedule([], [None])
+        self.assertEqual(([d.name for d in kids if d.name in started], [jobs.read(d / "status") for d in kids]),
+                         ([], ["cancelled"] * 5))  # no token spent on the stopped request
+        self.assertIn("stopped before it was queued", (kids[0] / "result.md").read_text())
 
     def test_task_paths_stay_in_the_projects_tasks_folder(self):
         tasks, other = config.LOGS / "tp1" / "tasks", config.LOGS / "tp2" / "tasks"

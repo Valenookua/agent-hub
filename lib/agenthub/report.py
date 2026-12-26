@@ -57,6 +57,17 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def locations(text):
+    """The files a finding's text names as `path:line` (LOC), each once in order: build_docs needs a ref for each."""
+    return list(dict.fromkeys(LOC.findall(text or "")))
+
+
+def finding_fact(f):
+    """A ledger finding in the reporter's facts; locations come from its whole text and stay whole when fit() cuts it."""
+    return {"id": f"{f['job']}#{f['ref']}", **{k: f[k] for k in ("severity", "text", "outcome", "note", "same_as", "by",
+                                                                 "commits", "commits_exact")}, "locations": locations(f["text"])}
+
+
 def _read_regular(f, limit, base, single=False):
     """Bytes of a regular file below `base`, reached without any symlink under it, at most `limit` (single: and no
     other hard link to it); else OSError."""
@@ -974,8 +985,7 @@ def build_docs(src, findings, cfg, rec, forms, private, pair=None):
               f"problem {b.get('item')} is in a file a code block shows: refer to that block")
     cards = [(i, b, k) for i, b in enumerate(blocks) for k in _ids(b)]
     for i, b, k in cards:  # every `path:line` a listed finding names is shown next to that file's code
-        locs = LOC.findall(known[k].get("text") or "")
-        for n, path in enumerate(dict.fromkeys(locs), 1):  # by path: a line number from before the fix may be gone
+        for n, path in enumerate(locations(known[k].get("text")), 1):  # by path: a line from before the fix may be gone
             want = {c_id for c_id, c in code.items() if c["path"] == path}
             if not want:
                 entry = _git(cfg["repo"], ["ls-tree", "--end-of-options", rec["head"], "--", path], 4096)
@@ -986,7 +996,7 @@ def build_docs(src, findings, cfg, rec, forms, private, pair=None):
                         cfg["repo"], rec["base"], rec["head"], path) is None:  # absent, no line, or changes unreadable
                     want = {x["id"] for x in blocks if x["kind"] in ("code", "text")}
             _need(any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
-                  f"finding {k} names a location (file {n} in its text): refer to a code block that shows it")
+                  f"finding {k} names a location (file {n} of its locations): refer to a code block that shows it")
     _check_places(src)
     arr = src["arrange"]
     _need("rows" not in arr, "arrange.rows", "not in report format 3: list the reading order in arrange.columns")

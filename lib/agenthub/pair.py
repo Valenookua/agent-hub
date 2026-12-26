@@ -2,7 +2,9 @@
 the reporter, in STEPS order, gated on the request record. Their results are checked strictly (one canvas-pair block,
 every id answered once, the routing rules re-checked on the models that ran, no hidden or private text) and become
 the problems and suggestions of facts.json and of the page. Names come from the jobs' records, never from model text."""
+import fcntl
 import json
+import os
 import re
 import secrets
 
@@ -292,8 +294,14 @@ def report_gate(d, job, out=None):
     k = rec["pair"].index(d.name) if rec and d.name in rec.get("pair", []) else None
     if k is None or _child(p, rid, rec, k)[2] != "queued":
         return "skip", "it is not a stage of a report request"
-    if read(JOBS / p / rid / "status").strip() in ("cancelled", "rejected"):
+    parent = _reporter_status(p, rid)  # stages run only while their reporter is queued
+    if parent in ("cancelled", "rejected"):
         return "skip", "its report request was cancelled"
+    if parent is None:  # `agent report` is still queueing it
+        return "wait"
+    if parent != "queued":
+        return "skip", ("its report request stopped before it was queued; run `agent report` again"
+                        if parent == "stopped" else f"its reporter is {parent or 'without a status'}, not queued")
     if any(_child(p, rid, rec, j)[2] not in FINAL for j in range(k)):
         return "wait"
     st = stages(p, rid, rec, load_project(p))
@@ -303,6 +311,27 @@ def report_gate(d, job, out=None):
     if why:
         return "skip", why
     return _go(d / "input.json", stage_input(k, st, rec), out)
+
+
+def _reporter_status(p, rid):
+    """The reporter's status. `agent report` queues it after its stages, holding the project's request lock: without
+    a status, None (wait) while someone holds that lock, else "stopped" (read again under it: an interrupted request)."""
+    f = JOBS / p / rid / "status"
+    if (s := read(f, None)) is not None:
+        return s.strip()
+    try:
+        fd = os.open(REPORTS / p / "requests" / ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return "stopped"
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:  # held: `agent report` (or a reporter reply) is between its stages and its reporter
+        return None
+    else:
+        s = read(f, None)
+        return s.strip() if s is not None else "stopped"
+    finally:
+        os.close(fd)  # releases the lock
 
 
 def _go(f, data, out):
