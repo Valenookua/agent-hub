@@ -2546,7 +2546,8 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         """M2 (external review): on fix round 2 only the reviewer whose finding that round fixed confirms it. A finding
         counts as confirmed by a later done turn of its reviewer whose last write before it came after the finding's
         turn, on that write's head; never by a reply on the same head before the fix, a failed retry, a turn on a stale
-        head, or the turn that raised it (a new finding on a confirmation turn waits for the next one)."""
+        head, or the turn that raised it (a new finding on a confirmation turn waits for the next one); nor after a
+        writer turn that kept the finding's head (blocked, no commit) or recorded none (reviewer d66c F1)."""
         P = "confirmed"
         repo, commit = self._review_repo()
         run, put = self._review_jobs(P, repo)
@@ -2575,6 +2576,22 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
             put("r1", "reviewer", "gpt-6.2-sol", turns, st=st, results=results)
             self.assertEqual(asked(), [("r1", "[F3] major" if "new finding" in name else "[F1] major")], name)
             self.assertEqual(len(problems()), 1, name)
+        # a writer turn that ended blocked, made no commit or recorded no head is no fix: r1's done reply after it
+        # does not confirm F1 when the real fix lands on h2 and only r2 sees it; nor does a turn without a head
+        noted = {**f1, 2: "F1: noted"}
+        for name, w2, turns in (
+                ("a blocked writer turn", run(2, 10, h1, status="blocked"), [run(1, 6, h1), run(2, 14, h1)]),
+                ("a writer turn without a commit", run(2, 10, h1), [run(1, 6, h1), run(2, 14, h1)]),
+                ("a writer turn without a head", run(2, 10, None, status="failed"), [run(1, 6, h1), run(2, 14, h1)]),
+                ("a reply without a head", run(2, 10, h1), [run(1, 6, h1), run(2, 26, None)]),
+                ("a finding without a head", run(2, 10, h1), [run(1, 6, None), run(2, 26, h2)])):
+            put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), w2, run(3, 20, h2), run(4, 30, h3)])
+            put("r1", "reviewer", "gpt-6.2-sol", turns, results=noted)
+            self.assertEqual(asked(), [("r1", "[F1] major")], name)
+        # its reply on the fix's head h2 confirms F1, also after h3
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 14, h1), run(3, 26, h2)],
+            results={**noted, 3: "F1: confirmed — ok"})
+        self.assertEqual(problems(), [])
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"

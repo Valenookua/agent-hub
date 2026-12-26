@@ -287,7 +287,8 @@ def review_problems(project, root, jobs, w):
       fresh foreign reviewer;
     - a fresh done turn of each reviewer that ended blocked, and of each reviewer with a blocker or major that the
       ledger does not waive (rejected, deferred, or a duplicate of one of those) and that no later done turn of the
-      same reviewer confirmed (one that started after a write made after the finding's turn, on that write's head)."""
+      same reviewer confirmed (one that started after a write made after the finding's turn, on that write's head,
+      which differs from the head the finding was raised on)."""
     tag, wf = f"{w['role']} {w['id']} on {w['branch']}", family(job_model(w, "done"))
     st = {o["id"]: read(JOBS / project / o["id"] / "status").strip() for o in jobs if o.get("branch") == w["branch"]}
     writes = sorted((t for o in jobs if o.get("role") in ("implementer", "researcher") and o["id"] in st
@@ -344,12 +345,15 @@ def review_problems(project, root, jobs, w):
                                          f"last write ({note})"]
     led, seen, delta = outcomes(project), {r["id"] for r, _ in fresh}, f" ({note})" if note else ""
 
-    def confirmed(rec, n):  # turn n's findings: a later done turn whose last write before it came after turn n ended,
-        end = next((t.get("finished") for t in rec if t["turn"] == n), None)  # and on that write's head
+    def confirmed(rec, n):  # turn n's findings: a later done turn whose last write before it came after turn n ended
+        # and moved the branch off the head turn n reviewed, started on that write's head; all heads recorded (a
+        # blocked, failed or no-op writer turn on the same head, or one without a head, is no evidence of a fix)
+        f = next((t for t in rec if t["turn"] == n), {})
         for t in rec:
             last = [x for x in writes if x["finished"] and x["finished"] <= (t.get("started") or "")][-1:]
-            if end and t["status"] == "done" and t["turn"] > n and last and last[0]["finished"] > end \
-                    and not (t.get("head") and last[0].get("head") and t["head"] != last[0]["head"]):
+            if f.get("finished") and f.get("head") and t["status"] == "done" and t["turn"] > n and last \
+                    and last[0]["finished"] > f["finished"] and last[0].get("head") not in (None, f["head"]) \
+                    and t.get("head") == last[0]["head"]:
                 return True
         return False
     for r in (r for r in revs if st[r["id"]] not in ("cancelled", "rejected")):
