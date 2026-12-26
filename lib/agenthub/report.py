@@ -1,5 +1,6 @@
 """Canvas reports (context-canvas): the pinned renderer, the reporter's checked input, restricted builds and
 immutable versions under state/reports. Builds run in a server thread; the web UI serves published pages only."""
+import bisect
 import contextlib
 import hashlib
 import html
@@ -188,11 +189,13 @@ def blob_lines(repo, head, path):
     return lines[:-1] if lines[-1] == "" else lines
 
 
-def added_lines(repo, base, head, path):
-    """Line numbers at head that base..head added or changed in path."""
-    out = _git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", base, head, "--", path], 4 << 20)
-    return {int(a) + i for a, n in re.findall(rb"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", out or b"", re.M)
-            for i in range(int(n or 1))}
+def diff_hunks(repo, base, head, path):
+    """[(a, b, c, d)] of base..head in path, top to bottom: each hunk @@ -a,b +c,d @@ replaces base lines a…a+b-1
+    by head lines c…c+d-1 (no context, no renames)."""
+    out = _git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", base, head, "--",
+                      path], 4 << 20)
+    return [tuple(int(x or 1) for x in h)
+            for h in re.findall(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", out or b"", re.M)]
 
 
 def changed_files(repo, base, head):
@@ -514,29 +517,62 @@ def _headings(blocks, pair, lang):
 
 
 def _code(blocks, repo, base, head):
-    """{block id: path and segments} frozen from git at head, with the lines base..head added marked."""
-    code, total = {}, 0
+    """({block id: path, stamp and segments}, {block id: its inline diff rows}) frozen from git. A file at head has the
+    lines base..head added marked; removed lines inside or at the edge of its ranges (a hunk's removals sit before
+    the head line after them; a point two ranges share goes to the one starting there) make the rows of its diff:
+    base number, head number, -/+/space, text. A file the branch deleted (none at head, a changed file, text at base)
+    is numbered at base, every line prefixed "- ". Removed lines count toward the budgets, head lines once."""
+    code, diffs, total, files = {}, {}, 0, None
     for i, b in enumerate(blocks):
         if b["kind"] != "code":
             continue
         at, p, rs = f"blocks[{i}]", b.get("path"), b.get("lines")
         _need(isinstance(p, str) and len(p) <= 300 and re.fullmatch(r"[A-Za-z0-9_.+@-]+(/[A-Za-z0-9_.+@-]+)*", p)
               and not {".", ".."} & set(p.split("/")), f"{at}.path", "a relative path inside the repository")
-        lines = blob_lines(repo, head, p)
-        _need(lines is not None, f"{at}.path", f"is not a regular UTF-8 file of at most 1 MiB at {head[:12]}")
+        lines, deleted = blob_lines(repo, head, p), False
+        if lines is None and _git(repo, ["ls-tree", "--end-of-options", head, "--", p], 4096) == b"":
+            files = changed_files(repo, base, head) if files is None else files
+            if p in {f["path"] for f in files or []}:
+                lines, deleted = blob_lines(repo, base, p), True
+        _need(lines is not None, f"{at}.path", f"is not a regular UTF-8 file of at most 1 MiB at {head[:12]}, nor such "
+              f"a file at {base[:12]} that the branch deleted")
         _need(isinstance(rs, list) and 0 < len(rs) <= 8 and all(
             isinstance(r, list) and len(r) == 2 and all(type(n) is int for n in r) and 1 <= r[0] <= r[1] < r[0] + 200
             for r in rs) and all(x[1] < y[0] for x, y in zip(rs, rs[1:], strict=False)), f"{at}.lines",
             "1 to 8 ranges [from, to], top to bottom, at most 200 lines each")
-        _need(rs[-1][1] <= len(lines), f"{at}.lines", f"past the end of the file ({len(lines)} lines at {head[:12]})")
-        length = sum(z - a + 1 for a, z in rs)
-        _need(length <= 200, f"{at}.lines", "at most 200 lines across the block's ranges")
+        stamp = base if deleted else head
+        _need(rs[-1][1] <= len(lines), f"{at}.lines", f"past the end of the file ({len(lines)} lines at {stamp[:12]})")
+        hunks = [] if deleted else diff_hunks(repo, base, head, p)
+        added = {c + j for _, _, c, d in hunks for j in range(d)}
+        gone = {c if d else c + 1: range(a, a + n) for a, n, c, d in hunks if n}
+        pts = [[q for q in gone if a <= q <= z + 1 and q != nxt]
+               for (a, z), nxt in zip(rs, [r[0] for r in rs[1:]] + [0], strict=True)]
+        length = sum(z - a + 1 for a, z in rs) + sum(len(gone[q]) for ps in pts for q in ps)
+        _need(length <= 200, f"{at}.lines", "at most 200 lines across the block's ranges, removed lines included")
         total += length
-        _need(len(code) < 60 and total <= 4000, at, "past the budget of 60 code blocks and 4000 code lines")
-        added = added_lines(repo, base, head, p)
-        code[b["id"]] = {"path": p, "segments": [{"start": a, "lines": [
-            {"n": n, "text": lines[n - 1], "added": n in added} for n in range(a, z + 1)]} for a, z in rs]}
-    return code
+        _need(len(code) < 60 and total <= 4000, at, "past the budget of 60 code blocks and 4000 code lines (removed "
+              "lines included)")
+        code[b["id"]] = {"path": p, "stamp": stamp[:12], "segments": [{"start": a, "lines": [
+            {"n": n, "text": "- " * deleted + lines[n - 1], "added": n in added} for n in range(a, z + 1)]}
+            for a, z in rs]}
+        if any(pts):
+            old = blob_lines(repo, base, p)
+            _need(old is not None, f"{at}.path", f"removes lines, but is not a regular UTF-8 file of at most 1 MiB at "
+                  f"{base[:12]}: list it in not_shown")
+            ends = [c + d if d else c + 1 for _, _, c, d in hunks]  # the first head line after each hunk
+            shift = [0] + [(a + n if n else a + 1) - e for (a, n, _, _), e in zip(hunks, ends, strict=True)]
+            w = len(str(max(len(lines), len(old))))
+            row = lambda bn, hn, m, t, w=w: f"{bn:>{w}} {hn:>{w}} {m} {t}"
+            rows = []
+            for (a, z), ps in zip(rs, pts, strict=True):
+                rows += ["⋯"] if rows else []
+                for n in range(a, z + 2):
+                    rows += [row(o, "", "-", old[o - 1]) for o in (gone[n] if n in ps else ())]
+                    if n <= z:  # an unchanged line n is base line n + the shift of the last hunk before it
+                        rows.append(row("", n, "+", lines[n - 1]) if n in added else row(
+                            n + shift[bisect.bisect_right(ends, n)], n, " ", lines[n - 1]))
+            diffs[b["id"]] = rows
+    return code, diffs
 
 
 def _coverage(blocks, repo, base, head):
@@ -790,14 +826,14 @@ def _item(it, lang):
             f"<p><i>{_lit(' · '.join(by))}</i></p>")
 
 
-def _block(b, i, lang, code, known, items, akeys, project, head):
+def _block(b, i, lang, code, known, items, akeys, project):
     ids, it = _ids(b), items.get(b.get("item"))
     fs = [known[k] for k in ids]
     f, group = fs[0] if fs else None, sum(_out(x) != "duplicate" for x in fs) > 1
     at, o = f"blocks[{i}]", {k: b[k] for k in ("id", "kind", "width", "refs") if k in b}
     o.update({k: _text(b[k], f"{at}.{k}", lang) for k in ("title", "meta", "label", "note") if k in b})
     if b["kind"] == "code":
-        o.update(code[b["id"]], stamp=head[:12], lang={".py": "py", ".md": "md"}.get(Path(b["path"]).suffix, "text"))
+        o.update(code[b["id"]], lang={".py": "py", ".md": "md"}.get(Path(b["path"]).suffix, "text"))
     elif b["kind"] == "text":
         o["content"] = _text(b.get("content"), f"{at}.content", lang, limit=4000)
     else:
@@ -835,10 +871,13 @@ def _block(b, i, lang, code, known, items, akeys, project, head):
     return o
 
 
-def _tour(t, i, lang):
+def _tour(t, i, lang, comp):
+    """A tour; a step that focuses a code block also focuses that block's diff companion (comp) as a whole block."""
+    ids = lambda s: dict.fromkeys(x[0] if isinstance(x, list) else TARGET.fullmatch(x)[1] for x in s["focus"])
     steps = [{"caption": _text(s.get("caption"), f"tours[{i}].steps[{k}].caption", lang, both=True),
-              "focus": s["focus"], **{x: _text(s[x], f"tours[{i}].steps[{k}].{x}", lang) for x in ("title", "note")
-                                      if x in s}} for k, s in enumerate(t["steps"])]
+              "focus": s["focus"] + [comp[x] for x in ids(s) if x in comp and comp[x] not in s["focus"]],
+              **{x: _text(s[x], f"tours[{i}].steps[{k}].{x}", lang) for x in ("title", "note") if x in s}}
+             for k, s in enumerate(t["steps"])]
     return {"id": t["id"], **({"title": _text(t["title"], f"tours[{i}].title", lang)} if "title" in t else {}),
             "steps": steps}
 
@@ -860,7 +899,8 @@ def build_docs(src, findings, cfg, rec, forms, private, pair=None):
         near = arr.get("near") if isinstance(arr.get("near"), dict) else {}
         src = {**src, "arrange": {**arr, "columns": [[b["id"] for b in sorted(blocks, key=lambda b: SECTIONS.index(
             b["section"])) if b["id"] not in near]]}}
-    code = _code(blocks, cfg["repo"], rec["base"], rec["head"])
+    code, diffs = _code(blocks, cfg["repo"], rec["base"], rec["head"])
+    comp = {c: f"Z{101 + k}" for k, c in enumerate(diffs)}  # a code block's inline diff companion, a server block
     for i, b in enumerate(blocks):  # a problem in a file a code block shows refers to that block
         want = {c_id for c_id, c in code.items() if c["path"] == (items.get(b.get("item")) or {}).get("path")}
         _need(not want or any(TARGET.fullmatch(r)[1] in want for r in b.get("refs", [])), f"blocks[{i}].refs",
@@ -883,21 +923,27 @@ def build_docs(src, findings, cfg, rec, forms, private, pair=None):
     _check_sections(blocks, arr, known)
     blocks = [{**b, "diagram": _clean(b["diagram"], f"blocks[{i}].diagram", forms, private)} if "diagram" in b else b
               for i, b in enumerate(blocks)]  # whole labels scrubbed and checked before wrapping splits them
-    sec, after, beside = {b["id"]: SECTIONS.index(b["section"]) for b in blocks}, {}, {}
-    for k, t in arr.get("near", {}).items():
+    sec, beside, near = {b["id"]: SECTIONS.index(b["section"]) for b in blocks}, {}, {}
+    for k, t in arr.get("near", {}).items():  # a companion follows its code block: in its column, or beside its target
+        near.update({k: t, **({comp[k]: t} if k in comp else {})})
+    for k, t in near.items():
         beside.setdefault(TARGET.fullmatch(t)[1], []).append(k)
-    cols = _place(arr["columns"], sec, after)
+    cols = _place(arr["columns"], sec, {c: [z] for c, z in comp.items()})
     order = [y for col in cols for x in col for y in (x, *beside.get(x, []))]  # the reading order; near keys follow
     akeys, docs, idx = {}, {}, {b["id"]: i for i, b in enumerate(blocks)}
+    idx.update({z: idx[c] for c, z in comp.items()})  # a companion's refusal names its code block
     for lang in LANGS:
-        out = {b["id"]: _block(b, i, lang, code, known, items, akeys, cfg["name"], rec["head"])
-               for i, b in enumerate(blocks)} | _headings(blocks, pair, lang)
+        out = {b["id"]: _block(b, i, lang, code, known, items, akeys, cfg["name"])
+               for i, b in enumerate(blocks)} | _headings(blocks, pair, lang) | {z: {
+                   "id": z, "kind": "explain", "width": "wide", "title": ("Зміни в " if lang == "uk" else "Diff of ")
+                   + code[c]["path"], "meta": f"{rec['base'][:12]}..{rec['head'][:12]}",
+                   "html": "<pre>" + "\n".join(map(_lit, diffs[c])) + "</pre>"} for c, z in comp.items()}
         doc = {"format": "canvas-review/1", "id": f"report-{rec['head'][:12]}",
                "title": _text(src.get("title", rec["branch"]), "title", lang),
                "authors": {"reporter": {"name": "reporter"}, **{k: {"name": n} for n, k in akeys.items()}},
-               "blocks": None, **({"tours": [_tour(t, i, lang) for i, t in enumerate(src["tours"])]}
+               "blocks": None, **({"tours": [_tour(t, i, lang, comp) for i, t in enumerate(src["tours"])]}
                                   if src.get("tours") else {}),
-               "arrange": {"columns": cols, **({"near": arr["near"]} if arr.get("near") else {})}}
+               "arrange": {"columns": cols, **({"near": near} if near else {})}}
         docs[lang] = _clean(doc, lang, forms, private)
         # refusals name the reporter's blocks[i] (the reading order differs from the block list) or a server block
         docs[lang]["blocks"] = [_clean(out[x], f"{lang}.blocks[{idx[x]}]" if x in idx else f"{lang}.{x}", forms,

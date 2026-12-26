@@ -2125,7 +2125,8 @@ class ServerTest(unittest.TestCase):
         self.assertIn("<script>", json.dumps(facts))  # the stages' hostile text reaches the cards' html escaped only
         self.assertNotIn("<script>", "".join(b.get("html", "") for b in doc["blocks"]))
         self.assertNotIn("[[", "".join(b["html"] for b in items.values()))
-        self.assertEqual([b["id"] for b in doc["blocks"] if b["id"][0] == "Z"], ["Z1", "Z2", "Z3", "Z4", "Z5"])
+        self.assertEqual([b["id"] for b in doc["blocks"] if b["id"][0] == "Z"],  # Z101: calc.py's inline diff
+                         ["Z1", "Z101", "Z2", "Z3", "Z4", "Z5"])
         usage = self.h.agent("usage", rid).stdout  # the request's cost includes its stages
         for model in ("gpt-6.2-sol", "gemini-4-neon", "claude-opus-5.5", "gpt-6.3-astra", "mai-code-2"):
             self.assertIn(model, usage)

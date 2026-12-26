@@ -4174,10 +4174,18 @@ class Reports(unittest.TestCase):
                                                 {"n": 2, "text": "    return a + b", "added": True}]}]})
         self.assertEqual((self._b(en, "T1")["content"], self._b(en, "T1")["title"], self._b(uk, "T1")["title"]),
                          ("2 passed", "Tests", "Тести"))
-        self.assertEqual(uk["tours"], [{"id": "walk", "steps": [{"caption": "Тут.", "focus": ["C1:2", ["C1", 1, 2]]}]}])
+        # the changed line 2: its old form in the inline diff after the code block, numbered at base only
+        span = f"{rec['base'][:12]}..{rec['head'][:12]}"
+        self.assertEqual(self._b(en, "Z101"), {"id": "Z101", "kind": "explain", "width": "wide", "title": "Diff of calc.py",
+                                               "meta": span, "html": "<pre>1 1   def add(a, b):\n2   -     return a - b\n"
+                                                                     "  2 +     return a + b</pre>"})
+        self.assertEqual(self._b(uk, "Z101")["title"], "Зміни в calc.py")
+        self.assertEqual(uk["tours"], [{"id": "walk", "steps": [{"caption": "Тут.", "focus": ["C1:2", ["C1", 1, 2],
+                                                                                              "Z101"]}]}])
         # the reading order: the server's headings at each section start, near blocks after their target
-        self.assertEqual([b["id"] for b in en["blocks"]], ["Z1", "E1", "C1", "E2", "Z2", "Z3", "Z4", "T1", "Z5", "A1"])
-        self.assertEqual(en["arrange"], {"columns": [["Z1", "E1", "C1"], ["Z2", "Z3", "Z4", "T1", "Z5", "A1"]],
+        self.assertEqual([b["id"] for b in en["blocks"]],
+                         ["Z1", "E1", "C1", "E2", "Z101", "Z2", "Z3", "Z4", "T1", "Z5", "A1"])
+        self.assertEqual(en["arrange"], {"columns": [["Z1", "E1", "C1", "Z101"], ["Z2", "Z3", "Z4", "T1", "Z5", "A1"]],
                                          "near": {"E2": "C1:2"}})
         self.assertNotIn("layout", en)
 
@@ -4238,12 +4246,12 @@ class Reports(unittest.TestCase):
         src = lambda *mid, **kw: {"blocks": [ex("E1", "description", refs=["C1"]), c1, *mid], **kw}
         fx, f1 = self._facts("P1", "S1"), self._finding()  # f1: open
         ids = lambda doc: [b["id"] for b in doc["blocks"]]
-        self.assertEqual(ids(build(src(k1, k2, t1, a1), (), fx)["en"]),
-                         ["Z1", "E1", "C1", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
+        self.assertEqual(ids(build(src(k1, k2, t1, a1), (), fx)["en"]),  # Z101: C1's inline diff
+                         ["Z1", "E1", "C1", "Z101", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
         mixed = build({"blocks": [t1, k2, a1, ex("E1", "description", refs=["C1"]), c1, k1]}, (), fx)["en"]
         self.assertEqual((ids(mixed), mixed["arrange"]), (  # without columns: one, in section order
-            ["Z1", "E1", "C1", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"],
-            {"columns": [["Z1", "E1", "C1", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"]]}))
+            ["Z1", "E1", "C1", "Z101", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"],
+            {"columns": [["Z1", "E1", "C1", "Z101", "Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5", "A1"]]}))
         cols = lambda *c: {"arrange": {"columns": [list(x) for x in c]}}
         fixed = {**f1, "outcome": "fixed"}
         cases = [(src({**k1, "section": None}, k2, t1, a1), (), fx, "blocks[2].section: description, problems"),
@@ -4284,9 +4292,9 @@ class Reports(unittest.TestCase):
                 self.assertIn(field, str(cm.exception))
         near = build(src(k1, ex("K3", "problems"), k2, t1, a1, arrange={
             "columns": [["E1", "C1"], ["K1", "K2", "T1", "A1"]], "near": {"K3": "K1"}}), (), fx)["en"]
-        self.assertEqual(ids(near), ["Z1", "E1", "C1", "Z2", "K1", "K3", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
-        self.assertEqual(near["arrange"], {"columns": [["Z1", "E1", "C1"], ["Z2", "K1", "Z3", "K2", "Z4", "T1", "Z5",
-                                                                           "A1"]], "near": {"K3": "K1"}})
+        self.assertEqual(ids(near), ["Z1", "E1", "C1", "Z101", "Z2", "K1", "K3", "Z3", "K2", "Z4", "T1", "Z5", "A1"])
+        self.assertEqual(near["arrange"], {"columns": [["Z1", "E1", "C1", "Z101"], ["Z2", "K1", "Z3", "K2", "Z4", "T1",
+                                                                                   "Z5", "A1"]], "near": {"K3": "K1"}})
 
     def test_item_cards_and_headings_come_from_the_stage_jobs(self):
         """Problem and suggestion cards: the stage's text literal, the names from the stage jobs' runs; the headings
@@ -4320,7 +4328,8 @@ class Reports(unittest.TestCase):
             "<p><i>proposed by architect.main · codex/gpt-6.3-astra · corrected by architect.helper · agy/gemini-4-neon: "
             "smaller · disputed by reviewer.third · opencode/mai-code-2: not needed</i></p>"))
         self.assertTrue(k3["html"].endswith("<p><i>proposed by architect.main · codex/gpt-6.3-astra · not reviewed</i></p>"))
-        heads = lambda doc: {b["id"]: (b["title"], b["html"]) for b in doc["blocks"] if b["id"][0] == "Z"}
+        z = {f"Z{k}" for k in range(1, 6)}  # the headings (Z101 is calc.py's inline diff)
+        heads = lambda doc: {b["id"]: (b["title"], b["html"]) for b in doc["blocks"] if b["id"] in z}
         self.assertEqual(heads(en), {
             "Z1": ("PR description", "<p>What the PR changes and why, how it works, and the review tour.</p>"),
             "Z2": ("Potential problems", "<p>The PR review pair found 1 potential problem(s); each card names who "
@@ -4331,7 +4340,7 @@ class Reports(unittest.TestCase):
         self.assertEqual([t for t, _ in heads(uk).values()], ["Опис PR", "Можливі проблеми", "Пропозиції", "Тести",
                                                               "Додаток"])
         self.assertTrue(all(set(b) == {"id", "kind", "title", "width", "html"} and b["kind"] == "explain"
-                            for b in en["blocks"] if b["id"][0] == "Z"))
+                            for b in en["blocks"] if b["id"] in z))
         failed = {"review": {"available": False, "why": "reviewer.main failed <b>"},
                   "suggestions": {"available": False, "why": "the review is not available"}}
         not_verified = {"id": "E2", "kind": "explain", "section": "problems", "text": {"en": "a", "uk": "б"}}
@@ -4394,6 +4403,84 @@ class Reports(unittest.TestCase):
         self.assertIn("cannot be read safely", report.check_revs(repo / "sub", rec["base"], rec["head"]))
         g("config", "remote.origin.promisor", "true")
         self.assertIn("cannot be read safely", report.check_revs(repo, rec["base"], rec["head"]))
+
+    def test_removed_lines_show_in_an_inline_diff_and_a_deleted_file_at_base(self):
+        """A code block keeps its head lines; the lines base..head removed inside or at the edge of its ranges come in
+        a server block right after it (Z101…): base and head numbers, -/+, the text escaped. A deleted file is a block
+        numbered at base, every line removed; both count toward the budgets and the coverage."""
+        cfg, rec, g = self._inputs("rm1")
+        repo = Path(cfg["repo"])
+        w = lambda name, *ls: (repo / name).write_text("".join(f"{x}\n" for x in ls))
+        w("m.py", "l1", f'l2 "{repo}/data"', "l3", "l4", "l5 </pre><img src=x>[[C1|x]]", "l6", "l7", "l8", "l9", "l10")
+        w("gone.py", "old1", "old2")
+        w("big.py", *(f"b{i}" for i in range(1, 301)))
+        (repo / "bin.dat").write_bytes(b"\x00\x01")
+        g("add", "."); g("commit", "-qm", "base")
+        rec["base"] = g("rev-parse", "HEAD")
+        # head: two lines removed at the start, line 5 changed, a line added after l7, the last line removed
+        w("m.py", "l3", "l4", "L5", "l6", "l7", "new", "l8", "l9")
+        w("new.py", "n1", "n2")
+        w("big.py", *(f"b{i}" for i in range(1, 301) if not 101 <= i <= 150))
+        g("rm", "-q", "gone.py", "bin.dat"); g("add", "."); g("commit", "-qm", "head")
+        rec["head"] = g("rev-parse", "HEAD")
+        code = lambda i, path, *rs: {"id": f"C{i}", "kind": "code", "path": path, "lines": [list(r) for r in rs]}
+        rest = {"id": "E9", "kind": "explain", "text": {"en": "a", "uk": "б"},
+                "not_shown": [{"path": p, "why": "x"} for p in ("big.py", "bin.dat")]}
+        blocks = [code(1, "m.py", (1, 8)), code(2, "m.py", (1, 2), (3, 4)), code(3, "m.py", (6, 7)),
+                  code(4, "gone.py", (1, 2)), code(5, "new.py", (1, 2)), code(6, "m.py", (8, 8)), rest]
+        src = {"blocks": blocks, "arrange": {"columns": [["C1", "C2", "C3", "C4", "C5", "E9", "Y98", "Y99"]],
+                                             "near": {"C6": "C3:6"}},
+               "tours": [{"id": "t", "steps": [{"caption": {"en": "a", "uk": "б"}, "focus": [["C2", 1, 2], "C2:3", "C3"]},
+                                               {"caption": {"en": "c", "uk": "в"}, "focus": ["C6"]}]}]}
+        docs = self._docs(cfg, rec, src)  # Y98, Y99: the tests and appendix blocks of _v3
+        en, uk = docs["en"], docs["uk"]
+        self.assertEqual([b["id"] for b in en["blocks"]], ["Z1", "C1", "Z101", "C2", "Z102", "C3", "C6", "Z103", "C4",
+                                                           "C5", "E9", "Z2", "Z3", "Z4", "Y98", "Z5", "Y99"])
+        self.assertEqual(en["arrange"], {"columns": [["Z1", "C1", "Z101", "C2", "Z102", "C3", "C4", "C5", "E9", "Z2",
+                                                      "Z3", "Z4", "Y98", "Z5", "Y99"]],
+                                         "near": {"C6": "C3:6", "Z103": "C3:6"}})
+        self.assertEqual([s["focus"] for s in uk["tours"][0]["steps"]],
+                         [[["C2", 1, 2], "C2:3", "C3", "Z102"], ["C6", "Z103"]])  # C3 removes nothing: no diff
+        c1 = self._b(en, "C1")  # the native block: head lines only, the added ones marked
+        self.assertEqual((c1["stamp"], [(x["n"], x["text"], x["added"]) for x in c1["segments"][0]["lines"]]), (
+            rec["head"][:12], [(1, "l3", False), (2, "l4", False), (3, "L5", True), (4, "l6", False), (5, "l7", False),
+                               (6, "new", True), (7, "l8", False), (8, "l9", False)]))
+        z1 = self._b(en, "Z101")
+        self.assertEqual({k: v for k, v in z1.items() if k != "html"}, {
+            "id": "Z101", "kind": "explain", "width": "wide", "title": "Diff of m.py",
+            "meta": f"{rec['base'][:12]}..{rec['head'][:12]}"})
+        self.assertEqual(self._b(uk, "Z101")["title"], "Зміни в m.py")
+        self.assertEqual(z1["html"], "<pre>" + "\n".join([  # start of file, a changed line, an addition, end of file
+            " 1    - l1", " 2    - l2 &quot;&lt;repo&gt;/data&quot;", " 3  1   l3", " 4  2   l4",
+            " 5    - l5 &lt;/pre&gt;&lt;img src=x&gt;&#91;&#91;C1|x&#93;&#93;", "    3 + L5", " 6  4   l6", " 7  5   l7",
+            "    6 + new", " 8  7   l8", " 9  8   l9", "10    - l10"]) + "</pre>")
+        self.assertNotIn(str(repo), json.dumps(docs))
+        self.assertEqual(self._b(en, "Z102")["html"], "<pre>" + "\n".join([  # the shared edge, shown once
+            " 1    - l1", " 2    - l2 &quot;&lt;repo&gt;/data&quot;", " 3  1   l3", " 4  2   l4", "⋯",
+            " 5    - l5 &lt;/pre&gt;&lt;img src=x&gt;&#91;&#91;C1|x&#93;&#93;", "    3 + L5", " 6  4   l6"]) + "</pre>")
+        self.assertEqual(self._b(en, "Z103")["html"], "<pre> 9  8   l9\n10    - l10</pre>")  # C6, beside C3
+        c4, c5 = self._b(en, "C4"), self._b(en, "C5")  # the deleted file at base; a new file: no diff
+        self.assertEqual((c4["stamp"], c4["segments"]), (rec["base"][:12], [{"start": 1, "lines": [
+            {"n": 1, "text": "- old1", "added": False}, {"n": 2, "text": "- old2", "added": False}]}]))
+        self.assertEqual([x["added"] for x in c5["segments"][0]["lines"]], [True, True])
+        cases = [(code(1, "bin.dat", (1, 1)), "blocks[0].path: is not a regular UTF-8 file"),
+                 (code(1, "gone.py", (1, 3)), f"blocks[0].lines: past the end of the file (2 lines at {rec['base'][:12]})"),
+                 (code(1, "big.py", (1, 151)), "blocks[0].lines: at most 200 lines across the block's ranges, removed"),
+                 (code(1, "big.py", (90, 100), (101, 240)), "blocks[0].lines: at most 200")]  # 151 + 50 removed
+        for block, field in cases:
+            with self.subTest(field=field):
+                with self.assertRaises(report.Refused) as cm:
+                    self._docs(cfg, rec, {"blocks": [block, {**rest, "not_shown": [
+                        {"path": p, "why": "x"} for p in ("big.py", "bin.dat", "gone.py", "m.py", "new.py")]}]})
+                self.assertIn(field, str(cm.exception))
+        # big.py removed 50 lines before head line 101: 150 head and 50 removed lines a block, 4000 in 20 blocks;
+        # the six blocks above have 27 lines: 19 more fit (5 headings, 28 blocks, 22 diffs), 20 do not
+        more = [code(i, "big.py", (51, 200)) for i in range(7, 27)]
+        self.assertEqual(len(self._docs(cfg, rec, {"blocks": [*blocks[:6], *more[:19], rest]})["en"]["blocks"]), 55)
+        with self.assertRaises(report.Refused) as cm:
+            self._docs(cfg, rec, {"blocks": [*blocks[:6], *more, rest]})
+        self.assertIn("blocks[25]: past the budget of 60 code blocks and 4000 code lines (removed lines included)",
+                      str(cm.exception))
 
     def test_every_string_is_scrubbed_and_private_names_are_refused(self):
         cfg, rec, g = self._inputs("in4")
@@ -4663,7 +4750,7 @@ class Reports(unittest.TestCase):
         src = lambda cs: self._src(*(card(i, ids) for i, ids in enumerate(cs)), extra)
         docs = self._docs(cfg, rec, src(cards), fs)
         en, uk = docs["en"]["blocks"], docs["uk"]["blocks"]
-        self.assertEqual(len(en), 81)  # 75 of the source (more than the old 60), its tests block and 5 headings
+        self.assertEqual(len(en), 82)  # 75 of the source (more than the old 60), its tests block, 5 headings, a diff
         self.assertEqual((self._b(docs["en"], "E2")["html"], self._b(docs["uk"], "E2")["html"]), (
             "<p>Not shown</p><ul><li><code>extra.py</code> a constant</li></ul>",
             "<p>Не показано</p><ul><li><code>extra.py</code> стала</li></ul>"))
@@ -4687,7 +4774,7 @@ class Reports(unittest.TestCase):
         self.assertIn(f"<p>також: <b>{r2(31)}</b>", self._b(docs["uk"], f"K{cards.index(fixed)}")["html"])
         self.assertEqual(self._b(docs["en"], "K1")["label"], "F2 · blocker +1")
         self.assertEqual(set(re.findall(r"</?(\w+)", "".join(b.get("html", "") for b in en + uk))),
-                         {"p", "b", "i", "code", "ul", "li"})  # code: the reporter's own `x` markup; the not_shown list
+                         {"p", "b", "i", "code", "ul", "li", "pre"})  # code: the reporter's `x`; pre: calc.py's diff
         move = lambda k, to: [[*c, k] if c is to else [x for x in c if x != k] for c in cards]  # to None: off every card
         loose = [r2(n) for n in range(36, 41)]
         cases = [([[cards[0][-1], *cards[0][:-1]], *cards[1:]], "blocks[2].finding: a card with several findings starts"),
@@ -4977,8 +5064,8 @@ class Reports(unittest.TestCase):
         docs = self._docs(cfg, rec, src, [{**self._finding(outcome="fixed"), "job": "20261224-101500-reviewer-ab12"}],
                           self._facts("P1", "S1"))
         self.assertEqual([b["id"] for b in docs["uk"]["blocks"]],
-                         ["Z1", "E1", "E2", "C1", "Z2", "K2", "Z3", "K3", "Z4", "T1", "Z5", "K1", "E4"])
-        self.assertEqual(docs["uk"]["arrange"], {"columns": [["Z1", "E1", "E2", "C1"], ["Z2", "K2", "Z3", "K3", "Z4", "T1"],
+                         ["Z1", "E1", "E2", "C1", "Z101", "Z2", "K2", "Z3", "K3", "Z4", "T1", "Z5", "K1", "E4"])
+        self.assertEqual(docs["uk"]["arrange"], {"columns": [["Z1", "E1", "E2", "C1", "Z101"], ["Z2", "K2", "Z3", "K3", "Z4", "T1"],
                                                              ["Z5", "K1", "E4"]]})
         self.assertEqual(docs["en"]["tours"][0]["id"], "review")
 
@@ -6027,6 +6114,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self._doubles("deny", node)
         repo, base, _, git = self._repo("checkout [pb6]")
         cfg = self._project("pb6", repo)
+        x = "<x-hostile>"
+        git("checkout", "-q", "main")  # a file the branch deletes, with hostile text
+        (repo / "gone.txt").write_text(f"{x} [[C1|gone]] </pre>\n")
+        git("add", "gone.txt"); git("commit", "-qm", "a file to delete")
+        base = git("rev-parse", "HEAD")
+        git("checkout", "-q", "feat/sum"); git("rebase", "-q", "main"); git("rm", "-q", "gone.txt")
         omitted_path = "[[C1|literal]].txt"
         (repo / omitted_path).write_text("omitted\n")
         git("add", "--", omitted_path)
@@ -6035,7 +6128,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         rv = "20261224-000000-reviewer-00a6"
         d = self._job_dir("pb6", rv, {"id": rv, "project": "pb6", "role": "reviewer", "branch": "feat/sum", "harness": "codex",
                                       "model": "m", "started": "2026-12-24T00:00:00"}, "done")
-        x = "<x-hostile>"
         (d / "result.md").write_text(f"Summary: x\n- [F1] major {x} `calc.py:2`\nSTATUS: done\n")
         both = {"en": f"{x} en.", "uk": f"{x} uk."}
         owner = {"en": "owner", "uk": "власник"}
@@ -6058,6 +6150,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
              "text": both, "diagram": diagram},
             {"id": "C1", "kind": "code", "section": "description", "path": "calc.py", "lines": [[1, 2]], "title": x,
              "note": x},
+            {"id": "C2", "kind": "code", "section": "description", "path": "gone.txt", "lines": [[1, 1]]},
             {"id": "E3", "kind": "explain", "section": "problems", "title": title("Not verified", "Не перевірено"),
              "text": both, "refs": ["C1:2"]},
             {"id": "K1", "kind": "comment", "section": "problems", "finding": f"{rv}#F1", "label": x, "text": both,
@@ -6069,14 +6162,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
              "not_shown": [{"path": omitted_path, "why": f'{x} data-ref="E1" {repo}'}]}],
             "tours": [{"id": "review", "title": x, "steps": [{"title": x, "note": x, "caption": both, "focus": [b]}
                                                              for b in ("E1", "E2", "C1", "K2", "T1")]}],
-            "arrange": {"columns": [["E1", "E2", "C1"], ["E3", "K1", "K2", "K3", "K4"], ["K5", "K6", "K7", "T1"], ["E4"]]}}
+            "arrange": {"columns": [["E1", "E2", "C1", "C2"], ["E3", "K1", "K2", "K3", "K4"], ["K5", "K6", "K7", "T1"],
+                                    ["E4"]]}}
         status, msg = self._publish(*self._reporter(cfg, rec, rid, src))
         self.assertEqual(status, "done", msg)
         for lang in ("en", "uk"):
             doc = json.loads((config.REPORTS / "pb6" / rid / lang / "review.json").read_text())
-            self.assertEqual([b["id"] for b in doc["blocks"]], ["Z1", "E1", "E2", "C1", "Z2", "E3", "K1", "K2", "K3", "K4",
-                                                               "Z3", "K5", "K6", "K7", "Z4", "T1", "Z5", "E4"])
-            self.assertEqual([s["focus"] for s in doc["tours"][0]["steps"]], [["E1"], ["E2"], ["C1"], ["K2"], ["T1"]])
+            self.assertEqual([b["id"] for b in doc["blocks"]], ["Z1", "E1", "E2", "C1", "Z101", "C2", "Z2", "E3", "K1",
+                                                               "K2", "K3", "K4", "Z3", "K5", "K6", "K7", "Z4", "T1",
+                                                               "Z5", "E4"])
+            self.assertEqual([s["focus"] for s in doc["tours"][0]["steps"]],
+                             [["E1"], ["E2"], ["C1", "Z101"], ["K2"], ["T1"]])
+            z1, c2 = self._b(doc, "Z101"), self._b(doc, "C2")  # calc.py's old line 2; the deleted file at base
+            self.assertEqual((z1["title"], z1["html"]), ({"en": "Diff of calc.py", "uk": "Зміни в calc.py"}[lang],
+                                                         "<pre>1 1   def add(a, b):\n2   -     return a - b\n"
+                                                         "  2 +     return a + b</pre>"))
+            self.assertEqual((c2["stamp"], c2["segments"]), (base[:12], [{"start": 1, "lines": [
+                {"n": 1, "text": f"- {x} [[C1|gone]] </pre>", "added": False}]}]))
             svg = self._svg(self._b(doc, "E2")["html"])
             texts = [" ".join(s.text for s in e.iter("tspan")) or e.text for e in svg.iter("text")]  # a node's lines
             self.assertLessEqual({report._text(v, "", lang) for v in labels.values()} | {x, "<foreignObject>"},
@@ -6119,7 +6221,7 @@ try { new Function(page.slice(js, page.indexOf("</script>", js)).replace("(() =>
   "(() => { globalThis.layout = autoLayout;"))(); } catch (e) { /* the page's start needs a document */ }
 const ids = DATA.blocks.map((b) => b.id);
 const input = {blocks: DATA.blocks, targets: [], groups: DATA.groups || {}, live: new Set(ids),
-  metrics: Object.fromEntries(ids.map((id, i) => [id, {w: 480 + 60 * i, h: 360 - 30 * i}]))};
+  metrics: Object.fromEntries(ids.map((id, i) => [id, {w: 480 + 60 * (i % 10), h: 360 - 30 * (i % 10)}]))};
 console.log(JSON.stringify([globalThis.layout({...input, arrange: DATA.arrange}), globalThis.layout(input)]));
 """
 
