@@ -1634,7 +1634,7 @@ class ServerTest(unittest.TestCase):
         o3 = self.h.delegate("orchestrator", "codex", "m", "deliver", "--pipeline", "explore:2>design:pair > implement > conform > review:triple > fix:3")
         self.h.wait(o, o2, o3)
         p1, p2, p3 = ((self.h.job_dir(i) / "prompt.md").read_text() for i in (o, o2, o3))
-        self.assertIn("`implement:single > conform > review:pair > fix:1` — forced by the project-owner", p1)
+        self.assertIn("`implement:single > review:pair > fix:1` — forced by the project-owner", p1)
         self.assertIn("compose one for this task from the blocks", p2)
         self.assertIn("`explore:2 > design:pair > implement:pair > conform > review:triple > fix:3` — forced", p3)
         self.assertIn("## Pipelines", p1)
@@ -1680,6 +1680,62 @@ class ServerTest(unittest.TestCase):
                       res)
         self.assertIn(f"researcher {rs} on docs/b was reviewed by 0 model(s) of another family than its own (google); "
                       "at least 2 are required", res)
+
+    def test_runs_record_scope_and_heads(self):
+        """Review evidence per run: scope (turn 1 full, a reply verifies unless --full) and a head (a writer's after its
+        turn, a reviewer's when it started)."""
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver")
+        self.h.wait(o)
+        env = dict(self.h.env, AGENT_JOB_ID=o)
+        run = lambda role, h, m, task: self.h.agent("delegate", role, "--repo", self.h.repo, "--branch", "feat/ev",
+                                                    "--harness", h, "--model", m, "--task", task, env=env).stdout.strip()
+        imp = run("implementer", "agy", "gemini-4-neon-high", "COMMITME-BODY")
+        self.h.wait(imp)
+        rv = run("reviewer", "codex", "gpt-6.2-sol", "x")
+        self.h.wait(rv)
+        for args in (("verify the fix of F1",), ("review it all again", "--full")):
+            self.h.agent("reply", rv, *args, env=env)
+            self.h.wait(rv)
+        self.h.agent("reply", imp, "BIGCOMMIT fix F1", env=env)
+        self.h.wait(imp)
+        self.h.agent("reply", imp, "from the owner itself")
+        self.h.wait(imp)
+        w, r = self.h.job(imp), self.h.job(rv)
+        self.assertEqual([(x["turn"], x["scope"]) for x in r["runs"]], [(1, "full"), (2, "verify"), (3, "full")])
+        self.assertFalse(any("owner" in x for x in w["runs"] + r["runs"]))  # m1: no owner flag is recorded any more
+        self.assertIn("unrecognized arguments: --owner", self.h.agent("reply", imp, "x", "--owner", check=False).stderr)
+        self.assertEqual(len({x["head"] for x in w["runs"]}), 2)  # two turns committed
+        self.assertEqual(w["runs"][-1]["head"], w["head_after"])
+        self.assertEqual({x["head"] for x in r["runs"]}, {w["runs"][0]["head"]})  # every review saw turn 1's head
+        hist = self.h.job_dir(rv) / "history"
+        self.assertIn("This turn is a verification turn", (hist / "turn-2-request.md").read_text())
+        self.assertIn("This turn is a full re-review", (hist / "turn-3-request.md").read_text())
+
+    def test_a_reviewer_verifies_only_after_a_full_review_ended_done(self):
+        """M1 (external review): a reviewer's first turn that ended blocked or failed is no full review, so a reply
+        without --full is a full review again, in its prompt and its recorded scope; once one ended done, a reply
+        verifies."""
+        self.h.start()
+        o = self.h.delegate("orchestrator", "codex", "m", "deliver")
+        self.h.wait(o)
+        env = dict(self.h.env, AGENT_JOB_ID=o)
+        run = lambda role, h, m, task: self.h.agent("delegate", role, "--repo", self.h.repo, "--branch", "feat/m1",
+                                                    "--harness", h, "--model", m, "--task", task, env=env).stdout.strip()
+        imp = run("implementer", "agy", "gemini-4-neon-high", "COMMITME-BODY")
+        self.h.wait(imp)
+        for task, first in (("BLOCKME", "blocked"), ("FAILME", "failed")):
+            rv = run("reviewer", "codex", "gpt-6.2-sol", task)
+            self.h.wait(rv)
+            self.assertEqual(self.h.status(rv), first)
+            for msg in ("go on", "verify the fix of F1"):
+                self.h.agent("reply", rv, msg, env=env)
+                self.h.wait(rv)
+            self.assertEqual([(x["turn"], x["status"], x["scope"]) for x in self.h.job(rv)["runs"]],
+                             [(1, first, "full"), (2, "done", "full"), (3, "done", "verify")], task)
+            hist = self.h.job_dir(rv) / "history"
+            self.assertIn("This turn is a full re-review", (hist / "turn-2-request.md").read_text())
+            self.assertIn("This turn is a verification turn", (hist / "turn-3-request.md").read_text())
 
     def test_large_change_needs_three_reviewers(self):
         self.h.register()

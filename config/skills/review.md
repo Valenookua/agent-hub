@@ -31,8 +31,16 @@ Without a focus, cover all three.
 - [F2] minor `path:line` — ...
 - [F3] major [out-of-plan] `path:line` — ...
 
-One finding per line, numbered `[F1]`, `[F2]`, … in this run, severity `blocker`, `major`, `minor` or `nit` right after the number. The agent server counts them for role statistics; the orchestrator records what became of each.
+One finding per line, numbered `[F1]`, `[F2]`, … (numbers continue across the turns of the same job), severity `blocker`, `major`, `minor` or `nit` right after the number. The agent server counts them for role statistics; the orchestrator records what became of each.
 ### Checks run
 - `<command>` — pass/fail (excerpt if failed)
 ```
 No style nitpicks unless they break a project convention. If there are no real findings, say so plainly.
+End your first turn (and every full review) with `STATUS: done` once the review is complete, whatever you found; `blocked` only when you cannot review. A first turn that ends blocked or fails is not a full review: the server makes the next turn a full review again.
+
+## Verification turn
+When the orchestrator replies to you after a fix without `--full` (the message says it is a verification turn), check only the fixes of your earlier findings and the lines they touched: `git diff <head you reviewed>..HEAD`.
+- Write each confirmed finding without brackets, `F1: confirmed — <evidence>`, so it is not counted twice.
+- A finding that is still open, or a regression the fix caused, gets the next free number (`[F4] major …`).
+- End with `STATUS: done` once the check is complete, whatever you found; `blocked` only when you cannot check.
+A reply with `--full` is a full re-review: review the whole branch diff again as in your first turn. Your first turn is always a full review, also when the task names one fix to check.

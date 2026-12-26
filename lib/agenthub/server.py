@@ -36,6 +36,7 @@ def start_job(d, job, cfg):
     pending = d / "pending_reply.json"
     request = None  # (history file, text) of a reply turn: written once the turn really starts
     record_checkout = not job.get("branch") and not has_started(job)
+    scope = "full"  # a reply turn's scope (reviewers: full or verify); turn 1 is a full review
     try:
         if pending.exists() and job.get("not_started") and not job.get("session"):
             msg = json.loads(read(pending))  # blocked by the server before any harness ran: start it now
@@ -48,6 +49,11 @@ def start_job(d, job, cfg):
             cmd = harness_cmd(job, prompt, workdir, d)
         elif pending.exists():
             msg = json.loads(read(pending))
+            # a reviewer verifies only after a full review that ended done: a blocked or failed one is redone in full
+            if job["role"] == "reviewer" and not any(t["status"] == "done" and t["scope"] == "full"
+                                                     for t in turn_records(job, read(d / "status").strip())):
+                msg["scope"] = "full"
+            scope = msg.get("scope") or "verify"
             turn = job.get("turn", 1) + 1
             workdir = workdir_for(job)  # recomputed from the validated repo and branch: job.json is editable
             prompt = build_reply_prompt(job, msg, turn)
@@ -79,7 +85,7 @@ def start_job(d, job, cfg):
         return None
     job.update(output_mode=OUTPUT_MODES.get(job["harness"], "unknown"), not_started=False)
     job.update(turn=turn, workdir=str(workdir), started=now().isoformat(timespec="seconds"), finished=None,
-               git_before=list(before) if before else None, head_before=head)
+               git_before=list(before) if before else None, head_before=head, head_after=None, turn_scope=scope)
     if job.get("head_before") and not job.get("head_first"):
         job["head_first"] = job["head_before"]  # where this job's commits start, over all its turns
     if record_checkout:  # later starts, including legacy replies, preserve the original branch evidence
@@ -155,8 +161,10 @@ def commit_message_problems(workdir, head_before):
 
 
 def change_size(w):
-    """(files, changed lines) of a writer's branch since the job started, or None if unknown."""
-    base = w.get("head_first") or w.get("head_before")
+    """(files, changed lines) of a writer's whole branch since it left the base branch (else since the job started),
+    or None if unknown."""
+    base = (w.get("repo") and w.get("branch") and branch_base(w["repo"], w["branch"])) or w.get("head_first") \
+        or w.get("head_before")
     if not base or not w.get("branch"):
         return None
     r = git(w["repo"], "diff", "--shortstat", base, w["branch"])
@@ -170,9 +178,12 @@ def branch_lines(repo, branch):
     """Added + deleted lines of a whole branch since it left the base branch (local main, else master, else the
     remote's default; diff from their merge-base), per kind (code, tests, docs), or None if unknown."""
     base = branch_base(repo, branch)
-    if not base:
-        return None
-    r = git(repo, "diff", "--numstat", base, branch)
+    return diff_lines(repo, base, branch) if base else None
+
+
+def diff_lines(repo, a, b):
+    """Added + deleted lines from a to b per kind (code, tests, docs), or None if unknown."""
+    r = git(repo, "diff", "--numstat", a, b)
     if r.returncode != 0:
         return None
     out = {"code": 0, "tests": 0, "docs": 0}
@@ -192,15 +203,28 @@ def size_budget(text):
     return int((n.group(2) or n.group(1)).replace(",", "")) if n else None
 
 
+def task_text(project, root):
+    """(name, text) of the task file the root job was given, or (None, "")."""
+    tf = next(iter(job_task_files(project, load_job(JOBS / project / root) or {})), None)
+    return tf, read(LOGS / project / "tasks" / tf) if tf else ""
+
+
 def task_size_budget(project, root):
     """The size budget of the task file the root job was given, or None."""
-    tf = next(iter(job_task_files(project, load_job(JOBS / project / root) or {})), None)
-    return size_budget(read(LOGS / project / "tasks" / tf)) if tf else None
+    return size_budget(task_text(project, root)[1])
+
+
+def waived(led, ref):
+    """A finding the ledger settles without a fix to confirm: rejected, deferred, or a duplicate of one of those."""
+    o = led.get(ref) or {}
+    return o.get("outcome") in ("rejected", "deferred") or o.get("outcome") == "duplicate" and (
+        led.get(o.get("same_as")) or {}).get("outcome") in ("rejected", "deferred")
 
 
 def pipeline_problems(project, root):
-    """Rules every pipeline keeps, checked on the jobs that ran: work on a branch that no reviewer from another
-    model family checked afterwards, and an implementer branch over the task's size budget."""
+    """Rules every pipeline keeps, checked on the jobs that ran: reviews (review_problems), an implementer branch
+    over the task's size budget, and a pipeline heavier than the brief's `Pipeline hint:` without an `upgrade:` line
+    in progress.md. Fix rounds are counted by the orchestrator, not here (the parser only limits fix:N)."""
     jobs = [j for _, j in task_jobs(project, root=root) if j.get("id") != root]
     out = []
     budget = task_size_budget(project, root)
@@ -219,32 +243,135 @@ def pipeline_problems(project, root):
     for w in jobs:
         if w.get("role") not in ("implementer", "researcher") or (w.get("route") or {}).get("slot", "main") != "main":
             continue
-        if read(JOBS / project / w["id"] / "status").strip() != "done" or not w.get("branch"):
-            continue
-        # a review counts only if it succeeded and its last turn started after every writer on the branch (main,
-        # helper, fix rounds) had finished: it saw the final revision
-        last_write = max((o.get("finished") or "" for o in jobs if o.get("role") in ("implementer", "researcher")
-                          and o.get("branch") == w["branch"]), default="")
-        later = [r for r in jobs if r.get("role") == "reviewer" and r.get("branch") == w["branch"]
-                 and read(JOBS / project / r["id"] / "status").strip() == "done"
-                 and (r.get("started") or "") >= last_write and r.get("harness") != "auto"]
-        if not later:
-            out.append(f"{w['role']} {w['id']} on {w['branch']} has no successful review after its last turn")
-            continue
-        size = change_size(w)
-        # distinct models, not harness runs: Neon through agy and through opencode is one reviewer; each job counts
-        # once, as the model it reported (job_model), else as routed
-        models = {job_model(r, "done") for r in later}
-        if size and (size[0] >= LARGE_CHANGE_FILES or size[1] >= LARGE_CHANGE_LINES) \
-                and len(models) < LARGE_CHANGE_REVIEWERS:
-            out.append(f"{w['role']} {w['id']} on {w['branch']} is a large change ({size[0]} files, {size[1]} lines) "
-                       f"reviewed by {len(models)} model(s); use review:triple (at least {LARGE_CHANGE_REVIEWERS})")
-        writer_family = family(job_model(w, "done"))
-        foreign = {m for m in models if family(m) != writer_family}
-        if len(foreign) < MIN_FOREIGN_REVIEWERS:
-            out.append(f"{w['role']} {w['id']} on {w['branch']} was reviewed by {len(foreign)} model(s) of another family "
-                       f"than its own ({writer_family}); at least {MIN_FOREIGN_REVIEWERS} are required")
-            continue
+        if read(JOBS / project / w["id"] / "status").strip() == "done" and w.get("branch"):
+            out += review_problems(project, root, jobs, w)
+    name, text = task_text(project, root)
+    tp = task_pipeline(project, name, text or "", root)  # forced by this root only, also without a task file
+    if p := tp.get("pipeline"):
+        hint = pipeline_hint(text)
+        more = hint and not tp["how"].startswith("forced") and heavier(p, hint)
+        if more and not re.search(r"\bupgrade:[ \t]*\S", read(JOBS / project / root / "progress.md"), re.I):
+            out.append(f"the pipeline `{p}` is heavier than the brief's `Pipeline hint: {hint}` ({', '.join(more)}) but "
+                       "progress.md has no `upgrade: <reason>` line")
+    return out
+
+
+def turn_records(job, status):
+    """One record per turn of a job on its current route (attempts a fallback replaced are left out), from the last
+    run of each turn: turn, started, finished, status, head, scope (unrecorded: turn 1 full, later verify).
+    The current turn falls back to the job's own fields for keys its run lacks (older runs, or none)."""
+    route, out = (job.get("harness"), job.get("model"), job.get("effort")), {}
+    for r in job.get("runs") or []:
+        if isinstance(r, dict) and (r.get("harness"), r.get("model") or job.get("model"), r.get("effort")) == route:
+            out[r.get("turn") or 1] = dict(r)
+    if job.get("started") and job.get("harness") not in (None, "auto"):
+        t = out.setdefault(job.get("turn") or 1, {"status": status})
+        for k, v in (("started", job.get("started")), ("finished", job.get("finished")), ("scope", job.get("turn_scope")),
+                     ("head", job.get("head_after") if job.get("head_before") else (job.get("git_before") or [None])[0])):
+            t.setdefault(k, v)
+    for n, t in out.items():
+        t.update(turn=n, scope=t.get("scope") or ("full" if n == 1 else "verify"))
+    return [out[n] for n in sorted(out)]
+
+
+def review_problems(project, root, jobs, w):
+    """The review rule for a main writer's branch, decided from job states and git only:
+    - a reviewer has a done turn on the final head (it started after the last write of any writer on the branch,
+      and on the branch head when both heads are recorded);
+    - over the whole branch, full reviews by MIN_FOREIGN_REVIEWERS models of another family than the writer
+      (LARGE_CHANGE_REVIEWERS for a large change, measured from the base branch); in each count a reviewer job
+      counts once, as the model its latest qualifying turn ran;
+    - after a later write, a targeted re-review counts only while the diff from the last head a foreign pair fully
+      reviewed (at that same head) has at most TARGETED_REREVIEW_LINES lines of code and adds no path outside
+      planned-paths.txt (the orchestrator's folder; new test files excepted); else a fresh full pair; either way one
+      fresh foreign reviewer;
+    - a fresh done turn of each reviewer that ended blocked, and of each reviewer with a blocker or major that the
+      ledger does not waive (rejected, deferred, or a duplicate of one of those) and that no later done turn of the
+      same reviewer confirmed (one that started after a write made after the finding's turn, on that write's head,
+      which differs from the head the finding was raised on)."""
+    tag, wf = f"{w['role']} {w['id']} on {w['branch']}", family(job_model(w, "done"))
+    st = {o["id"]: read(JOBS / project / o["id"] / "status").strip() for o in jobs if o.get("branch") == w["branch"]}
+    writes = sorted((t for o in jobs if o.get("role") in ("implementer", "researcher") and o["id"] in st
+                     for t in turn_records(o, st[o["id"]]) if t.get("finished")), key=lambda t: t["finished"])
+    writes = writes or [{"finished": "", "head": None}]
+    revs = [r for r in jobs if r.get("role") == "reviewer" and r["id"] in st and r.get("harness") != "auto"]
+    model = {r["id"]: job_model(r, st[r["id"]]) for r in revs}
+    recs = {r["id"]: turn_records(r, st[r["id"]]) for r in revs}
+    done = [(r, t) for r in revs for t in recs[r["id"]] if t["status"] == "done" and t.get("started")]
+    cur = git(w["repo"], "rev-parse", "-q", "--verify", w["branch"] + "^{commit}").stdout.strip() if w.get("repo") else ""
+    # fresh: started after the last write, and on the branch head when both heads are known
+    fresh = [(r, t) for r, t in done if t["started"] >= writes[-1]["finished"] and not (t.get("head") and cur
+                                                                                         and t["head"] != cur)]
+
+    def foreign(pool):  # one model per reviewer job and pool: what its latest turn in the pool ran
+        last = {r["id"]: run_model(t, r.get("model")) for r, t in pool}
+        return {m for m in last.values() if family(m) != wf}
+    full = [(r, t) for r, t in done if t["scope"] == "full"]
+    reviewed_now = len(foreign([p for p in fresh if p[1]["scope"] == "full"])) >= MIN_FOREIGN_REVIEWERS
+    note, big = None, True
+    # the last head a foreign pair fully reviewed (at that same head); with a fresh full pair, the one before it
+    base = next((x["head"] for x in reversed(writes) if SHA.fullmatch(x.get("head") or "")
+                 and not (reviewed_now and x["head"] == cur)
+                 and len(foreign([p for p in full if p[1].get("head") == x["head"]])) >= MIN_FOREIGN_REVIEWERS), None)
+    n = diff_lines(w["repo"], base, w["branch"]) if base else None
+    added = git(w["repo"], "diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", base, w["branch"]) if n else None
+    if n is not None and added.returncode == 0:
+        planned = {x.strip() for x in read(JOBS / project / root / "planned-paths.txt").splitlines()}
+        new = [p for p in added.stdout.split("\0") if p and p not in planned and line_kind(p) != "tests"]
+        lines = n["code"] if w["role"] == "implementer" else sum(n.values())  # a researcher's document is its work
+        note = (f"{lines} lines{' of code' * (w['role'] == 'implementer')} since the last fully reviewed head "
+                f"{base[:7]}" + (f"; added outside the plan: {', '.join(new[:5])}" if new else ""))
+        big = lines > TARGETED_REREVIEW_LINES or bool(new)
+    size = change_size(w)
+    large = bool(size) and (size[0] >= LARGE_CHANGE_FILES or size[1] >= LARGE_CHANGE_LINES)
+    whole = foreign([p for p in full if p[1]["started"] >= writes[0]["finished"]])
+    minimum = ([f"{tag} is a large change ({size[0]} files, {size[1]} lines) reviewed by {len(whole)} model(s) of "
+                f"another family; use review:triple (at least {LARGE_CHANGE_REVIEWERS} of another family than {wf})"]
+               if large and len(whole) < LARGE_CHANGE_REVIEWERS else []) + (
+        [f"{tag} was reviewed by {len(whole)} model(s) of another family than its own ({wf}); at least "
+         f"{MIN_FOREIGN_REVIEWERS} are required"] if len(whole) < MIN_FOREIGN_REVIEWERS else [])
+    if not fresh:
+        out = [f"{tag} has no successful review after its last turn" + (f" ({note})" if note else "")]
+    elif minimum or reviewed_now:
+        out = minimum
+    elif big:
+        out = [f"{tag} needs a full re-review after the last write by at least {MIN_FOREIGN_REVIEWERS} models of another "
+               f"family than {wf} (has {len(foreign([p for p in fresh if p[1]['scope'] == 'full']))}): "
+               f"{note or 'diff since the last fully reviewed head unknown'}; a targeted re-review (`agent reply`) "
+               f"allows {TARGETED_REREVIEW_LINES} lines of code and no added path outside planned-paths.txt (new test "
+               "files excepted)"]
+    else:
+        out = [] if foreign(fresh) else [f"{tag}: no reviewer of another family than {wf} has a done turn after the "
+                                         f"last write ({note})"]
+    led, seen, delta = outcomes(project), {r["id"] for r, _ in fresh}, f" ({note})" if note else ""
+
+    def confirmed(rec, n):  # turn n's findings: a later done turn whose last write before it came after turn n ended
+        # and moved the branch off the head turn n reviewed, started on that write's head; all heads recorded (a
+        # blocked, failed or no-op writer turn on the same head, or one without a head, is no evidence of a fix)
+        f = next((t for t in rec if t["turn"] == n), {})
+        for t in rec:
+            last = [x for x in writes if x["finished"] and x["finished"] <= (t.get("started") or "")][-1:]
+            if f.get("finished") and f.get("head") and t["status"] == "done" and t["turn"] > n and last \
+                    and last[0]["finished"] > f["finished"] and last[0].get("head") not in (None, f["head"]) \
+                    and t.get("head") == last[0]["head"]:
+                return True
+        return False
+    for r in (r for r in revs if st[r["id"]] not in ("cancelled", "rejected")):
+        who = f"{tag}: reviewer {r['id']} ({model[r['id']]})"
+        # a recorded blocked turn holds until a later turn ends done (a queued, running or failed retry does not);
+        # once resolved, later writes never revive it: the freshness and fixed-finding rules apply on their own
+        b = max((t["turn"] for t in recs[r["id"]] if t["status"] == "blocked"), default=0)
+        if b and not any(t["status"] == "done" and t["turn"] > b for t in recs[r["id"]]):
+            out.append(f"{who} ended its last turn blocked; continue it with `agent reply` until it ends done on the "
+                       f"final head{delta}")
+        if r["id"] not in seen:  # findings by the turn that raised them: a confirmed one is not asked again
+            items = turn_items(JOBS / project / r["id"], r.get("turn") or 1)
+            refs = [k for k, (v, n) in items.items() if k[0] == "F" and v in ("blocker", "major")
+                    and not waived(led, f"{r['id']}#{k}") and not confirmed(recs[r["id"]], n)]
+            if refs:
+                out.append(f"{who} raised {', '.join(f'[{k}] {items[k][0]}' for k in refs)} and has no done turn after "
+                           f"the last write; reply to it: verify the fix of {', '.join(refs)} and the lines it touched"
+                           + delta)
     return out
 
 
@@ -320,6 +447,9 @@ def reap(r, forced=None, failure=None):
         r["build"].start()
         return True
     job.setdefault("runs", []).append(run_record(d, job, status))
+    # review evidence: a writer's head after its turn, the head a read-only job started on (git_before), the scope
+    job["runs"][-1].update(scope=job.get("turn_scope"), head=None if gone else (
+        job.get("head_after") if job.get("head_before") else (job.get("git_before") or [None])[0]))
     save_job(d, job)
     if job.get("role") == "orchestrator" and status in FINAL:
         s = summarize(task_jobs(job["project"], root=job["id"]))
@@ -496,8 +626,9 @@ def requeue(d, job, why):
         if job["role"] == "orchestrator":
             text += (f"\n\nYour child jobs now:\n{child_report(d)}\n\nWait on the unfinished ones, read the results "
                      f"of the finished ones, and check the task file and {d / 'progress.md'} for what you recorded.")
-        (d / "pending_reply.json").write_text(json.dumps(
-            {"message": text, "inputs": [], "from": "agent-server", "at": now().isoformat(timespec="seconds")}, indent=2))
+        (d / "pending_reply.json").write_text(json.dumps(  # the resumed turn keeps the interrupted one's scope
+            {"message": text, "inputs": [], "from": "agent-server", "at": now().isoformat(timespec="seconds"),
+             "scope": job.get("turn_scope") or ("full" if (job.get("turn") or 1) == 1 else "verify")}, indent=2))
     else:
         job["restarted"] = True
     save_job(d, job)

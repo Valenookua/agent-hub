@@ -48,11 +48,15 @@ class Units(unittest.TestCase):
                          "implement:pair > review:pair > fix:2 > review:pair > fix:1")
 
     def test_conform_runs_after_implement_in_presets_and_forced_pipelines(self):
-        for name in ("light", "standard", "heavy"):
-            norm, preset = pipeline.parse_pipeline(name)
-            self.assertIn("implement", norm)
-            self.assertLess(norm.index("implement"), norm.index("conform"), name)
-            self.assertLess(norm.index("conform"), norm.index("review"), name)
+        norm = pipeline.parse_pipeline("heavy")[0]
+        self.assertLess(norm.index("implement"), norm.index("conform"))
+        self.assertLess(norm.index("conform"), norm.index("review"))
+        # the lighter presets run one implementer and no conform (process diet)
+        self.assertEqual(pipeline.PRESETS["light"], "implement:single > review:pair > fix:1")
+        self.assertEqual(pipeline.PRESETS["standard"],
+                         "explore:1 > design:single > implement:single > review:pair > fix:2")
+        for name in pipeline.PRESETS:
+            norm = pipeline.parse_pipeline(name)[0]
             self.assertEqual(pipeline.parse_pipeline(norm), (norm, name))  # its normalized form is the same preset
         self.assertNotIn("conform", pipeline.parse_pipeline("research")[0])
         self.assertEqual(pipeline.parse_pipeline("implement:single > conform > review:pair > fix:1 > verify"),
@@ -68,6 +72,26 @@ class Units(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "takes no argument"):
             pipeline.parse_pipeline("implement > conform:pair > review")
         self.assertIn("- `conform` — architect compares the diff", pipeline.pipeline_help())
+
+    def test_pipeline_hint_and_heavier(self):
+        hint, std = pipeline.pipeline_hint, pipeline.PRESETS["standard"]
+        self.assertEqual(hint("Goal: x\nPipeline hint: standard (it changes a server rule, so two reviewers)\n"), std)
+        self.assertEqual(hint("- **Pipeline hint:** `light`"), pipeline.PRESETS["light"])
+        self.assertEqual(hint("Pipeline hint: implement:single > review:pair — one file"),
+                         "implement:single > review:pair")
+        for text, want in (("Pipeline hint: standard, small fix", std), ("Pipeline hint: standard because it is small", std),
+                           ("Pipeline hint: explore:1 > implement:single > review:pair > fix:1, small change",
+                            "explore:1 > implement:single > review:pair > fix:1")):  # 3394 F1: comma reasons
+            self.assertEqual(hint(text), want, text)
+        for text in ("Pipeline hint: nonsense", "Pipeline: standard", "", None,
+                     "Pipeline hint: explore:1 > foo:2", "Pipeline hint: spec out the API"):  # never cut to one block
+            self.assertIsNone(hint(text), text)
+        this = "explore:1 > design:pair > implement:single > review:triple > fix:2 > verify"
+        self.assertEqual(pipeline.heavier(this, std), ["design:pair", "review:triple", "verify"])
+        self.assertEqual(pipeline.heavier(pipeline.PRESETS["light"], std), [])
+        self.assertEqual(pipeline.heavier("implement:single > review:pair > fix:1 > review:pair > fix:2", std),
+                         ["review:pair", "fix:1", "fix:2"])  # repeated blocks add up: 2 reviews, 3 fix rounds
+        self.assertEqual(pipeline.strength(this)["fix"], 2)
 
     def test_a_single_reviewer_is_not_enough(self):
         with self.assertRaisesRegex(ValueError, "review:single"):
@@ -294,6 +318,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(job["session"], "sess-1")
         self.assertEqual([(r["turn"], r["status"]) for r in job["runs"]], [(1, "interrupted")])
         self.assertTrue((d / "pending_reply.json").exists())  # resumed in its session, not rerun
+        # 3394 F5: a turn 1 from before turn scopes resumes as the full review it was
+        self.assertEqual(json.loads((d / "pending_reply.json").read_text())["scope"], "full")
 
     def test_a_job_cancelled_while_the_queue_is_read_does_not_start(self):
         repo = TMP / "cancelrepo"
@@ -327,10 +353,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(((d / "status").read_text(), (d / "result.md").exists(), jobs.load_job(d).get("not_started")),
                          ("cancelled", False, None))
 
-    def _start(self, P, setup=None, **job):
+    def _start(self, P, setup=None, pending=None, **job):
         """start_job on a queued job in a fresh repo, with a harness that cannot be found: a launch reaches Popen and
         fails ("cannot run"). setup runs while the worktree is set up, after schedule() validated the job; bound: the
-        route schedule() picked, in memory only."""
+        route schedule() picked, in memory only. A reply turn's request file names the scope its prompt was built for."""
         bound = job.pop("bound", {})
         repo = TMP / f"{P}-repo"
         repo.mkdir()
@@ -342,15 +368,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         j = {"id": f"{P}-1", "project": P, "role": "explorer", "harness": "codex", "model": "m", "repo": str(repo),
              "created": jobs.now().isoformat(timespec="seconds"), **job}
         d = self._job_dir(P, j["id"], j, "queued")
-        if job.get("session"):
-            (d / "pending_reply.json").write_text(json.dumps({"message": "more", "inputs": [], "from": "po", "at": "x"}))
+        if job.get("session") or pending:
+            (d / "pending_reply.json").write_text(json.dumps(pending or {"message": "more", "inputs": [], "from": "po",
+                                                                         "at": "x"}))
 
         def workdir_for(_):
             if setup:
                 setup()
             return repo
         with patch.object(server, "workdir_for", workdir_for), patch.object(server, "build_prompt", lambda *a: "p"), \
-                patch.object(server, "build_reply_prompt", lambda *a: "p"), \
+                patch.object(server, "build_reply_prompt", lambda job, msg, turn: f"reply ({msg.get('scope')})"), \
                 patch.object(server, "harness_cmd", lambda *a, **k: [str(TMP / "no-such-harness")]):
             self.assertIsNone(server.start_job(d, {**jobs.load_job(d), **bound}, projects.load_project(P)))
         return d, jobs.load_job(d)
@@ -384,6 +411,35 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.assertEqual((j["harness"], j["route"]["bound"]), ("agy", "agy/g"))
         d, j = self._start("late-none")  # nothing changed: it reaches the launch
         self.assertIn("cannot run", server.read(d / "result.md"))
+
+    def test_a_held_first_start_keeps_a_full_scope(self):
+        """a2af F1: a reply that starts a job the server held before its first turn is still a full review. 3394 F7: a
+        new turn never keeps the previous turn's head_after."""
+        held = {"message": "go", "inputs": [], "from": "project-owner", "at": "x", "scope": "verify"}
+        d, j = self._start("held-owner", pending=held, not_started=True, head_after="0" * 40)
+        self.assertEqual((j["turn"], j["turn_scope"], j["head_after"]), (1, "full", None))
+        self.assertNotIn("turn_owner", j)
+
+    def test_a_reviewer_reply_stays_full_until_a_full_review_ended_done(self):
+        """M1 (external review): start_job keeps a reviewer's reply turn a full review, in the prompt it builds and the
+        scope it saves, until a full-scope turn ended done; then the reply's own scope holds (verify, or --full).
+        Runs from before scopes were recorded count as turn 1 full, later verify."""
+        run = lambda turn, status, **k: {"turn": turn, "harness": "codex", "model": "m", "status": status,
+                                         "started": f"2026-12-23T10:0{turn}:00", **k}
+        cases = (("blocked", [run(1, "blocked", scope="full")], "verify", "full"),
+                 ("failed", [run(1, "failed", scope="full")], "verify", "full"),
+                 ("verified-only", [run(1, "failed", scope="full"), run(2, "done", scope="verify")], "verify", "full"),
+                 ("done", [run(1, "blocked", scope="full"), run(2, "done", scope="full")], "verify", "verify"),
+                 ("explicit-full", [run(1, "done", scope="full")], "full", "full"),
+                 ("legacy", [run(1, "done")], "verify", "verify"),
+                 ("architect", [run(1, "failed", scope="full")], "verify", "verify"))  # reviewers only
+        for name, runs, asked, want in cases:
+            with self.subTest(name):
+                pending = {"message": "go on", "inputs": [], "from": "o", "at": "x", "scope": asked}
+                d, j = self._start(f"m1-{name}", pending=pending, session="s1", runs=runs, turn=len(runs),
+                                   started=runs[-1]["started"], role="architect" if name == "architect" else "reviewer")
+                self.assertEqual((j["turn"], j["turn_scope"]), (len(runs) + 1, want))
+                self.assertEqual(server.read(d / "history" / f"turn-{len(runs) + 1}-request.md"), f"reply ({want})")
 
     def test_main_reviewer_avoids_a_second_reviewer_bound_first(self):
         rules = {"constraints": {"reviewer.second": {"not_same_model_as": "reviewer.main"}}}
@@ -2085,6 +2141,42 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(check("Pipeline: light"), (0, []))  # no Size line
         self.assertEqual(check("Size: small"), (0, []))  # no line count in it
 
+    def _task(self, P, root):
+        """A task file and its orchestrator job (done): (task file, orchestrator folder)."""
+        tf = config.LOGS / P / "tasks" / "2026-12-24-t.md"
+        tf.parent.mkdir(parents=True)
+        return tf, self._job_dir(P, root, {"id": root, "project": P, "role": "orchestrator", "harness": "codex",
+                                           "model": "m", "inputs": [str(tf)], "started": "2026-12-22T10:00:00"}, "done")
+
+    def test_a_heavier_pipeline_than_the_hint_needs_an_upgrade_line(self):
+        """AC1: the orchestrator may run the hint or something smaller; something heavier needs `upgrade: <reason>`."""
+        P = "hinted"
+        tf, o = self._task(P, "ho")
+        brief = "# H\n## Brief (project-owner)\nGoal: x\n- **Pipeline hint:** standard (it changes a server rule)\n"
+        tf.write_text(brief + "### Pipeline\nPipeline: explore:1 > design:pair > implement:single > review:triple > fix:2\n")
+        want = ("the pipeline `explore:1 > design:pair > implement:single > review:triple > fix:2` is heavier than the "
+                "brief's `Pipeline hint: explore:1 > design:single > implement:single > review:pair > fix:2` "
+                "(design:pair, review:triple) but progress.md has no `upgrade: <reason>` line")
+        self.assertEqual(server.pipeline_problems(P, "ho"), [want])
+        with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as ex:
+            cli.cmd_check(argparse.Namespace(id="ho"))
+        self.assertEqual((ex.exception.code, out.getvalue().strip()), (1, f"pipeline rule: {want}"))
+        (o / "progress.md").write_text("10:00 explore — 1 brief\n10:02 upgrade: the server rule needs a design pair\n")
+        self.assertEqual(server.pipeline_problems(P, "ho"), [])
+        for progress in ("10:02 upgrade:\n", "10:02 upgrade:\n10:05 explore — 1 brief\n"):  # no reason on its line
+            (o / "progress.md").write_text(progress)
+            self.assertEqual(server.pipeline_problems(P, "ho"), [want], progress)
+        # an earlier orchestrator of the same task that was forced (and cancelled) does not exempt this one
+        self._job_dir(P, "20261224-000000-orchestrator-old0", {"id": "20261224-000000-orchestrator-old0", "project": P,
+                                                               "role": "orchestrator", "pipeline": pipeline.PRESETS["light"],
+                                                               "inputs": [str(tf)]}, "cancelled")
+        self.assertEqual(server.pipeline_problems(P, "ho"), [want])
+        for text in (brief + "### Pipeline\nPipeline: light\n",  # smaller than the hint
+                     "# H\nPipeline: heavy\n" + brief,  # forced in the brief: never compared with the hint
+                     brief.replace("standard", "nonsense") + "### Pipeline\nPipeline: heavy\n"):  # no valid hint
+            tf.write_text(text)
+            self.assertEqual(server.pipeline_problems(P, "ho"), [], text)
+
     def test_one_model_through_two_harnesses_is_one_model(self):
         c = routing.canonical_model
         self.assertEqual({c("gemini-4-neon-high"), c("github-copilot/gemini-4-neon"), c("gemini-4-neon#high"),
@@ -2149,7 +2241,7 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         old = server.change_size
         server.change_size = lambda w: (16, 500)
         try:  # a large change: four reviewer jobs, but only two models
-            self.assertIn("reviewed by 2 model(s); use review:triple", " ".join(server.pipeline_problems(P, "o")))
+            self.assertIn("reviewed by 2 model(s) of another family; use review:triple", " ".join(server.pipeline_problems(P, "o")))
             rv("r5", "opencode", "mai-code-2")
             self.assertEqual(server.pipeline_problems(P, "o"), [])
         finally:
@@ -2191,9 +2283,9 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         old = server.change_size
         server.change_size = lambda w: (16, 500)
         try:  # a large change: three reviewer jobs, two models (Opus twice, Sol)
-            self.assertIn("reviewed by 2 model(s); use review:triple", problems())
+            self.assertIn("reviewed by 2 model(s) of another family; use review:triple", problems())
             rv("r4", "opencode", "mai-code-2", self._ran("opencode", "mai-code-2", ("gpt-6.2-sol", 50)))
-            self.assertIn("reviewed by 2 model(s); use review:triple", problems())  # routed as MAI, ran Sol
+            self.assertIn("reviewed by 2 model(s) of another family; use review:triple", problems())  # routed as MAI, ran Sol
             rv("r5", "opencode", "grok-4.7")  # names no model: counts as routed
             self.assertEqual(server.pipeline_problems(P, "o"), [])
         finally:
@@ -2243,6 +2335,263 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertIn("was reviewed by 1 model(s) of another family", " ".join(server.pipeline_problems(P, "o")))
         rv("c", "codex", "gpt-6.2-sol", [])
         self.assertEqual(server.pipeline_problems(P, "o"), [])
+
+    def _review_repo(self):
+        """A repo on branch feat/r and commit(path, lines) → new head (appends `lines` lines of code to path)."""
+        repo = self.d / "rrepo"
+        repo.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+        env.update(GIT_CONFIG_GLOBAL=str(self.d / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+                                      env=env).stdout.strip()
+        g("init", "-q", "-b", "main")
+        for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
+            g("config", k, v)
+
+        def commit(path, lines):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            with (repo / path).open("a") as f:
+                f.write("".join(f"v{i} = {i}\n" for i in range(lines)))
+            g("add", ".")
+            g("commit", "-qm", f"{path} +{lines}")
+            return g("rev-parse", "HEAD")
+        commit("lib/a.py", 1)
+        g("checkout", "-qb", "feat/r")
+        return repo, commit
+
+    @staticmethod
+    def _review_jobs(P, repo):
+        """run(turn, minute, head, scope=None, status="done", **k) → a run record (3 minutes long); put(id, role,
+        model, runs, st="done", results={turn: text}, **job fields) writes the job on feat/r."""
+        T = lambda m: f"2026-12-22T10:{m:02d}:00"
+        run = lambda turn, a, head, scope=None, status="done", **k: {
+            "turn": turn, "harness": "x", "started": T(a), "finished": T(a + 3), "status": status, "head": head,
+            **({"scope": scope} if scope else {}), **k}
+
+        def put(i, role, model, runs, st="done", results=None, **k):
+            d = config.JOBS / P / i
+            (d / "history").mkdir(parents=True, exist_ok=True)
+            last = runs[-1]
+            jobs.save_job(d, {"id": i, "project": P, "branch": "feat/r", "repo": str(repo), "parent": "o", "role": role,
+                              "harness": "x", "model": model, "turn": last["turn"], "started": last["started"],
+                              "finished": last["finished"], "runs": [dict(r, model=model) for r in runs], **k})
+            (d / "status").write_text(st)
+            for t, text in (results or {}).items():
+                (d / "history" / f"turn-{t}-result.md").write_text(text + "\nSTATUS: done\n")
+        return run, put
+
+    def test_targeted_rereview_rule(self):
+        """AC2 / addendum C: after a fix, each reviewer whose blocker or major it fixed confirms it on the final head;
+        the others rerun only when the diff from the last head a foreign pair fully reviewed has more than 80 lines of
+        code or adds a path outside planned-paths.txt. Decided from runs (heads, scope) and git only."""
+        P = "rereview"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        led = config.JOBS / P / "o" / "outcomes.jsonl"
+        problems = lambda: server.pipeline_problems(P, "o")
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1, h2 = commit("lib/a.py", 40), commit("lib/a.py", 10)
+        writes = [run(1, 1, h1), run(2, 20, h2)]
+        put("w", "implementer", "gemini-4-neon-high", writes, results={2: "[F1] fixed in abc1234"})
+        r1 = [run(1, 6, h1)]
+        put("r1", "reviewer", "gpt-6.2-sol", r1, results={1: "- [F1] blocker `lib/a.py:3` — wrong"})
+        put("r2", "reviewer", "mai-code-2", [run(1, 6, h1)], results={1: "- [F1] minor — name"})
+        # unconfirmed: r1's blocker was fixed after its review; r2 has only a minor and is never asked
+        got = problems()
+        self.assertEqual(len(got), 2, got)
+        self.assertEqual(got[0], f"implementer w on feat/r has no successful review after its last turn (10 lines of "
+                                 f"code since the last fully reviewed head {h1[:7]})")
+        self.assertIn("reviewer r1 (gpt-6.2-sol) raised [F1] blocker and has no done turn after the last write; reply "
+                      "to it: verify the fix of F1 and the lines it touched (10 lines of code", got[1])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(2, 26, h2)])  # its verification turn on the final head
+        self.assertEqual(problems(), [])  # confirmed: r2 is not rerun
+        # cumulative fixes: 10 + 70 = 80 lines since h1 is still targeted; one more line is not
+        h3 = commit("lib/a.py", 70)
+        put("w", "implementer", "gemini-4-neon-high", writes := writes + [run(3, 30, h3)])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(3, 34, h3)])
+        self.assertEqual(problems(), [])
+        h4 = commit("lib/a.py", 1)
+        put("w", "implementer", "gemini-4-neon-high", writes := writes + [run(4, 40, h4)])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(4, 44, h4)])
+        self.assertEqual(problems(), [f"implementer w on feat/r needs a full re-review after the last write by at least "
+                                      f"2 models of another family than google (has 0): 81 lines of code since the last "
+                                      f"fully reviewed head {h1[:7]}; a targeted re-review (`agent reply`) allows 80 lines "
+                                      "of code and no added path outside planned-paths.txt (new test files excepted)"])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(5, 48, h4, "full")])
+        self.assertIn("(has 1)", " ".join(problems()))
+        put("r2", "reviewer", "mai-code-2", r2 := [run(1, 6, h1), run(2, 48, h4, "full")])
+        self.assertEqual(problems(), [])  # a fresh full pair at the same head
+        # a new path outside the plan forces a full pair even with one line; listed exactly, it does not; a new test
+        # file never does (m2: it is neither listed nor named)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_new.py").write_text("t = 1\n")  # committed with docs/new.md
+        h5 = commit("docs/new.md", 1)
+        put("w", "implementer", "gemini-4-neon-high", writes := writes + [run(5, 52, h5)])
+        put("r1", "reviewer", "gpt-6.2-sol", r1 := r1 + [run(6, 56, h5)])
+        self.assertIn(f"0 lines of code since the last fully reviewed head {h4[:7]}; added outside the plan: "
+                      "docs/new.md; a targeted re-review", " ".join(problems()))
+        (config.JOBS / P / "o" / "planned-paths.txt").write_text("docs/new\ndocs/new.md\n")
+        self.assertEqual(problems(), [])
+        # a reviewer that ended blocked is continued until a later turn ends done on the final head: a queued or
+        # failed retry does not clear it (ce6f F2); the message carries the diff since the last fully reviewed head
+        blocked = ["implementer w on feat/r: reviewer r2 (mai-code-2) ended its last turn blocked; continue it with "
+                   f"`agent reply` until it ends done on the final head (0 lines of code since the last fully reviewed "
+                   f"head {h4[:7]})"]
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 56, h5, status="blocked")], st="blocked")
+        self.assertEqual(problems(), blocked)
+        (config.JOBS / P / "r2" / "status").write_text("queued")  # `agent reply` queued the retry
+        self.assertEqual(problems(), blocked)
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 56, h5, status="blocked"), run(4, 57, h5, status="failed")],
+            st="failed")
+        self.assertEqual(problems(), blocked)
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 56, h5, status="blocked"), run(4, 57, h5)])
+        self.assertEqual(problems(), [])
+        put("r2", "reviewer", "mai-code-2", r2)
+        # (c): the final head is seen by a live reviewer of another family, not only by one of the writer's family
+        led.write_text(json.dumps({"ref": "r1#F1", "outcome": "rejected", "note": "x"}) + "\n")
+        put("r1", "reviewer", "gpt-6.2-sol", r1[:-1])
+        put("g", "reviewer", "gemini-4-hydrogen", [run(1, 56, h5)])
+        self.assertEqual(problems(), [f"implementer w on feat/r: no reviewer of another family than google has a done "
+                                      f"turn after the last write (0 lines of code since the last fully reviewed head "
+                                      f"{h4[:7]})"])
+        put("r1", "reviewer", "gpt-6.2-sol", r1)
+        self.assertEqual(problems(), [])
+        # duplicates confirm too, unless their target is rejected or deferred; deferred majors and minors never do
+        # (raised in r2's full turn on h4: findings of its turn 1 count as confirmed by that turn, M2)
+        put("r2", "reviewer", "mai-code-2", r2, results={2: "- [F2] major — same\n- [F3] major — x"})
+        led.write_text("".join(json.dumps(o) + "\n" for o in (
+            {"ref": "r1#F1", "outcome": "fixed"}, {"ref": "r2#F2", "outcome": "duplicate", "same_as": "r1#F1"},
+            {"ref": "r2#F3", "outcome": "deferred"})))
+        self.assertEqual(len(problems()), 1)
+        self.assertIn("reviewer r2 (mai-code-2) raised [F2] major and has no done turn", problems()[0])
+        led.write_text("".join(json.dumps(o) + "\n" for o in (
+            {"ref": "r1#F1", "outcome": "deferred"}, {"ref": "r2#F2", "outcome": "duplicate", "same_as": "r1#F1"},
+            {"ref": "r2#F3", "outcome": "deferred"})))
+        self.assertEqual(problems(), [])
+        # a large change needs three full reviews by models of another family over the branch (a fresh pair is
+        # enough after that); a third of the writer's family does not count
+        with patch.object(server, "change_size", lambda w: (16, 500)):
+            self.assertIn("is a large change (16 files, 500 lines) reviewed by 2 model(s) of another family; use "
+                          "review:triple (at least 3 of another family than google)", " ".join(problems()))
+            put("g", "reviewer", "gemini-4-hydrogen", [run(1, 56, h5)])
+            self.assertIn("is a large change", " ".join(problems()))
+            put("k", "reviewer", "kimi-k3.1-pro", [run(1, 9, h1)])
+            self.assertEqual(problems(), [])
+
+    def test_review_evidence_is_per_turn_and_per_branch(self):
+        """Round 1 regressions of the review rule: each count uses the model the qualifying turn ran (ce6f F1); a fresh
+        turn started after the last write as well as on the head (ce6f F8); the delta is named also next to a fresh
+        full pair (ce6f F8); a large change is measured from the base branch (ce6f F4); an explicit `head: None` on
+        a recorded run is kept (3394 F7)."""
+        P = "evidence"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        problems = lambda: server.pipeline_problems(P, "o")
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1, h2 = commit("lib/a.py", 40), commit("lib/a.py", 10)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2)])
+        sol = {"primary_model": "gpt-6.2-sol"}
+        put("ra", "reviewer", "kimi-k3.1-pro", [run(1, 6, h1, **sol)])
+        # rb ran Sol for its full review of h1, then MAI for a targeted check of h2: never a pair at h1
+        put("rb", "reviewer", "kimi-k3.1-pro", [run(1, 6, h1, **sol), run(2, 26, h2, primary_model="mai-code-2")])
+        self.assertIn("was reviewed by 1 model(s) of another family than its own (google)", " ".join(problems()))
+        put("ra", "reviewer", "mai-code-2", [run(1, 6, h1)])
+        self.assertEqual(problems(), [])
+        # a turn on the current head that started before the last write is not fresh (the write made no commit)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2), run(3, 30, h2)])
+        self.assertEqual(problems(), [f"implementer w on feat/r has no successful review after its last turn (10 lines "
+                                      f"of code since the last fully reviewed head {h1[:7]})"])
+        # a fresh full pair on the final head; a third reviewer still owes a confirmation, with the delta named
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2)])
+        put("ra", "reviewer", "mai-code-2", [run(1, 6, h1), run(2, 26, h2, "full")])
+        put("rb", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 26, h2, "full")])
+        put("rc", "reviewer", "kimi-k3.1-pro", [run(1, 6, h1)], results={1: "- [F1] major — x"})
+        self.assertEqual(problems(), [f"implementer w on feat/r: reviewer rc (kimi-k3.1-pro) raised [F1] major and has "
+                                      f"no done turn after the last write; reply to it: verify the fix of F1 and the "
+                                      f"lines it touched (10 lines of code since the last fully reviewed head {h1[:7]})"])
+        # the large-change size covers the whole branch, also for a writer job that resumed it at its last head
+        self.assertEqual(server.change_size({"repo": str(repo), "branch": "feat/r", "head_first": h2}), (1, 50))
+        self.assertEqual(server.change_size({"branch": "feat/r", "head_first": h2, "repo": str(self.d / "none")}), None)
+        # an explicit head of None (a turn whose work directory was gone) is never back-filled from the job
+        job = {"harness": "x", "model": "m", "turn": 2, "started": "s", "head_before": h1, "head_after": h2,
+               "runs": [{"turn": 2, "harness": "x", "model": "m", "started": "s", "status": "failed", "head": None}]}
+        self.assertIsNone(server.turn_records(job, "failed")[-1]["head"])
+
+    def test_a_resolved_block_stays_resolved(self):
+        """Round 2 (ce6f F9, 3394 F8): a block a later done turn cleared is not revived by later writes, and cancelled
+        or rejected reviewers are skipped; the freshness rules still apply on their own."""
+        P = "resolved"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        problems = lambda: server.pipeline_problems(P, "o")
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1 = commit("lib/a.py", 10)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1)])
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)])
+        put("r2", "reviewer", "mai-code-2", [run(1, 6, h1, status="blocked"), run(2, 10, h1, "full")])
+        self.assertEqual(problems(), [])
+        h2 = commit("lib/a.py", 2)
+        put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), run(2, 20, h2)])
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 26, h2)])  # a targeted re-review of the fix
+        self.assertEqual(problems(), [])
+        for st in ("cancelled", "rejected"):
+            put("r3", "reviewer", "kimi-k3.1-pro", [run(1, 26, h2, status="blocked")], st=st)
+            self.assertEqual(problems(), [])
+        (config.JOBS / P / "r3" / "status").write_text("blocked")
+        self.assertEqual(len(problems()), 1)  # the same turn of a live reviewer still holds
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1)])
+        self.assertIn("has no successful review after its last turn", problems()[0])
+
+    def test_a_confirmed_finding_is_not_asked_again(self):
+        """M2 (external review): on fix round 2 only the reviewer whose finding that round fixed confirms it. A finding
+        counts as confirmed by a later done turn of its reviewer whose last write before it came after the finding's
+        turn, on that write's head; never by a reply on the same head before the fix, a failed retry, a turn on a stale
+        head, or the turn that raised it (a new finding on a confirmation turn waits for the next one); nor after a
+        writer turn that kept the finding's head (blocked, no commit) or recorded none (reviewer d66c F1)."""
+        P = "confirmed"
+        repo, commit = self._review_repo()
+        run, put = self._review_jobs(P, repo)
+        problems = lambda: server.pipeline_problems(P, "o")
+        asked = lambda: [re.search(r"reviewer (\S+) .* raised (.*) and has no done turn", p).groups()
+                         for p in problems() if " raised " in p]
+        put("o", "orchestrator", "m", [run(1, 0, None)], branch=None)
+        h1, h2 = commit("lib/a.py", 40), commit("lib/a.py", 10)
+        writes = [run(1, 1, h1), run(2, 20, h2)]
+        f1 = {1: "- [F1] major `lib/a.py:3` — wrong"}
+        # round 1: r1's F1 fixed on h2 and confirmed there; r2's verification turn on h2 finds a regression, F2
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 26, h2)], results={**f1, 2: "F1: confirmed — ok"})
+        put("r2", "reviewer", "mai-code-2", r2 := [run(1, 6, h1), run(2, 26, h2)], results={2: "- [F2] major — regression"})
+        # round 2: F2 fixed on h3; only r2 confirms
+        h3 = commit("lib/a.py", 5)
+        put("w", "implementer", "gemini-4-neon-high", writes + [run(3, 30, h3)])
+        self.assertEqual(asked(), [("r2", "[F2] major")])
+        put("r2", "reviewer", "mai-code-2", r2 + [run(3, 34, h3)])
+        self.assertEqual(problems(), [])
+        for name, turns, st, results in (
+                ("a reply on the same head before the fix", [run(1, 6, h1), run(2, 12, h1)], "done", f1),
+                ("a failed retry", [run(1, 6, h1), run(2, 26, h2, status="failed")], "failed", f1),
+                ("a stale head", [run(1, 6, h1), run(2, 26, h1)], "done", f1),
+                ("a new finding on the confirmation turn", [run(1, 6, h1), run(2, 26, h2)], "done",
+                 {**f1, 2: "F1: confirmed — ok\n- [F3] major — regression"})):
+            put("r1", "reviewer", "gpt-6.2-sol", turns, st=st, results=results)
+            self.assertEqual(asked(), [("r1", "[F3] major" if "new finding" in name else "[F1] major")], name)
+            self.assertEqual(len(problems()), 1, name)
+        # a writer turn that ended blocked, made no commit or recorded no head is no fix: r1's done reply after it
+        # does not confirm F1 when the real fix lands on h2 and only r2 sees it; nor does a turn without a head
+        noted = {**f1, 2: "F1: noted"}
+        for name, w2, turns in (
+                ("a blocked writer turn", run(2, 10, h1, status="blocked"), [run(1, 6, h1), run(2, 14, h1)]),
+                ("a writer turn without a commit", run(2, 10, h1), [run(1, 6, h1), run(2, 14, h1)]),
+                ("a writer turn without a head", run(2, 10, None, status="failed"), [run(1, 6, h1), run(2, 14, h1)]),
+                ("a reply without a head", run(2, 10, h1), [run(1, 6, h1), run(2, 26, None)]),
+                ("a finding without a head", run(2, 10, h1), [run(1, 6, None), run(2, 26, h2)])):
+            put("w", "implementer", "gemini-4-neon-high", [run(1, 1, h1), w2, run(3, 20, h2), run(4, 30, h3)])
+            put("r1", "reviewer", "gpt-6.2-sol", turns, results=noted)
+            self.assertEqual(asked(), [("r1", "[F1] major")], name)
+        # its reply on the fix's head h2 confirms F1, also after h3
+        put("r1", "reviewer", "gpt-6.2-sol", [run(1, 6, h1), run(2, 14, h1), run(3, 26, h2)],
+            results={**noted, 3: "F1: confirmed — ok"})
+        self.assertEqual(problems(), [])
 
     def test_routing_avoids_the_model_a_sibling_reported(self):
         P = "seenr"
@@ -2487,6 +2836,47 @@ const overviews=()=>[...pending.keys()].filter(u=>u.startsWith('/api/overview'))
         self.assertEqual(tomllib.loads(text("pyproject.toml"))["project"]["license"], "MIT")
         self.assertIn("## License\n\nMIT — see [LICENSE](LICENSE).", text("README.md"))
         self.assertTrue(text("LICENSE").startswith("MIT License"))
+
+    def test_the_architect_helper_prompt_is_blind(self):
+        """AC4: in design:pair the helper's first turn writes its own pitch from the spec and the exploration; the main
+        plan reaches it only later, through `agent reply`. Other helpers still check the main agent's work."""
+        base = {"id": "a", "project": "u", "branch": None, "parent": "o", "task": "design it", "inputs": ["/x/spec.md"],
+                "repo": str(self.d)}
+        prompt = lambda role, slot: server.build_prompt({**base, "role": role, "route": {"slot": slot}}, self.d, self.d)
+        helper = prompt("architect", "helper")
+        self.assertIn("independent half of a design pair. In this first turn, using only the spec and the exploration, "
+                      "write a short design pitch (20–30 lines)", helper)
+        self.assertIn("Do not read the main architect's options or plan", helper)
+        self.assertNotIn("check and correct the main agent's work", helper)
+        self.assertIn("check and correct the main agent's work", prompt("implementer", "helper"))
+        self.assertNotIn("# Pair helper", prompt("architect", "main"))
+        orch = prompt("orchestrator", "main")
+        self.assertIn("the helper with the spec and the exploration only (it writes a blind pitch first)", orch)
+        self.assertIn("upgrade: <reason>", orch)
+        # ce6f F7: a reviewer's first turn, and a replacement reviewer, is a full review of the whole branch
+        self.assertIn("This first turn is a full review: the whole branch diff against the spec, also when the task "
+                      "asks you to verify one fix", prompt("reviewer", "second"))
+        self.assertIn("A new reviewer job is always a full review", orch)
+        self.assertNotIn("# Review scope", helper)
+
+    def test_reply_flags_travel_and_merge_with_a_held_message(self):
+        jobs.save_job(self.d, {"id": "j", "project": "u", "role": "reviewer", "session": "s"})
+        pending = lambda: json.loads((self.d / "pending_reply.json").read_text())
+        reply = lambda **k: cli.reply_locked(argparse.Namespace(id="j", message="m", inputs=[], **k), self.d)
+        with patch.object(cli, "validate", return_value=(None, None)), contextlib.redirect_stdout(io.StringIO()), \
+                patch.dict(os.environ, {"AGENT_JOB_ID": "o"}):
+            (self.d / "status").write_text("done")
+            reply(full=False)
+            self.assertEqual(pending()["scope"], "verify")
+            (self.d / "status").write_text("blocked")  # held by the server: the next reply adds to it
+            reply(full=True)
+            self.assertEqual(pending()["scope"], "full")
+            (self.d / "pending_reply.json").unlink()
+            (self.d / "status").write_text("done")
+            os.environ.pop("AGENT_JOB_ID")
+            reply()  # the project-owner itself
+            self.assertEqual((pending()["scope"], pending()["from"]), ("verify", "project-owner"))
+            self.assertNotIn("owner", pending())  # m1: no owner flag
 
     def test_cancel_ends_blocked_jobs_and_keeps_final_ones(self):
         (self.d / "job.json").write_text(json.dumps({"id": "j", "role": "orchestrator", "session": "s"}))

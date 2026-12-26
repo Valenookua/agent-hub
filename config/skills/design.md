@@ -21,6 +21,10 @@ The approved spec and the exploration brief(s). If either is missing, say so and
 4. **Hand questions and options to the decider.** In the pipeline the orchestrator decides: it takes the recommendation unless it conflicts with `project.md` or an earlier decision, and escalates to the project-owner only per its rules. Working directly with the user: present them and STOP until the user answers and picks.
 5. After the choice, record the chosen option and the rejected ones in `global_decisions.md`, and turn the chosen option into the implementation plan.
 
+## Pair helper (`design:pair`)
+As `--slot helper` you are the independent half of the pair. Your first turn gets the spec and the exploration only: do not read the main architect's options or plan, even where you could find them. Write a short design pitch (20–30 lines): the architecture you would choose, its key invariant and the 3 main risks — not a commit-by-commit plan.
+When the orchestrator then sends you the main plan (`agent reply`), compare it with your pitch and number every difference, missing option or risk `[C1] <blocker|major|minor|nit> …`. The main architect answers each one; where the designs differ, the orchestrator decides with both in front of it and records the rejected option in `global_decisions.md`.
+
 ## Option format
 ```markdown
 ### Option A — <name> (<priority>)
