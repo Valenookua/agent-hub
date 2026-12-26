@@ -18,7 +18,7 @@ config/                     ← you edit, agents only read (the built copy in ~/
   limits.json               parallel jobs per harness, applied without a restart
   canvas.json               the pinned Canvas renderer: context-canvas release tag, ZIP URL, sha256 of the ZIP and the renderer
   roles/<role>.md           project-owner, orchestrator, analyst, explorer, architect, researcher, implementer, reviewer, tracker, reporter
-  skills/<name>.md          flat skills: project-owner, spec, explore, design, research, implement, review, feature-dev, tracker, canvas-report
+  skills/<name>.md          flat skills: project-owner, spec, explore, design, research, implement, review, feature-dev, tracker, canvas-report, canvas-pair
 bin/
   agent                     entry point of the delegation server (login service); code in lib/agenthub/
   ui.html                   the web panel page
@@ -39,6 +39,7 @@ lib/agenthub/               server code, modules in dependency order (each impor
   live.py                   readable live output (agent tail, the Live tab)
   web.py                    web panel (read-only, localhost)
   report.py                 Canvas reports: the pinned renderer, the reporter's checked input, sandboxed builds, versions
+  pair.py                   Canvas report stages: the review and suggestion pairs that run before the reporter, their checked results
   server.py                 server: start, finish, fallback, recovery, scheduler, main loop
   cli.py                    commands and argparse
 tests/                      offline tests with fake harnesses, CLI contract, live memory test

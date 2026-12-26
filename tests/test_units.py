@@ -5472,8 +5472,16 @@ class Reports(unittest.TestCase):
         self.assertEqual(pair.pair_facts("pr2", rid, rec, cfg)["suggestions"], {"available": True, "items": []})
         rid = "20261224-000098-reporter-0f02"  # an unreadable result: that stage only, never the scheduler
         self._pair(cfg, rec, rid)
-        (config.JOBS / "pr2" / rec["pair"][0] / "result.md").write_bytes(b"Summary: \xff\n")
-        bad = config.JOBS / "pr2" / rec["pair"][2] / "result.md"
+        raw, bad = (config.JOBS / "pr2" / rec["pair"][i] / "result.md" for i in (0, 2))
+        kept = raw.read_bytes(), bad.read_bytes()
+
+        def restore():  # runs even when an assertion fails: no malformed stage result outlives this check
+            raw.write_bytes(kept[0])
+            if bad.is_dir():
+                bad.rmdir()
+            bad.write_bytes(kept[1])
+        self.addCleanup(restore)
+        raw.write_bytes(b"Summary: \xff\n")
         bad.unlink(); bad.mkdir()
         facts = pair.pair_facts("pr2", rid, rec, cfg)
         self.assertEqual((facts["review"], facts["suggestions"]), (
